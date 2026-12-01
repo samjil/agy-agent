@@ -81,6 +81,53 @@ function ConvertTo-UsageHistoryPctInt($Val) {
     return [int][math]::Round($d, [System.MidpointRounding]::AwayFromZero)
 }
 
+# 활성 창 중간에 API 일시 오류로 튀는 유령 0% 스파이크 형태(five=0, week=0, reset ≈ at+5h / at+7d)인지 판별한다.
+function Test-UsageHistoryPhantomZero([int]$Five, [int]$Week, [datetime]$AtUtc, [datetime]$FiveResetUtc, [datetime]$WeekResetUtc) {
+    if ($Five -ne 0 -or $Week -ne 0) { return $false }
+    $fSpan = ($FiveResetUtc - $AtUtc).TotalSeconds
+    $wSpan = ($WeekResetUtc - $AtUtc).TotalSeconds
+    return ([math]::Abs($fSpan - 18000.0) -le 180.0 -and [math]::Abs($wSpan - 604800.0) -le 180.0)
+}
+
+# 시간순 정렬된 동일 src 항목에서 활성 5시간 창 내부에 끼어든 유령 0% 스파이크를 걸러낸다.
+# 실제 리셋 이후 유휴 창의 0% 기록은 그대로 보존한다.
+function Remove-UsageHistoryPhantomZeros($SortedWrapItems) {
+    $arr = @($SortedWrapItems)
+    if ($arr.Count -lt 2) { return $arr }
+    $isCand = New-Object bool[] $arr.Count
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        $e = $arr[$i]
+        $isCand[$i] = Test-UsageHistoryPhantomZero ([int]$e.Item.five) ([int]$e.Item.week) $e.AtUtc $e.FiveResetUtc $e.WeekResetUtc
+    }
+    $kept = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        if (-not $isCand[$i]) {
+            [void]$kept.Add($arr[$i])
+            continue
+        }
+        $e = $arr[$i]
+        $prevActive = $false
+        for ($p = $i - 1; $p -ge 0; $p--) {
+            if ($isCand[$p]) { continue }
+            if ([int]$arr[$p].Item.five -gt 0 -and $e.AtUtc -lt $arr[$p].FiveResetUtc.AddSeconds(-120)) {
+                $prevActive = $true
+            }
+            break
+        }
+        $nextActive = $false
+        for ($n = $i + 1; $n -lt $arr.Count; $n++) {
+            if ($isCand[$n]) { continue }
+            if ([int]$arr[$n].Item.five -gt 0 -and $arr[$n].FiveResetUtc.AddHours(-5) -lt $e.AtUtc.AddSeconds(-120)) {
+                $nextActive = $true
+            }
+            break
+        }
+        if ($prevActive -or $nextActive) { continue }
+        [void]$kept.Add($arr[$i])
+    }
+    return @($kept.ToArray())
+}
+
 function Find-LastUsageHistoryEntry([string]$HistPath, [string]$Src) {
     if (-not (Test-Path -LiteralPath $HistPath -PathType Leaf)) { return $null }
     $fs = [System.IO.File]::Open($HistPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
@@ -175,6 +222,11 @@ function Add-UsageHistory([string]$RuntimeDir, [string]$Src, $FiveUsed, [string]
                         if ($lastFive -eq $fiveInt -and $lastWeek -eq $weekInt -and
                             $lastFr.ToString("yyyy-MM-ddTHH:mm:ssZ") -eq $fiveResetIso -and
                             $lastWr.ToString("yyyy-MM-ddTHH:mm:ssZ") -eq $weekResetIso) {
+                            return $false
+                        }
+                        # 직전 활성 5시간 창이 아직 끝나지 않았는데 유령 0%(five=0, week=0, reset≈now+5h/7d)가 들어오면 무시한다.
+                        if ($lastFive -gt 0 -and $at -lt $lastFr.AddSeconds(-120) -and
+                            (Test-UsageHistoryPhantomZero $fiveInt $weekInt $at $fiveResetDt $weekResetDt)) {
                             return $false
                         }
                     }
@@ -290,7 +342,20 @@ function Read-UsageHistoryLines([string]$RuntimeDir) {
         $fs.Dispose()
     }
 
-    return @($out.ToArray() | Sort-Object AtUtc, Idx | ForEach-Object { $_.Item })
+    $sortedAll = @($out.ToArray() | Sort-Object AtUtc, Idx)
+    $bySrc = @{}
+    foreach ($w in $sortedAll) {
+        $sk = [string]$w.Item.src
+        if (-not $bySrc.ContainsKey($sk)) { $bySrc[$sk] = New-Object System.Collections.ArrayList }
+        [void]$bySrc[$sk].Add($w)
+    }
+    $cleanAll = New-Object System.Collections.ArrayList
+    foreach ($sk in $bySrc.Keys) {
+        foreach ($cw in @(Remove-UsageHistoryPhantomZeros $bySrc[$sk])) {
+            [void]$cleanAll.Add($cw)
+        }
+    }
+    return @($cleanAll.ToArray() | Sort-Object AtUtc, Idx | ForEach-Object { $_.Item })
 }
 
 function Read-UsageHistory([string]$RuntimeDir, [string]$Src = "", [datetime]$UntilUtc = [datetime]::MinValue) {
@@ -326,8 +391,25 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
 
     $list = New-Object System.Collections.ArrayList
     $idx = 0
+    $isSorted = $true
+    $prevAtTicks = [long]::MinValue
+    $dtStyles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+    $invCult = [System.Globalization.CultureInfo]::InvariantCulture
+    $numStyle = [System.Globalization.NumberStyles]::Float
     foreach ($s in @($Samples)) {
         if ($null -eq $s) { continue }
+        # 이미 파싱된 객체(AtUtc/FiveResetUtc/WeekResetUtc/Five/Week)는 재파싱 없이 바로 사용한다.
+        if (-not ($s -is [System.Collections.IDictionary]) -and $s.PSObject.Properties['AtUtc'] -and ($s.AtUtc -is [datetime]) -and $s.PSObject.Properties['FiveResetUtc'] -and ($s.FiveResetUtc -is [datetime]) -and $s.PSObject.Properties['WeekResetUtc'] -and ($s.WeekResetUtc -is [datetime])) {
+            $atDt = $s.AtUtc
+            if ($atDt -lt $minUtc) { continue }
+            if ($hasUpper -and $atDt -gt $endUtc) { continue }
+            if ($atDt.Ticks -lt $prevAtTicks) { $isSorted = $false }
+            $prevAtTicks = $atDt.Ticks
+            [void]$list.Add($s)
+            $idx++
+            continue
+        }
+
         $atVal = $null; $fiveVal = $null; $frVal = $null; $weekVal = $null; $wrVal = $null
         if ($s -is [System.Collections.IDictionary]) {
             if ($s.Contains('at')) { $atVal = $s['at'] }
@@ -342,15 +424,37 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
             $weekVal = $s.week
             $wrVal = $s.week_reset
         }
-        $atDt = ConvertTo-UsageHistoryUtc ([string]$atVal)
-        $frDt = ConvertTo-UsageHistoryUtc ([string]$frVal)
-        $wrDt = ConvertTo-UsageHistoryUtc ([string]$wrVal)
-        $fiveInt = ConvertTo-UsageHistoryPctInt $fiveVal
-        $weekInt = ConvertTo-UsageHistoryPctInt $weekVal
-        if ($null -eq $atDt -or $null -eq $frDt -or $null -eq $wrDt -or $null -eq $fiveInt -or $null -eq $weekInt) { continue }
+        $atDt = [datetime]::MinValue
+        $frDt = [datetime]::MinValue
+        $wrDt = [datetime]::MinValue
+        if (-not $atVal -or -not [datetime]::TryParse(([string]$atVal).Trim(), $invCult, $dtStyles, [ref]$atDt)) { continue }
+        $atDt = $atDt.ToUniversalTime()
         if ($atDt -lt $minUtc) { continue }
         if ($hasUpper -and $atDt -gt $endUtc) { continue }
+        if (-not $frVal -or -not [datetime]::TryParse(([string]$frVal).Trim(), $invCult, $dtStyles, [ref]$frDt)) { continue }
+        if (-not $wrVal -or -not [datetime]::TryParse(([string]$wrVal).Trim(), $invCult, $dtStyles, [ref]$wrDt)) { continue }
+        $frDt = $frDt.ToUniversalTime()
+        $wrDt = $wrDt.ToUniversalTime()
 
+        if ($null -eq $fiveVal -or ($fiveVal -is [bool]) -or $null -eq $weekVal -or ($weekVal -is [bool])) { continue }
+        $fd = 0.0; $wd = 0.0
+        if ($fiveVal -is [int] -or $fiveVal -is [double] -or $fiveVal -is [long] -or $fiveVal -is [decimal] -or $fiveVal -is [float]) {
+            $fd = [double]$fiveVal
+        } elseif (-not [double]::TryParse(([string]$fiveVal).Trim(), $numStyle, $invCult, [ref]$fd)) {
+            continue
+        }
+        if ($weekVal -is [int] -or $weekVal -is [double] -or $weekVal -is [long] -or $weekVal -is [decimal] -or $weekVal -is [float]) {
+            $wd = [double]$weekVal
+        } elseif (-not [double]::TryParse(([string]$weekVal).Trim(), $numStyle, $invCult, [ref]$wd)) {
+            continue
+        }
+        if ([double]::IsNaN($fd) -or [double]::IsInfinity($fd) -or $fd -lt 0.0 -or $fd -gt 100.0) { continue }
+        if ([double]::IsNaN($wd) -or [double]::IsInfinity($wd) -or $wd -lt 0.0 -or $wd -gt 100.0) { continue }
+        $fiveInt = [int][math]::Round($fd, [System.MidpointRounding]::AwayFromZero)
+        $weekInt = [int][math]::Round($wd, [System.MidpointRounding]::AwayFromZero)
+
+        if ($atDt.Ticks -lt $prevAtTicks) { $isSorted = $false }
+        $prevAtTicks = $atDt.Ticks
         [void]$list.Add([pscustomobject]@{
             Idx          = $idx
             AtUtc        = $atDt
@@ -363,7 +467,7 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
     }
 
     if ($list.Count -lt 2) { return $null }
-    $sorted = @($list.ToArray() | Sort-Object AtUtc, Idx)
+    $sorted = if ($isSorted) { $list.ToArray() } else { @($list.ToArray() | Sort-Object AtUtc, Idx) }
 
     function Measure-ChainFivePoints($Chain, [int]$StartIdx, [int]$EndIdx) {
         if ($StartIdx -ge $EndIdx) { return 0 }
@@ -420,21 +524,25 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
         if ($win.Count -lt 2) { continue }
 
         # 연속 5시간 안전 체인으로 분할한다 (100% 포화 끝점 제외, 건너뛴 5시간 창에서 체인 끊기)
+        # 같은 주간 창 내 ±1%p 미세 역행(반올림 · API 흔들림)은 체인을 끊지 않고 2%p 이상 하락만 분할한다.
         $chains = New-Object System.Collections.ArrayList
         $curChain = $null
+        $chainMaxWeek = -1
         foreach ($item in $win) {
             if ($item.Five -ge 100 -or $item.Week -ge 100) {
                 $curChain = $null
+                $chainMaxWeek = -1
                 continue
             }
             if ($null -eq $curChain) {
                 $curChain = New-Object System.Collections.ArrayList
                 [void]$chains.Add($curChain)
                 [void]$curChain.Add($item)
+                $chainMaxWeek = $item.Week
                 continue
             }
             $prev = $curChain[$curChain.Count - 1]
-            $weekDecreased = ($item.Week -lt $prev.Week)
+            $weekDecreased = ($item.Week -lt ($chainMaxWeek - 1))
             $frDiff = ($item.FiveResetUtc - $prev.FiveResetUtc).TotalSeconds
             $sameFive = ([math]::Abs($frDiff) -le 120.0)
             $nextFive = ($frDiff -ge 17880.0 -and $frDiff -le 18120.0)
@@ -446,10 +554,12 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
             }
             if (-not $weekDecreased -and ($sameFive -or $canBridge)) {
                 [void]$curChain.Add($item)
+                if ($item.Week -gt $chainMaxWeek) { $chainMaxWeek = $item.Week }
             } else {
                 $curChain = New-Object System.Collections.ArrayList
                 [void]$chains.Add($curChain)
                 [void]$curChain.Add($item)
+                $chainMaxWeek = $item.Week
             }
         }
 
@@ -469,9 +579,11 @@ function Get-SessionsRatio($Samples, [datetime]$UntilUtc = [datetime]::MinValue,
             if ($win.Count -lt 3) { continue }
             if ($ch.Count -lt 3) { continue }
             $cps = New-Object System.Collections.ArrayList
+            $highWeek = $ch[0].Week
             for ($i = 1; $i -lt $ch.Count; $i++) {
-                if ($ch[$i].Week -gt $ch[$i - 1].Week) {
+                if ($ch[$i].Week -gt $highWeek) {
                     [void]$cps.Add($i)
+                    $highWeek = $ch[$i].Week
                 }
             }
             if ($cps.Count -lt 2) { continue }

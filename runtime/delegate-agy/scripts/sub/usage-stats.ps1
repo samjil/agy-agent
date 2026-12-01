@@ -46,17 +46,28 @@ namespace AgyUsage
         public string QTs = "", EndTs = "", Project = "", Model = "", Effort = "", Preview = "";
         public long Offset;
         public int Calls, DurSec;
-        public long In, Cc, Cr, Out;
+        public long In, Cc, Cc1h, Cr, Out;
         // 본 세션에서 가장 컸던 한 호출의 컨텍스트(입력 + 캐시 쓰기 + 캐시 읽기)와 그 호출의 모델
         public long CtxTokens;
         public string CtxModel = "";
+        public string ModelTokensJson = "";
         public bool HasTool, Auto;
         public List<string> TaskIds = new List<string>();
         internal Dictionary<string, long[]> Usage = new Dictionary<string, long[]>();
+        internal Dictionary<string, string> UsageModel = new Dictionary<string, string>();
         internal Dictionary<string, int> Models = new Dictionary<string, int>();
         internal Dictionary<string, int> Efforts = new Dictionary<string, int>();
+        internal Dictionary<string, long[]> ModelTokens = new Dictionary<string, long[]>();
         internal DateTime Last;
         internal double Dur;
+    }
+
+    public class SubagentScanResult
+    {
+        public string FirstTs = "", LastTs = "";
+        public int Calls;
+        public long In, Cc, Cc1h, Cr, Out;
+        public Dictionary<string, long[]> ModelTokens = new Dictionary<string, long[]>();
     }
 
     public class ScanResult
@@ -153,12 +164,62 @@ namespace AgyUsage
             pendingAuto = false;
         }
 
+        static string SerializeModelTokens(Dictionary<string, long[]> map)
+        {
+            if (map == null || map.Count == 0) { return ""; }
+            List<KeyValuePair<string, long[]>> list = new List<KeyValuePair<string, long[]>>(map);
+            list.Sort(delegate(KeyValuePair<string, long[]> a, KeyValuePair<string, long[]> b)
+            {
+                long ta = a.Value[0] + a.Value[2] + (a.Value.Length > 4 ? a.Value[4] : 0);
+                long tb = b.Value[0] + b.Value[2] + (b.Value.Length > 4 ? b.Value[4] : 0);
+                int cmp = tb.CompareTo(ta);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.Key, b.Key);
+            });
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            List<Dictionary<string, object>> arr = new List<Dictionary<string, object>>(list.Count);
+            foreach (KeyValuePair<string, long[]> kv in list)
+            {
+                Dictionary<string, object> item = new Dictionary<string, object>();
+                item["model"] = kv.Key;
+                item["input"] = kv.Value[0];
+                item["cache"] = kv.Value[1];
+                item["output"] = kv.Value[2];
+                item["calls"] = kv.Value[3];
+                if (kv.Value.Length > 4 && kv.Value[4] > 0) { item["cc"] = kv.Value[4]; }
+                if (kv.Value.Length > 5 && kv.Value[5] > 0) { item["cc1h"] = kv.Value[5]; }
+                arr.Add(item);
+            }
+            return js.Serialize(arr);
+        }
+
+        static void AddModelTokens(Dictionary<string, long[]> map, string model, long inp, long cr, long outp, long calls, long cc = 0, long cc1h = 0)
+        {
+            string key = string.IsNullOrEmpty(model) ? "antigravity" : model;
+            long[] arr;
+            if (!map.TryGetValue(key, out arr))
+            {
+                arr = new long[6];
+                map[key] = arr;
+            }
+            arr[0] += inp;
+            arr[1] += cr;
+            arr[2] += outp;
+            arr[3] += calls;
+            arr[4] += cc;
+            arr[5] += cc1h;
+        }
+
         static void Finish(Question q)
         {
             int best = 0;
             foreach (KeyValuePair<string, long[]> u in q.Usage)
             {
-                q.In += u.Value[0]; q.Cc += u.Value[1]; q.Cr += u.Value[2]; q.Out += u.Value[3];
+                q.In += u.Value[0]; q.Cc += u.Value[1]; q.Cr += u.Value[2]; q.Out += u.Value[3]; q.Cc1h += u.Value[4];
+                string um;
+                if (q.UsageModel.TryGetValue(u.Key, out um) && !string.IsNullOrEmpty(um))
+                {
+                    AddModelTokens(q.ModelTokens, um, u.Value[0], u.Value[2], u.Value[3], 1, u.Value[1], u.Value[4]);
+                }
             }
             foreach (KeyValuePair<string, int> m in q.Models)
             {
@@ -172,6 +233,7 @@ namespace AgyUsage
             if (q.Usage.Count > 0) { q.Calls = q.Usage.Count; }
             q.DurSec = (int)Math.Round(q.Dur);
             q.EndTs = Iso(q.Last);
+            q.ModelTokensJson = SerializeModelTokens(q.ModelTokens);
         }
 
         static string FlattenText(object content)
@@ -226,17 +288,19 @@ namespace AgyUsage
                 string id = S(msg, "id") ?? S(o, "uuid") ?? cur.Usage.Count.ToString();
                 Dictionary<string, object> usage = D(V(msg, "usage"));
                 long cc = N(usage, "cache_creation_input_tokens");
-                if (cc == 0)
+                Dictionary<string, object> ccd = D(V(usage, "cache_creation"));
+                long cc1h = N(ccd, "ephemeral_1h_input_tokens");
+                if (cc == 0 && ccd != null)
                 {
-                    Dictionary<string, object> ccd = D(V(usage, "cache_creation"));
-                    cc = N(ccd, "ephemeral_5m_input_tokens") + N(ccd, "ephemeral_1h_input_tokens");
+                    cc = N(ccd, "ephemeral_5m_input_tokens") + cc1h;
                 }
-                long[] now = new long[] { N(usage, "input_tokens"), cc, N(usage, "cache_read_input_tokens"), N(usage, "output_tokens") };
+                long[] now = new long[] { N(usage, "input_tokens"), cc, N(usage, "cache_read_input_tokens"), N(usage, "output_tokens"), cc1h };
                 long[] had;
-                if (cur.Usage.TryGetValue(id, out had)) { for (int i = 0; i < 4; i++) { if (now[i] > had[i]) { had[i] = now[i]; } } }
+                if (cur.Usage.TryGetValue(id, out had)) { for (int i = 0; i < 5; i++) { if (now[i] > had[i]) { had[i] = now[i]; } } }
                 else
                 {
                     cur.Usage[id] = now;
+                    cur.UsageModel[id] = model;
                     int c; cur.Models.TryGetValue(model, out c); cur.Models[model] = c + 1;
                     // 노력 단계: 이번 턴만 다르게 준 perTurnEffort 가 있으면 그것, 없으면 그 줄의 effort(Claude Code 2.1.x 의 대화 기록)
                     string effort = S(o, "perTurnEffort");
@@ -451,6 +515,7 @@ namespace AgyUsage
                                             sc.cur.In += inp;
                                             sc.cur.Cr += cr;
                                             sc.cur.Out += outp;
+                                            AddModelTokens(sc.cur.ModelTokens, model, inp, cr, outp, 1);
                                             if (!string.IsNullOrEmpty(model))
                                             {
                                                 int mc; sc.cur.Models.TryGetValue(model, out mc); sc.cur.Models[model] = mc + 1;
@@ -504,6 +569,187 @@ namespace AgyUsage
             int count = sc.result.Questions.Count;
             sc.result.NextOffset = count > 0 ? sc.result.Questions[count - 1].Offset : lineStart;
             return sc.result;
+        }
+
+        public static SubagentScanResult ScanAgySubagentFile(string path)
+        {
+            SubagentScanResult res = new SubagentScanResult();
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = int.MaxValue;
+            js.RecursionLimit = 512;
+            DateTime firstDt = DateTime.MaxValue;
+            DateTime lastDt = DateTime.MinValue;
+
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                byte[] buf = new byte[1 << 20];
+                MemoryStream line = new MemoryStream();
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    int start = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (buf[i] != 10) { continue; }
+                        line.Write(buf, start, i - start);
+                        if (line.Length > 2)
+                        {
+                            string text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).Trim();
+                            if (text.Length > 0 && text.IndexOf("PLANNER_RESPONSE", StringComparison.Ordinal) >= 0)
+                            {
+                                Dictionary<string, object> o = null;
+                                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
+                                if (o != null && S(o, "type") == "PLANNER_RESPONSE")
+                                {
+                                    string tsStr = S(o, "created_at") ?? S(o, "timestamp");
+                                    DateTime ts;
+                                    if (DateTime.TryParse(tsStr, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts))
+                                    {
+                                        if (ts < firstDt) { firstDt = ts; }
+                                        if (ts > lastDt) { lastDt = ts; }
+                                    }
+                                    string model = S(o, "model") ?? "";
+                                    long inp = N(o, "input_tokens");
+                                    long cr = N(o, "cache_read_tokens");
+                                    long outp = N(o, "output_tokens");
+                                    if (inp > 0 || cr > 0 || outp > 0)
+                                    {
+                                        res.Calls++;
+                                        res.In += inp;
+                                        res.Cr += cr;
+                                        res.Out += outp;
+                                        AddModelTokens(res.ModelTokens, model, inp, cr, outp, 1);
+                                    }
+                                }
+                            }
+                        }
+                        line.SetLength(0);
+                        start = i + 1;
+                    }
+                    line.Write(buf, start, n - start);
+                }
+            }
+            if (firstDt != DateTime.MaxValue) { res.FirstTs = Iso(firstDt); }
+            if (lastDt != DateTime.MinValue) { res.LastTs = Iso(lastDt); }
+            return res;
+        }
+
+        public static SubagentScanResult ScanClaudeSubagentFile(string path)
+        {
+            SubagentScanResult res = new SubagentScanResult();
+            JavaScriptSerializer js = new JavaScriptSerializer();
+            js.MaxJsonLength = int.MaxValue;
+            js.RecursionLimit = 512;
+            DateTime firstDt = DateTime.MaxValue;
+            DateTime lastDt = DateTime.MinValue;
+            Dictionary<string, long[]> usageMap = new Dictionary<string, long[]>();
+            Dictionary<string, string> modelMap = new Dictionary<string, string>();
+
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                byte[] buf = new byte[1 << 20];
+                MemoryStream line = new MemoryStream();
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    int start = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (buf[i] != 10) { continue; }
+                        line.Write(buf, start, i - start);
+                        if (line.Length > 2)
+                        {
+                            string text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                            if (text.IndexOf("\"assistant\"", StringComparison.Ordinal) >= 0 && text.IndexOf("\"usage\"", StringComparison.Ordinal) >= 0)
+                            {
+                                Dictionary<string, object> o = null;
+                                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
+                                if (o != null && S(o, "type") == "assistant" && !B(o, "isApiErrorMessage"))
+                                {
+                                    Dictionary<string, object> msg = D(V(o, "message"));
+                                    string model = msg != null ? S(msg, "model") : null;
+                                    Dictionary<string, object> usage = msg != null ? D(V(msg, "usage")) : null;
+                                    if (!string.IsNullOrEmpty(model) && model != "<synthetic>" && usage != null)
+                                    {
+                                        DateTime ts;
+                                        if (DateTime.TryParse(S(o, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts))
+                                        {
+                                            if (ts < firstDt) { firstDt = ts; }
+                                            if (ts > lastDt) { lastDt = ts; }
+                                        }
+                                        string id = S(msg, "id") ?? S(o, "uuid") ?? usageMap.Count.ToString();
+                                        long cc = N(usage, "cache_creation_input_tokens");
+                                        Dictionary<string, object> ccd = D(V(usage, "cache_creation"));
+                                        long cc1h = N(ccd, "ephemeral_1h_input_tokens");
+                                        if (cc == 0 && ccd != null) { cc = N(ccd, "ephemeral_5m_input_tokens") + cc1h; }
+                                        long[] now = new long[] { N(usage, "input_tokens"), cc, N(usage, "cache_read_input_tokens"), N(usage, "output_tokens"), cc1h };
+                                        long[] had;
+                                        if (usageMap.TryGetValue(id, out had))
+                                        {
+                                            for (int k = 0; k < 5; k++) { if (now[k] > had[k]) { had[k] = now[k]; } }
+                                        }
+                                        else
+                                        {
+                                            usageMap[id] = now;
+                                            modelMap[id] = model;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        line.SetLength(0);
+                        start = i + 1;
+                    }
+                    line.Write(buf, start, n - start);
+                }
+            }
+            foreach (KeyValuePair<string, long[]> kv in usageMap)
+            {
+                long[] u = kv.Value;
+                if (u[0] <= 0 && u[1] <= 0 && u[2] <= 0 && u[3] <= 0) { continue; }
+                res.Calls++;
+                res.In += u[0];
+                res.Cc += u[1];
+                res.Cr += u[2];
+                res.Out += u[3];
+                res.Cc1h += u[4];
+                string m;
+                if (!modelMap.TryGetValue(kv.Key, out m)) { m = "claude"; }
+                AddModelTokens(res.ModelTokens, m, u[0], u[2], u[3], 1, u[1], u[4]);
+            }
+            if (firstDt != DateTime.MaxValue) { res.FirstTs = Iso(firstDt); }
+            if (lastDt != DateTime.MinValue) { res.LastTs = Iso(lastDt); }
+            return res;
+        }
+
+        public static void MergeSubagent(Question q, SubagentScanResult sub)
+        {
+            if (q == null || sub == null || sub.Calls <= 0) { return; }
+            q.Calls += sub.Calls;
+            q.In += sub.In;
+            q.Cc += sub.Cc;
+            q.Cc1h += sub.Cc1h;
+            q.Cr += sub.Cr;
+            q.Out += sub.Out;
+            q.HasTool = true;
+            foreach (KeyValuePair<string, long[]> kv in sub.ModelTokens)
+            {
+                long ccVal = kv.Value.Length > 4 ? kv.Value[4] : 0;
+                long cc1hVal = kv.Value.Length > 5 ? kv.Value[5] : 0;
+                AddModelTokens(q.ModelTokens, kv.Key, kv.Value[0], kv.Value[1], kv.Value[2], kv.Value[3], ccVal, cc1hVal);
+            }
+            if (!string.IsNullOrEmpty(sub.LastTs) && StringComparer.Ordinal.Compare(sub.LastTs, q.EndTs) > 0)
+            {
+                DateTime qDt, subEndDt;
+                if (DateTime.TryParse(q.QTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out qDt) &&
+                    DateTime.TryParse(sub.LastTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out subEndDt))
+                {
+                    double span = (subEndDt - qDt).TotalSeconds;
+                    if (span > q.DurSec && span <= 7200) { q.DurSec = (int)Math.Round(span); }
+                }
+                q.EndTs = sub.LastTs;
+            }
+            q.ModelTokensJson = SerializeModelTokens(q.ModelTokens);
         }
     }
 }
@@ -668,24 +914,61 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
         $seen = @{}
         foreach ($f in $files) {
             $seen[$f.FullName] = $true
-            $stamp = "{0}/{1}" -f $f.LastWriteTimeUtc.Ticks, $f.Length
-            $k = $known[$f.FullName]
-            if ($k -and $k.Stamp -eq $stamp) { continue }
-            $offset = if ($k -and $k.Offset -le $f.Length) { [long]$k.Offset } else { [long]0 }
-            $res = $null
-            try { $res = [AgyUsage.Scanner]::ScanFile($f.FullName, $offset) } catch { continue }
             $session = $f.BaseName
             $filePath = $f.FullName
+
+            $subFiles = New-Object System.Collections.Generic.List[object]
+            $stampParts = New-Object System.Collections.Generic.List[string]
+            [void]$stampParts.Add(("{0}/{1}" -f $f.LastWriteTimeUtc.Ticks, $f.Length))
+            $subDir = Join-Path (Join-Path $f.DirectoryName $session) "subagents"
+            if (Test-Path -LiteralPath $subDir -PathType Container) {
+                foreach ($sf in @(Get-ChildItem -LiteralPath $subDir -Filter "*.jsonl" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                    [void]$subFiles.Add($sf)
+                    $sName = $sf.BaseName
+                    $sTag = if ($sName.Length -gt 12) { $sName.Substring(0, 12) } else { $sName }
+                    [void]$stampParts.Add(("{0}:{1}/{2}" -f $sTag, $sf.LastWriteTimeUtc.Ticks, $sf.Length))
+                }
+            }
+
+            $stamp = ($stampParts.ToArray() -join "|")
+            $k = $known[$filePath]
+            if ($k -and $k.Stamp -eq $stamp) { continue }
+            $hasSubagents = ($subFiles.Count -gt 0)
+            $offset = if (-not $hasSubagents -and $k -and $k.Offset -le $f.Length) { [long]$k.Offset } else { [long]0 }
+            $res = $null
+            try { $res = [AgyUsage.Scanner]::ScanFile($filePath, $offset) } catch { continue }
+
+            if ($hasSubagents -and $res.Questions.Count -gt 0) {
+                foreach ($sf in $subFiles) {
+                    $subRes = $null
+                    try { $subRes = [AgyUsage.Scanner]::ScanClaudeSubagentFile($sf.FullName) } catch { $subRes = $null }
+                    if ($null -eq $subRes -or $subRes.Calls -le 0) { continue }
+                    $targetQ = $null
+                    if ($subRes.FirstTs) {
+                        foreach ($candQ in $res.Questions) {
+                            if ([string]::CompareOrdinal($candQ.QTs, $subRes.FirstTs) -le 0) {
+                                $targetQ = $candQ
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if ($null -eq $targetQ) { $targetQ = $res.Questions[0] }
+                    [AgyUsage.Scanner]::MergeSubagent($targetQ, $subRes)
+                }
+            }
+
             $kept = @($res.Questions | Where-Object { $_.QTs -ge $cutIso })
             Invoke-AgyDbTransaction $db {
                 if ($offset -eq 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@($session)) }
                 elseif ($res.Questions.Count -gt 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ? AND q_ts >= ?", [object[]]@($session, [string]$res.Questions[0].QTs)) }
                 foreach ($q in $kept) {
                     $mode = if ($q.TaskIds.Count -gt 0) { 'delegate' } elseif ($q.HasTool) { 'direct' } else { 'chat' }
-                    [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        [object[]]@($session, [string]$q.QTs, [string]$q.Project, $mode, [string]$q.Model, [string]$q.Effort, [long]$q.DurSec, [long]$q.Calls, [long]$q.In, [long]$q.Cc, [long]$q.Cr, [long]$q.Out,
+                    [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cc1h_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model, model_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        [object[]]@($session, [string]$q.QTs, [string]$q.Project, $mode, [string]$q.Model, [string]$q.Effort, [long]$q.DurSec, [long]$q.Calls, [long]$q.In, [long]$q.Cc, [long]$q.Cc1h, [long]$q.Cr, [long]$q.Out,
                             (@($q.TaskIds) -join ','), [string]$q.Preview, $(if ($q.Auto) { [long]1 } else { [long]0 }), [string]$q.EndTs,
-                            $(if ($q.CtxTokens -gt 0) { [long]$q.CtxTokens } else { $null }), $(if ($q.CtxModel) { [string]$q.CtxModel } else { $null })))
+                            $(if ($q.CtxTokens -gt 0) { [long]$q.CtxTokens } else { $null }), $(if ($q.CtxModel) { [string]$q.CtxModel } else { $null }),
+                            $(if ($q.ModelTokensJson) { [string]$q.ModelTokensJson } else { $null })))
                 }
                 [void]$db.Execute("INSERT OR REPLACE INTO usage_files (path, offset, mtime) VALUES (?,?,?)", [object[]]@($filePath, [long]$res.NextOffset, $stamp))
             } | Out-Null
@@ -693,8 +976,22 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
             $out.Questions += $kept.Count
         }
 
-        # 1.5) Antigravity 대화 기록(~/.gemini/antigravity/brain/<conv-id>/.system_generated/logs/transcript.jsonl)
+        # 1.5) Antigravity 대화 기록(~/.gemini/antigravity/brain 및 기본 경로일 때 ~/.gemini/antigravity-cli/brain 포함)
+        # 서브에이전트(parent_conversation_id / nesting_depth > 0)는 버리지 않고 최상위 부모 대화의 해당 턴에 합산한다.
+        $brainDirsToScan = New-Object System.Collections.Generic.List[string]
         if ($effBrainDir -and (Test-Path -LiteralPath $effBrainDir -PathType Container)) {
+            [void]$brainDirsToScan.Add($effBrainDir)
+            $defaultDeskBrain = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
+            $defaultCliBrain  = Join-Path $env:USERPROFILE ".gemini\antigravity-cli\brain"
+            try {
+                if ([string]::Equals([System.IO.Path]::GetFullPath($effBrainDir).TrimEnd('\'), [System.IO.Path]::GetFullPath($defaultDeskBrain).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if (Test-Path -LiteralPath $defaultCliBrain -PathType Container) {
+                        [void]$brainDirsToScan.Add($defaultCliBrain)
+                    }
+                }
+            } catch {}
+        }
+        if ($brainDirsToScan.Count -gt 0) {
             $workerConvIds = @{}
             foreach ($r in $db.Query("SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''", $null)) {
                 $workerConvIds[[string]$r['session_id']] = $true
@@ -704,64 +1001,140 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                     $workerConvIds[[string]$r['conversation_id']] = $true
                 }
             } catch {}
-            $agProjectMap = @{}
-            $sumDb = Join-Path (Split-Path $effBrainDir -Parent) "conversation_summaries.db"
-            if (Test-Path -LiteralPath $sumDb -PathType Leaf) {
-                $sdb = $null
-                try {
-                    $sdb = [AgySqlite.Db]::Open($sumDb, 2000)
-                    foreach ($sr in $sdb.Query("SELECT conversation_id, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries", $null)) {
-                        $cid = [string]$sr['conversation_id']
-                        if (-not $cid) { continue }
-                        $nd = [long]0
-                        if ($null -ne $sr['nesting_depth'] -and -not ($sr['nesting_depth'] -is [System.DBNull])) { [void][long]::TryParse([string]$sr['nesting_depth'], [ref]$nd) }
-                        $pcid = if ($null -ne $sr['parent_conversation_id'] -and -not ($sr['parent_conversation_id'] -is [System.DBNull])) { [string]$sr['parent_conversation_id'] } else { "" }
-                        if ($nd -gt 0 -or $pcid) {
-                            $workerConvIds[$cid] = $true
-                        } elseif ($sr['workspace_uris']) {
-                            try {
-                                $uris = @(ConvertFrom-Json -InputObject ([string]$sr['workspace_uris']))
-                                if ($uris.Count -gt 0 -and $uris[0]) {
-                                    $u = [System.Uri]::UnescapeDataString([string]$uris[0])
-                                    $u = ($u -replace '^file:///', '') -replace '/', '\'
-                                    if ($u) { $agProjectMap[$cid] = $u }
-                                }
-                            } catch {}
+
+            foreach ($bDir in $brainDirsToScan) {
+                $agProjectMap = @{}
+                $parentMap = @{}
+                $childOnlySet = @{}
+                $sumDb = Join-Path (Split-Path $bDir -Parent) "conversation_summaries.db"
+                if (Test-Path -LiteralPath $sumDb -PathType Leaf) {
+                    $sdb = $null
+                    try {
+                        $sdb = [AgySqlite.Db]::Open($sumDb, 2000)
+                        foreach ($sr in $sdb.Query("SELECT conversation_id, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries", $null)) {
+                            $cid = [string]$sr['conversation_id']
+                            if (-not $cid) { continue }
+                            $nd = [long]0
+                            if ($null -ne $sr['nesting_depth'] -and -not ($sr['nesting_depth'] -is [System.DBNull])) { [void][long]::TryParse([string]$sr['nesting_depth'], [ref]$nd) }
+                            $pcid = if ($null -ne $sr['parent_conversation_id'] -and -not ($sr['parent_conversation_id'] -is [System.DBNull])) { ([string]$sr['parent_conversation_id']).Trim() } else { "" }
+                            if ($pcid) {
+                                $parentMap[$cid] = $pcid
+                                $childOnlySet[$cid] = $true
+                            } elseif ($nd -gt 0) {
+                                $childOnlySet[$cid] = $true
+                            } elseif ($sr['workspace_uris']) {
+                                try {
+                                    $uris = @((ConvertFrom-Json -InputObject ([string]$sr['workspace_uris'])) | ForEach-Object { $_ })
+                                    if ($uris.Count -gt 0 -and $uris[0]) {
+                                        $u = [System.Uri]::UnescapeDataString([string]$uris[0])
+                                        $u = ($u -replace '^file:///', '') -replace '/', '\'
+                                        if ($u) { $agProjectMap[$cid] = $u }
+                                    }
+                                } catch {}
+                            }
+                        }
+                    } catch {} finally { if ($null -ne $sdb) { $sdb.Dispose() } }
+                }
+
+                $subagentsByRoot = @{}
+                foreach ($cid in $parentMap.Keys) {
+                    $rootId = $cid
+                    for ($hop = 0; $hop -lt 16; $hop++) {
+                        if ($parentMap.ContainsKey($rootId)) {
+                            $nxt = $parentMap[$rootId]
+                            if (-not $nxt -or $nxt -eq $rootId) { break }
+                            $rootId = $nxt
+                        } else {
+                            break
                         }
                     }
-                } catch {} finally { if ($null -ne $sdb) { $sdb.Dispose() } }
-            }
-            foreach ($convDir in @(Get-ChildItem -LiteralPath $effBrainDir -Directory -ErrorAction SilentlyContinue)) {
-                $convId = $convDir.Name
-                if ($workerConvIds.ContainsKey($convId)) { continue }
-                $tp = Join-Path $convDir.FullName ".system_generated\logs\transcript.jsonl"
-                if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { continue }
-                $fi = Get-Item -LiteralPath $tp -ErrorAction SilentlyContinue
-                if ($null -eq $fi -or $fi.LastWriteTimeUtc -lt $cutUtc) { continue }
-                $seen[$tp] = $true
-                $stamp = "{0}/{1}" -f $fi.LastWriteTimeUtc.Ticks, $fi.Length
-                $k = $known[$tp]
-                if ($k -and $k.Stamp -eq $stamp) { continue }
-                $offset = if ($k -and $k.Offset -le $fi.Length) { [long]$k.Offset } else { [long]0 }
-                $defProj = if ($agProjectMap.ContainsKey($convId)) { [string]$agProjectMap[$convId] } else { "" }
-                $res = $null
-                try { $res = [AgyUsage.Scanner]::ScanAgyFile($tp, $offset, $defProj) } catch { continue }
-                $session = "agy:" + $convId
-                $kept = @($res.Questions | Where-Object { $_.QTs -ge $cutIso })
-                Invoke-AgyDbTransaction $db {
-                    if ($offset -eq 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@($session)) }
-                    elseif ($res.Questions.Count -gt 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ? AND q_ts >= ?", [object[]]@($session, [string]$res.Questions[0].QTs)) }
-                    foreach ($q in $kept) {
-                        $mode = if ($q.TaskIds.Count -gt 0) { 'delegate' } elseif ($q.HasTool) { 'direct' } else { 'chat' }
-                        [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            [object[]]@($session, [string]$q.QTs, [string]$q.Project, $mode, [string]$q.Model, '', [long]$q.DurSec, [long]$q.Calls, [long]$q.In, [long]0, [long]$q.Cr, [long]$q.Out,
-                                (@($q.TaskIds) -join ','), [string]$q.Preview, $(if ($q.Auto) { [long]1 } else { [long]0 }), [string]$q.EndTs,
-                                $(if ($q.CtxTokens -gt 0) { [long]$q.CtxTokens } else { $null }), $(if ($q.CtxModel) { [string]$q.CtxModel } else { $null })))
+                    if ($workerConvIds.ContainsKey($rootId)) {
+                        $workerConvIds[$cid] = $true
+                        continue
                     }
-                    [void]$db.Execute("INSERT OR REPLACE INTO usage_files (path, offset, mtime) VALUES (?,?,?)", [object[]]@($tp, [long]$res.NextOffset, $stamp))
-                } | Out-Null
-                $out.Files++
-                $out.Questions += $kept.Count
+                    if ($rootId -and $rootId -ne $cid) {
+                        if (-not $subagentsByRoot.ContainsKey($rootId)) {
+                            $subagentsByRoot[$rootId] = New-Object System.Collections.Generic.List[string]
+                        }
+                        [void]$subagentsByRoot[$rootId].Add($cid)
+                    }
+                }
+
+                foreach ($convDir in @(Get-ChildItem -LiteralPath $bDir -Directory -ErrorAction SilentlyContinue)) {
+                    $convId = $convDir.Name
+                    if ($workerConvIds.ContainsKey($convId) -or $childOnlySet.ContainsKey($convId)) { continue }
+                    $tp = Join-Path $convDir.FullName ".system_generated\logs\transcript.jsonl"
+                    if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { continue }
+                    $fi = Get-Item -LiteralPath $tp -ErrorAction SilentlyContinue
+                    if ($null -eq $fi) { continue }
+
+                    $childTps = New-Object System.Collections.Generic.List[string]
+                    $stampParts = New-Object System.Collections.Generic.List[string]
+                    [void]$stampParts.Add(("{0}/{1}" -f $fi.LastWriteTimeUtc.Ticks, $fi.Length))
+                    $latestWriteUtc = $fi.LastWriteTimeUtc
+
+                    if ($subagentsByRoot.ContainsKey($convId)) {
+                        foreach ($scid in @($subagentsByRoot[$convId] | Sort-Object)) {
+                            $ctp = Join-Path (Join-Path $bDir $scid) ".system_generated\logs\transcript.jsonl"
+                            if (-not (Test-Path -LiteralPath $ctp -PathType Leaf)) { continue }
+                            $cfi = Get-Item -LiteralPath $ctp -ErrorAction SilentlyContinue
+                            if ($null -eq $cfi) { continue }
+                            [void]$childTps.Add($ctp)
+                            [void]$stampParts.Add(("{0}:{1}/{2}" -f $scid.Substring(0, [math]::Min(8, $scid.Length)), $cfi.LastWriteTimeUtc.Ticks, $cfi.Length))
+                            if ($cfi.LastWriteTimeUtc -gt $latestWriteUtc) { $latestWriteUtc = $cfi.LastWriteTimeUtc }
+                        }
+                    }
+
+                    if ($latestWriteUtc -lt $cutUtc) { continue }
+                    $seen[$tp] = $true
+                    $stamp = ($stampParts.ToArray() -join "|")
+                    $k = $known[$tp]
+                    if ($k -and $k.Stamp -eq $stamp) { continue }
+                    # 서브에이전트가 붙은 대화는 자식 시작 시각이 이전 턴일 수 있어 처음부터 다시 스캔해 정확한 부모 턴에 귀속한다.
+                    $hasSubagents = ($childTps.Count -gt 0)
+                    $offset = if (-not $hasSubagents -and $k -and $k.Offset -le $fi.Length) { [long]$k.Offset } else { [long]0 }
+                    $defProj = if ($agProjectMap.ContainsKey($convId)) { [string]$agProjectMap[$convId] } else { "" }
+                    $res = $null
+                    try { $res = [AgyUsage.Scanner]::ScanAgyFile($tp, $offset, $defProj) } catch { continue }
+
+                    if ($hasSubagents -and $res.Questions.Count -gt 0) {
+                        foreach ($ctp in $childTps) {
+                            $subRes = $null
+                            try { $subRes = [AgyUsage.Scanner]::ScanAgySubagentFile($ctp) } catch { $subRes = $null }
+                            if ($null -eq $subRes -or $subRes.Calls -le 0) { continue }
+                            $targetQ = $null
+                            if ($subRes.FirstTs) {
+                                foreach ($candQ in $res.Questions) {
+                                    if ([string]::CompareOrdinal($candQ.QTs, $subRes.FirstTs) -le 0) {
+                                        $targetQ = $candQ
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                            if ($null -eq $targetQ) { $targetQ = $res.Questions[0] }
+                            [AgyUsage.Scanner]::MergeSubagent($targetQ, $subRes)
+                        }
+                    }
+
+                    $session = "agy:" + $convId
+                    $kept = @($res.Questions | Where-Object { $_.QTs -ge $cutIso })
+                    Invoke-AgyDbTransaction $db {
+                        if ($offset -eq 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@($session)) }
+                        elseif ($res.Questions.Count -gt 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ? AND q_ts >= ?", [object[]]@($session, [string]$res.Questions[0].QTs)) }
+                        foreach ($q in $kept) {
+                            $mode = if ($q.TaskIds.Count -gt 0) { 'delegate' } elseif ($q.HasTool) { 'direct' } else { 'chat' }
+                            [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cc1h_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model, model_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                [object[]]@($session, [string]$q.QTs, [string]$q.Project, $mode, [string]$q.Model, '', [long]$q.DurSec, [long]$q.Calls, [long]$q.In, [long]0, [long]0, [long]$q.Cr, [long]$q.Out,
+                                    (@($q.TaskIds) -join ','), [string]$q.Preview, $(if ($q.Auto) { [long]1 } else { [long]0 }), [string]$q.EndTs,
+                                    $(if ($q.CtxTokens -gt 0) { [long]$q.CtxTokens } else { $null }), $(if ($q.CtxModel) { [string]$q.CtxModel } else { $null }),
+                                    $(if ($q.ModelTokensJson) { [string]$q.ModelTokensJson } else { $null })))
+                        }
+                        [void]$db.Execute("INSERT OR REPLACE INTO usage_files (path, offset, mtime) VALUES (?,?,?)", [object[]]@($tp, [long]$res.NextOffset, $stamp))
+                    } | Out-Null
+                    $out.Files++
+                    $out.Questions += $kept.Count
+                }
             }
         }
 
@@ -831,7 +1204,7 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                         if ($agQTs -ge $cutIso) {
                             $agEndTs = if ($tMeta.EndTs) { $tMeta.EndTs } else { $agQTs }
                             if (-not $agEx) {
-                                [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,'delegate',?,'',?,0,0,0,0,0,?,?,0,?,NULL,NULL)",
+                                [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cc1h_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,'delegate',?,'',?,0,0,0,0,0,0,?,?,0,?,NULL,NULL)",
                                     [object[]]@($agySessKey, $agQTs, [string]$tMeta.Project, $metaSrcModel, [long]$tMeta.DurSec, $tid, [string]$tMeta.Preview, $agEndTs))
                                 $own = @{ Session = $agySessKey; QTs = $agQTs }
                                 $owner[$tid] = $own
@@ -1057,8 +1430,10 @@ function Resolve-AgyContextWindow($Map, [string]$ModelId) {
     return $null
 }
 
-function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collecting = $false, [int]$RowLimit = 200, [string]$RuntimeDir = "", [string]$ProjectsDir = "", [datetime]$NowUtc = [datetime]::MinValue) {
+function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collecting = $false, [int]$RowLimit = 200, [string]$RuntimeDir = "", [string]$ProjectsDir = "", [datetime]$NowUtc = [datetime]::MinValue, [string]$Client = "") {
     if (@(7, 30, 90) -notcontains $Days) { $Days = 7 }
+    $normClient = if ($null -ne $Client) { $Client.Trim().ToLowerInvariant() } else { "" }
+    if (@("", "claude", "agy", "claude_direct", "agy_direct", "agy_delegate") -notcontains $normClient) { $normClient = "" }
     $evalNow = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
 
     if (-not (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
@@ -1076,6 +1451,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
     $rows = @()
     $updated = $null
     $taskInfo = @{}
+    $runningModels = @{}
     $taskModelsMap = @{}
     $claudeUsageMap = @{}
     $subQuotasMap = @{}
@@ -1093,6 +1469,35 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 $marks = (@($chunk | ForEach-Object { '?' }) -join ',')
                 foreach ($t in $db.Query("SELECT task_id, model, status, elapsed_sec, tried_models, input_tokens, output_tokens, total_tokens, timestamp, context_tokens, account, fallback_from FROM tasks WHERE task_id IN ($marks)", [object[]]$chunk)) {
                     $taskInfo[[string]$t['task_id']] = $t
+                }
+            }
+            # 아직 끝나지 않아 tasks 행이 없는 작업은 running\<ID>.json 의 model 을 읽는다
+            $runDir = if ($RuntimeDir) { Join-Path $RuntimeDir "running" } else { "" }
+            if ($runDir -and (Test-Path -LiteralPath $runDir -PathType Container)) {
+                foreach ($tid in $allIds) {
+                    if (-not $tid -or $runningModels.ContainsKey($tid)) { continue }
+                    if ($taskInfo.ContainsKey($tid) -and $taskInfo[$tid]['model']) { continue }
+                    if ($tid -notmatch '^[A-Za-z0-9_-]+$') { continue }
+                    $claimPath = Join-Path $runDir ($tid + ".json")
+                    if (-not (Test-Path -LiteralPath $claimPath -PathType Leaf)) { continue }
+                    $fs = $null
+                    $sr = $null
+                    try {
+                        $fs = New-Object System.IO.FileStream($claimPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+                        $rawClaim = $sr.ReadToEnd()
+                        if ($rawClaim) { $rawClaim = $rawClaim.TrimStart([char]0xFEFF) }
+                        if ($rawClaim -and $rawClaim.Trim()) {
+                            $cObj = ConvertFrom-Json -InputObject $rawClaim -ErrorAction Stop
+                            if ($cObj -and $cObj.PSObject.Properties['model'] -and $cObj.model) {
+                                $rm = ([string]$cObj.model).Trim()
+                                if ($rm) { $runningModels[$tid] = $rm }
+                            }
+                        }
+                    } catch {} finally {
+                        if ($sr) { try { $sr.Dispose() } catch {} }
+                        if ($fs) { try { $fs.Dispose() } catch {} }
+                    }
                 }
             }
             # 위임 카드가 보이는 Claude 토큰(본 세션 · 서브 합계)은 claude_usage 에 얼려 둔 JSON 을 쓴다
@@ -1148,10 +1553,12 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
         return @{ Ok = $false; Val = 0.0 }
     }
     $buildQuotaSide = {
-        param([double]$CostUnits, [long]$RawTokens, $AtEst, $MeasuredObj = $null)
+        param([double]$CostUnits, [long]$RawTokens, $AtEst, $MeasuredObj = $null, $EstTokens = $null)
         if ($null -eq $AtEst) { return $null }
+        $estTokVal = if ($null -ne $EstTokens) { [long]$EstTokens } else { $RawTokens }
         $side = [ordered]@{
             raw_tokens = $RawTokens
+            est_tokens = $estTokVal
             cost_units = [math]::Round($CostUnits, 2)
         }
         $hasAny = $false
@@ -1178,6 +1585,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 est_cost  = [long]$wkSrc.est_cost
                 share_pct = $(if ($CostUnits -gt 0.0) { [math]::Round((100.0 * $CostUnits / [double]$wkSrc.est_cost), 2) } else { 0.0 })
             }
+            if ($wkSrc.Contains("initial") -and $wkSrc.initial) { $wk["initial"] = $true }
             if ($wkSrc.Contains("backfill") -and $wkSrc.backfill) {
                 $wk["backfill"] = $true
                 if ($wkSrc.Contains("estimated_at")) { $wk["estimated_at"] = [string]$wkSrc.estimated_at }
@@ -1199,6 +1607,14 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
     $items = New-Object System.Collections.ArrayList
     foreach ($r in $rows) {
         $isAgyCaller = ([string]$r['session']).StartsWith('agy:')
+        $rowMode = [string]$r['mode']
+        if ($normClient) {
+            if ($normClient -eq 'claude' -and $isAgyCaller) { continue }
+            elseif ($normClient -eq 'agy' -and -not $isAgyCaller) { continue }
+            elseif ($normClient -eq 'claude_direct' -and ($isAgyCaller -or $rowMode -ne 'direct')) { continue }
+            elseif ($normClient -eq 'agy_direct' -and (-not $isAgyCaller -or $rowMode -ne 'direct')) { continue }
+            elseif ($normClient -eq 'agy_delegate' -and $rowMode -ne 'delegate') { continue }
+        }
         $rawSrcModel = [string]$r['claude_model']
         $srcClient = if ($isAgyCaller) { "antigravity" } else { "" }
         $srcModel = if ($isAgyCaller) { $rawSrcModel } else { "" }
@@ -1219,17 +1635,42 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
         $agentEffort = if ($r.ContainsKey('agent_effort') -and $null -ne $r['agent_effort']) { [string]$r['agent_effort'] } else { "" }
         $agentLabel = ConvertTo-AgyUsageClaudeLabel $agent $agentEffort
         $agy = [string]$r['agy_models']
+        if ([string]$r['mode'] -eq 'delegate' -and -not $agy -and $runningModels.Count -gt 0) {
+            $rmList = New-Object System.Collections.ArrayList
+            foreach ($tid in ([string]$r['task_ids'] -split ',')) {
+                if ($tid -and $runningModels.ContainsKey($tid)) {
+                    $rm = $runningModels[$tid]
+                    if ($rm -and ($rmList -notcontains $rm)) { [void]$rmList.Add($rm) }
+                }
+            }
+            if ($rmList.Count -gt 0) { $agy = $rmList -join ',' }
+        }
         $agyShort = ConvertTo-AgyUsageAgyShort $agy
+        $rowTaskIds = @(([string]$r['task_ids'] -split ',') | Where-Object { $_ })
         $combo = if ([string]$r['mode'] -eq 'delegate') {
             $left = if ($isAgyCaller) { $(if ($srcLabel) { $srcLabel } else { 'Antigravity' }) } elseif ($claudeLabel) { $claudeLabel } else { '?' }
             if ($agentLabel) { $left = "{0} › 서브 {1}" -f $left, $agentLabel }
-            "{0} → {1}" -f $left, $(if ($agyShort) { $agyShort } else { '?' })
+            $comboRight = if ($agyShort) {
+                $agyShort
+            } else {
+                $nTasks = $rowTaskIds.Count
+                $tOk = if ($null -eq $r['task_ok'] -or $r['task_ok'] -is [System.DBNull]) { [long]0 } else { [long]$r['task_ok'] }
+                $tFail = if ($null -eq $r['task_fail'] -or $r['task_fail'] -is [System.DBNull]) { [long]0 } else { [long]$r['task_fail'] }
+                $tCancel = if ($null -eq $r['task_cancel'] -or $r['task_cancel'] -is [System.DBNull]) { [long]0 } else { [long]$r['task_cancel'] }
+                if ($nTasks -ge 1 -and $tOk -eq 0 -and ($tFail + $tCancel) -eq $nTasks) {
+                    if ($tFail -eq 0) { '(취소)' } elseif ($tCancel -eq 0) { '(실패)' } else { '(실패 · 취소)' }
+                } else {
+                    '?'
+                }
+            }
+            "{0} → {1}" -f $left, $comboRight
         } elseif ($isAgyCaller) {
             $(if ($srcLabel) { $srcLabel } else { 'Antigravity' })
-        } else { $(if ($claudeLabel) { $claudeLabel } else { '?' }) }
+        } else {
+            if ($claudeLabel) { $claudeLabel } elseif ([long]$r['calls'] -eq 0) { '(응답 없음)' } else { '?' }
+        }
         # 각 위임 작업 중 한도 · 과부하로 앞 모델이 실패하고 다른 모델로 넘어간 경우, 그 실패한 모델의 짧은 이름 목록(성공한 작업만 센다)
         $needRowDetail = ($RowLimit -le 0 -or $items.Count -lt $RowLimit)
-        $rowTaskIds = @(([string]$r['task_ids'] -split ',') | Where-Object { $_ })
         [string[]]$agyFailed = @()
         if ($needRowDetail) {
             $failedList = New-Object System.Collections.ArrayList
@@ -1289,6 +1730,8 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
         })
 
         $qIn = [long]$r['in_tokens']; $qCc = [long]$r['cc_tokens']; $qCr = [long]$r['cr_tokens']; $qOut = [long]$r['out_tokens']
+        $qCc1hRaw = if ($r.ContainsKey('cc1h_tokens') -and $null -ne $r['cc1h_tokens'] -and -not ($r['cc1h_tokens'] -is [System.DBNull])) { [long]$r['cc1h_tokens'] } else { $null }
+        $qCc1h = if ($null -ne $qCc1hRaw) { $qCc1hRaw } else { [long]0 }
         $qCallerTok = $qIn + $qOut
         $qClaudeTok = if ($isAgyCaller) { $null } else { ($qIn + $qCc + $qOut) }
         $qClaudeModels = if (-not $isAgyCaller -and $qClaudeTok -gt 0) {
@@ -1310,9 +1753,9 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             if (-not $isAgyCaller) {
                 # 질문 하나의 모든 토큰(위임 카드와 같은 항목): agy 는 작업별 실제 모델 합, Claude 는 본 세션 · 서브
                 # 장부 total 은 cache_read 를 제외한 input + cache_write + output 으로 통일한다.
-                $sumU = { param($List) $o = [ordered]@{ total = [int64]0; calls = [int64]0; input = [int64]0; cache_write = [int64]0; cache_read = [int64]0; output = [int64]0 }
+                $sumU = { param($List) $o = [ordered]@{ total = [int64]0; calls = [int64]0; input = [int64]0; cache_write = [int64]0; cache_write_1h = [int64]0; cache_read = [int64]0; output = [int64]0 }
                     foreach ($u in @($List)) { if ($null -eq $u) { continue }
-                        foreach ($pair in @(@('calls','calls'), @('input','in'), @('cache_write','cache_write'), @('cache_read','cache_read'), @('output','out'))) {
+                        foreach ($pair in @(@('calls','calls'), @('input','in'), @('cache_write','cache_write'), @('cache_write_1h','cache_write_1h'), @('cache_read','cache_read'), @('output','out'))) {
                             $pv = $u.PSObject.Properties[$pair[1]]; if ($null -ne $pv -and $null -ne $pv.Value) { $o[$pair[0]] += [int64]$pv.Value } } }
                     $o['total'] = [int64]($o['input'] + $o['cache_write'] + $o['output'])
                     return $o }
@@ -1326,12 +1769,12 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                     & $sumU $tkMainList
                 } elseif ($tkMainList.Count -gt 1) {
                     if (($qIn + $qCc + $qCr + $qOut) -gt 0) {
-                        [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_read = [int64]$qCr; output = [int64]$qOut }
+                        [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_write_1h = [int64]$qCc1h; cache_read = [int64]$qCr; output = [int64]$qOut }
                     } else {
                         & $sumU @($tkMainList[0])
                     }
                 } else {
-                    [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_read = [int64]$qCr; output = [int64]$qOut }
+                    [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_write_1h = [int64]$qCc1h; cache_read = [int64]$qCr; output = [int64]$qOut }
                 }
                 $tkSub = if ($tkSubList.Count -gt 0) { & $sumU $tkSubList } else { $null }
                 $tkHasSub = ($null -ne $tkSub -and ($tkSub.total -gt 0 -or $tkSub.calls -gt 0))
@@ -1349,14 +1792,42 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 }
                 $tkClaudeCtx = [pscustomobject][ordered]@{ main = (& $mkCtx $ctxMainTok $ctxMainModel $ctxWinCfg.claude); sub = (& $mkCtx $ctxSubTok $ctxSubModel $ctxWinCfg.claude) }
                 $tkClaude = [pscustomobject][ordered]@{
-                    context     = $tkClaudeCtx
-                    total       = [int64]($tkMain.total + $(if ($tkHasSub) { $tkSub.total } else { 0 }))
-                    input       = [int64]($tkMain.input + $(if ($tkHasSub) { $tkSub.input } else { 0 }))
-                    cache_write = [int64]($tkMain.cache_write + $(if ($tkHasSub) { $tkSub.cache_write } else { 0 }))
-                    cache_read  = [int64]($tkMain.cache_read + $(if ($tkHasSub) { $tkSub.cache_read } else { 0 }))
-                    output      = [int64]($tkMain.output + $(if ($tkHasSub) { $tkSub.output } else { 0 }))
-                    main        = [pscustomobject]$tkMain
-                    sub         = $(if ($tkHasSub) { [pscustomobject]$tkSub } else { $null })
+                    context        = $tkClaudeCtx
+                    total          = [int64]($tkMain.total + $(if ($tkHasSub) { $tkSub.total } else { 0 }))
+                    input          = [int64]($tkMain.input + $(if ($tkHasSub) { $tkSub.input } else { 0 }))
+                    cache_write    = [int64]($tkMain.cache_write + $(if ($tkHasSub) { $tkSub.cache_write } else { 0 }))
+                    cache_write_1h = [int64]($tkMain.cache_write_1h + $(if ($tkHasSub) { $tkSub.cache_write_1h } else { 0 }))
+                    cache_read     = [int64]($tkMain.cache_read + $(if ($tkHasSub) { $tkSub.cache_read } else { 0 }))
+                    output         = [int64]($tkMain.output + $(if ($tkHasSub) { $tkSub.output } else { 0 }))
+                    main           = [pscustomobject]$tkMain
+                    sub            = $(if ($tkHasSub) { [pscustomobject]$tkSub } else { $null })
+                }
+            }
+            $qCallerModels = @()
+            if ($isAgyCaller -and $r.ContainsKey('model_tokens') -and $null -ne $r['model_tokens'] -and -not ($r['model_tokens'] -is [System.DBNull])) {
+                $mtRaw = ([string]$r['model_tokens']).Trim()
+                if ($mtRaw) {
+                    try {
+                        $mtParsed = @((ConvertFrom-Json -InputObject $mtRaw -ErrorAction Stop) | ForEach-Object { $_ })
+                        $mtList = New-Object System.Collections.ArrayList
+                        foreach ($me in $mtParsed) {
+                            if ($null -eq $me -or -not $me.model) { continue }
+                            $mIn = [int64]$me.input
+                            $mCa = [int64]$me.cache
+                            $mOu = [int64]$me.output
+                            $mCl = if ($me.PSObject.Properties['calls'] -and $null -ne $me.calls) { [int]$me.calls } else { 0 }
+                            [void]$mtList.Add([pscustomobject][ordered]@{
+                                model    = [string]$me.model
+                                input    = $mIn
+                                cache    = $mCa
+                                output   = $mOu
+                                thinking = [int64]0
+                                total    = [int64]($mIn + $mOu)
+                                calls    = $mCl
+                            })
+                        }
+                        if ($mtList.Count -gt 0) { $qCallerModels = @($mtList.ToArray()) }
+                    } catch {}
                 }
             }
             if ($isAgyCaller -and [string]$r['mode'] -ne 'delegate') {
@@ -1364,7 +1835,23 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 $tkAgyCtx = if ($ctxMainTok -gt 0) { $ctxMainTok } else { $null }
                 $tkAgyCtxModel = if ($null -ne $tkAgyCtx) { $ctxMainModel } else { "" }
                 $tkAgyModels = @()
-                if ($qCallerTok -gt 0 -or [long]$r['calls'] -gt 0) {
+                if ($qCallerModels.Count -gt 0) {
+                    $tkAgyModels = @($qCallerModels)
+                    if ($qRealModels.Count -eq 0) {
+                        $qRealModels = @($qCallerModels | ForEach-Object {
+                            [pscustomobject][ordered]@{
+                                model    = [string]$_.model
+                                short    = (ConvertTo-AgyUsageAgyShort ([string]$_.model))
+                                total    = [int64]$_.total
+                                input    = [int64]$_.input
+                                cache    = [int64]$_.cache
+                                output   = [int64]$_.output
+                                thinking = [int64]0
+                                steps    = [int]$_.calls
+                            }
+                        })
+                    }
+                } elseif ($qCallerTok -gt 0 -or [long]$r['calls'] -gt 0) {
                     $mId = if ($rawSrcModel) { $rawSrcModel } else { 'antigravity' }
                     $tkAgyModels = @([pscustomobject][ordered]@{ model = $mId; input = $qIn; cache = $qCr; output = $qOut; thinking = [int64]0; total = $qCallerTok; calls = [int]$r['calls'] })
                     if ($qRealModels.Count -eq 0) {
@@ -1444,16 +1931,44 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             if ($null -eq $qEndUtc) { $qEndUtc = $evalNow }
 
             if (-not $isAgyCaller -and $null -ne $claudeInternal -and (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
-                $cRawAll = $qIn + $qCc + $qCr + $qOut
-                $cCost = if ($cRawAll -gt 0 -and $null -ne $claudeCostCfg -and (Get-Command Get-ClaudeMessageCostUnits -ErrorAction SilentlyContinue)) {
-                    Get-ClaudeMessageCostUnits ([string]$r['claude_model']) ([double]$qIn) ([double]$qCc) ([double]$qCr) ([double]$qOut) $claudeCostCfg
-                } else { 0.0 }
-                if ($tkHasSub) {
-                    $subRaw = [int64]($tkSub.input + $tkSub.cache_write + $tkSub.cache_read + $tkSub.output)
-                    $cRawAll += $subRaw
-                    if ($subRaw -gt 0 -and $null -ne $claudeCostCfg -and (Get-Command Get-ClaudeMessageCostUnits -ErrorAction SilentlyContinue)) {
-                        $subCostModel = if ($ctxSubModel) { $ctxSubModel } elseif ($agentRaw) { $agentRaw } else { [string]$r['claude_model'] }
-                        $cCost += Get-ClaudeMessageCostUnits $subCostModel ([double]$tkSub.input) ([double]$tkSub.cache_write) ([double]$tkSub.cache_read) ([double]$tkSub.output) $claudeCostCfg
+                $cRawAll = 0L
+                $cCost = 0.0
+                $usedClaudeMt = $false
+                if ($r.ContainsKey('model_tokens') -and $null -ne $r['model_tokens'] -and -not ($r['model_tokens'] -is [System.DBNull])) {
+                    $cmtRaw = ([string]$r['model_tokens']).Trim()
+                    if ($cmtRaw -and $null -ne $claudeCostCfg -and (Get-Command Get-ClaudeMessageCostUnits -ErrorAction SilentlyContinue)) {
+                        try {
+                            $cmtParsed = @((ConvertFrom-Json -InputObject $cmtRaw -ErrorAction Stop) | ForEach-Object { $_ })
+                            foreach ($me in $cmtParsed) {
+                                if ($null -eq $me -or -not $me.model) { continue }
+                                $mIn = [int64]$me.input
+                                $mCc = if ($me.PSObject.Properties['cc'] -and $null -ne $me.cc) { [int64]$me.cc } else { 0L }
+                                $mCc1h = if ($me.PSObject.Properties['cc1h'] -and $null -ne $me.cc1h) { [int64]$me.cc1h } else { 0L }
+                                $mCr = [int64]$me.cache
+                                $mOut = [int64]$me.output
+                                $mTot = $mIn + $mCc + $mCr + $mOut
+                                if ($mTot -gt 0) {
+                                    $cRawAll += $mTot
+                                    $cCost += Get-ClaudeMessageCostUnits ([string]$me.model) ([double]$mIn) ([double]$mCc) ([double]$mCr) ([double]$mOut) $claudeCostCfg ([double]$mCc1h)
+                                    $usedClaudeMt = $true
+                                }
+                            }
+                        } catch { $usedClaudeMt = $false; $cRawAll = 0L; $cCost = 0.0 }
+                    }
+                }
+                if (-not $usedClaudeMt) {
+                    $cRawAll = $qIn + $qCc + $qCr + $qOut
+                    $cCost = if ($cRawAll -gt 0 -and $null -ne $claudeCostCfg -and (Get-Command Get-ClaudeMessageCostUnits -ErrorAction SilentlyContinue)) {
+                        Get-ClaudeMessageCostUnits ([string]$r['claude_model']) ([double]$qIn) ([double]$qCc) ([double]$qCr) ([double]$qOut) $claudeCostCfg ([double]$qCc1h)
+                    } else { 0.0 }
+                    if ($tkHasSub) {
+                        $subRaw = [int64]($tkSub.input + $tkSub.cache_write + $tkSub.cache_read + $tkSub.output)
+                        $cRawAll += $subRaw
+                        if ($subRaw -gt 0 -and $null -ne $claudeCostCfg -and (Get-Command Get-ClaudeMessageCostUnits -ErrorAction SilentlyContinue)) {
+                            $subCostModel = if ($ctxSubModel) { $ctxSubModel } elseif ($agentRaw) { $agentRaw } else { [string]$r['claude_model'] }
+                            $subCc1h = if ($tkSub.Contains('cache_write_1h') -and $null -ne $tkSub['cache_write_1h']) { [double]$tkSub['cache_write_1h'] } else { 0.0 }
+                            $cCost += Get-ClaudeMessageCostUnits $subCostModel ([double]$tkSub.input) ([double]$tkSub.cache_write) ([double]$tkSub.cache_read) ([double]$tkSub.output) $claudeCostCfg $subCc1h
+                        }
                     }
                 }
                 $cAtEst = Get-LimitsEstimateAtTime $claudeInternal.Timeline $claudeInternal.WeekGroups $qEndUtc
@@ -1461,17 +1976,30 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 if ($null -ne $cSide) { $qQuota["claude"] = $cSide }
             }
 
+            $callerAgyCost = 0.0
+            $callerAgyRaw = 0L
+            if ($isAgyCaller -and $qCallerTok -gt 0) {
+                $callerAgyRaw = $qIn + $qCr + $qOut
+                if ($null -ne $agyCostCfg -and (Get-Command Get-AgyTaskCostUnits -ErrorAction SilentlyContinue)) {
+                    $mId = if ($rawSrcModel) { $rawSrcModel } else { 'antigravity' }
+                    $cModels = if ($qCallerModels.Count -gt 0) { $qCallerModels } else { @([pscustomobject]@{ model = $mId; input = $qIn; cache = $qCr; output = $qOut }) }
+                    $cInf = @{ Model = $mId; InputTokens = [double]$qIn; OutputTokens = [double]$qOut; HasInOut = $true; TotalTokens = [double]$qCallerTok }
+                    $callerAgyCost = Get-AgyTaskCostUnits $cInf $cModels $agyCostCfg
+                }
+            }
+
             if ([string]$r['mode'] -eq 'delegate' -and $rowTaskIds.Count -gt 0 -and $null -ne $agyInternal -and (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
-                $qAgyCost = 0.0
-                $qAgyRaw = 0L
+                $qAgyCost = $callerAgyCost
+                $qAgyRaw = $callerAgyRaw
+                $qAgyEstTok = $callerAgyRaw
                 $agyRefUtc = $qEndUtc
                 $qMeasured = $null
-                $hasPrimaryAgyTask = $false
+                $hasPrimaryAgyUsage = ($callerAgyCost -gt 0.0)
                 foreach ($tid in $rowTaskIds) {
                     $ti = $taskInfo[$tid]
                     $tiAcct = if ($ti -and $ti['account']) { ([string]$ti['account']).Trim().ToLowerInvariant() } else { "primary" }
                     if ($tiAcct -ne "primary") { continue }
-                    $hasPrimaryAgyTask = $true
+                    $hasPrimaryAgyUsage = $true
                     if ($ti) {
                         $inR = & $tryDblVal $ti['input_tokens']
                         $outR = & $tryDblVal $ti['output_tokens']
@@ -1481,8 +2009,15 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                         $hasIO = (($inR.Ok -or $outR.Ok) -and ($inV + $outV -gt 0.0))
                         $totV = if ($totR.Ok -and $totR.Val -gt 0.0) { $totR.Val } elseif ($hasIO) { $inV + $outV } else { 0.0 }
                         $qAgyRaw += [long][math]::Round($totV)
+                        $tModels = if ($taskModelsMap.ContainsKey($tid)) { @($taskModelsMap[$tid]) } else { @() }
+                        $tCacheSum = 0.0
+                        foreach ($tm in $tModels) {
+                            if ($null -eq $tm) { continue }
+                            $caR = & $tryDblVal $tm.cache
+                            if ($caR.Ok -and $caR.Val -gt 0.0) { $tCacheSum += $caR.Val }
+                        }
+                        $qAgyEstTok += [long][math]::Round($totV + $tCacheSum)
                         if ($totV -gt 0.0 -and $null -ne $agyCostCfg -and (Get-Command Get-AgyTaskCostUnits -ErrorAction SilentlyContinue)) {
-                            $tModels = if ($taskModelsMap.ContainsKey($tid)) { @($taskModelsMap[$tid]) } else { @() }
                             $tInf = @{ Model = [string]$ti['model']; InputTokens = $inV; OutputTokens = $outV; HasInOut = $hasIO; TotalTokens = $totV }
                             $qAgyCost += Get-AgyTaskCostUnits $tInf $tModels $agyCostCfg
                         }
@@ -1495,27 +2030,19 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                             $mDt = & $parseTsUtc ([string]$estRec.measured_at)
                             if ($null -ne $mDt -and $mDt -gt $agyRefUtc) { $agyRefUtc = $mDt }
                         }
-                        if ($rowTaskIds.Count -eq 1 -and $estRec -and $estRec.Contains("measured")) {
+                        if ($rowTaskIds.Count -eq 1 -and -not $isAgyCaller -and $estRec -and $estRec.Contains("measured")) {
                             $qMeasured = $estRec.measured
                         }
                     }
                 }
-                if ($hasPrimaryAgyTask) {
+                if ($hasPrimaryAgyUsage) {
                     $aAtEst = Get-LimitsEstimateAtTime $agyInternal.Timeline $agyInternal.WeekGroups $agyRefUtc
-                    $aSide = & $buildQuotaSide $qAgyCost $qAgyRaw $aAtEst $qMeasured
+                    $aSide = & $buildQuotaSide $qAgyCost $qAgyRaw $aAtEst $qMeasured $qAgyEstTok
                     if ($null -ne $aSide) { $qQuota["agy"] = $aSide }
                 }
-            } elseif ($isAgyCaller -and [string]$r['mode'] -ne 'delegate' -and $qCallerTok -gt 0 -and $null -ne $agyInternal -and (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
-                $qAgyRaw = $qIn + $qCr + $qOut
-                $qAgyCost = 0.0
-                if ($null -ne $agyCostCfg -and (Get-Command Get-AgyTaskCostUnits -ErrorAction SilentlyContinue)) {
-                    $mId = if ($rawSrcModel) { $rawSrcModel } else { 'antigravity' }
-                    $tModels = @([pscustomobject]@{ model = $mId; input = $qIn; cache = $qCr; output = $qOut })
-                    $tInf = @{ Model = $mId; InputTokens = [double]$qIn; OutputTokens = [double]$qOut; HasInOut = $true; TotalTokens = [double]$qCallerTok }
-                    $qAgyCost = Get-AgyTaskCostUnits $tInf $tModels $agyCostCfg
-                }
+            } elseif ($isAgyCaller -and $callerAgyCost -gt 0.0 -and $null -ne $agyInternal -and (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
                 $aAtEst = Get-LimitsEstimateAtTime $agyInternal.Timeline $agyInternal.WeekGroups $qEndUtc
-                $aSide = & $buildQuotaSide $qAgyCost $qAgyRaw $aAtEst $null
+                $aSide = & $buildQuotaSide $callerAgyCost $callerAgyRaw $aAtEst $null $callerAgyRaw
                 if ($null -ne $aSide) { $qQuota["agy"] = $aSide }
             }
         }
@@ -1541,7 +2068,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 if ($ti) { $d = [double]0; if ([double]::TryParse([string]$ti['elapsed_sec'], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { $sec = [long][math]::Round($d) } }
                 $tOut = [ordered]@{
                     id = [string]$_
-                    model = $(if ($ti -and $ti['model']) { [string]$ti['model'] } else { $null })
+                    model = $(if ($ti -and $ti['model']) { [string]$ti['model'] } elseif ($runningModels.ContainsKey([string]$_)) { $runningModels[[string]$_] } else { $null })
                     status = $(if ($ti -and $ti['status']) { ([string]$ti['status']).ToUpperInvariant() } else { $null })
                     sec = $sec
                     tried = $(if ($ti -and $ti['tried_models']) { [string]$ti['tried_models'] } else { $null })
@@ -1569,7 +2096,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             agent_model = $agent; agent_effort = $agentEffort; agent_label = $agentLabel; agy_models = $agy; combo = $combo
             agy_failed = [string[]]$agyFailed; real_models = [object[]]$qRealModels; claude_models = [object[]]$qClaudeModels
             dur_sec = [long]$r['dur_sec']; calls = [long]$r['calls']
-            tokens = $qClaudeTok; cr_tokens = $rowCrTokens
+            tokens = $qClaudeTok; cc1h_tokens = $(if ($isAgyCaller) { $null } else { $qCc1hRaw }); cr_tokens = $rowCrTokens
             agy_tokens = $rowAgyTokens
             agy_sec = $(if ($null -eq $r['agy_sec']) { $null } else { [long]$r['agy_sec'] })
             task_ids = [string[]]$rowTaskIds
@@ -1626,7 +2153,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
     }
 
     $byModel = New-Object System.Collections.ArrayList
-    foreach ($g in @($items | Group-Object combo | Sort-Object Count -Descending)) {
+    foreach ($g in @($items | Group-Object -Property @{ Expression = { "{0}`0{1}`0{2}" -f [string]$_.combo, [string]$_.mode, $(if ($_.src_client) { '1' } else { '0' }) } } | Sort-Object Count -Descending)) {
         $set = @($g.Group)
         $gRealMap = @{}
         foreach ($it in $set) {
@@ -1647,7 +2174,8 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             }
         })
         [void]$byModel.Add([ordered]@{
-            combo = [string]$g.Name; mode = [string]$set[0].mode; count = $set.Count
+            combo = [string]$set[0].combo; mode = [string]$set[0].mode; count = $set.Count
+            agy_caller = [bool]$set[0].src_client
             dur_median = (Get-AgyUsageMedian @($set | ForEach-Object { $_.dur_sec }))
             tokens_median = (Get-AgyUsageMedian @($set | ForEach-Object { $_.tokens }))
             agy_tokens_median = (Get-AgyUsageMedian @($set | ForEach-Object { $_.agy_tokens }))
@@ -1713,6 +2241,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
         updated_at = $updated
         collecting = $Collecting
         days = $Days
+        client = $normClient
         summary = $summary
         limits = $limitsSummary
         by_model = [object[]]$byModel.ToArray()

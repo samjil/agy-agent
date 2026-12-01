@@ -240,7 +240,10 @@ function Initialize-AgySqlite {
 #   25: usage_questions 에 본 세션에서 가장 컸던 한 호출의 컨텍스트(ctx_tokens · ctx_model) 추가. 열을 더할 때 usage_files 를 비워 예전 질문도 다시 계산한다.
 #   26: 다중 계정 풀 지원: tasks 에 account · fallback_from · account_note, agy_sessions 에 account, 부계정 /usage 집계용 sub_quota 표 추가 (usage_files 비우지 않음).
 #   27: 위임 실패·취소 자동 분류 및 처리 표시(ack) 기록용 task_failures 표 추가.
-$script:AgyDbSchemaVersion = 27
+#   28: usage_questions 에 1시간 캐시 쓰기 토큰(cc1h_tokens) 추가. cc_tokens 는 5분+1시간 합계 그대로. usage_files 를 비워 트랜스크립트가 남은 질문은 다시 수집해 채운다.
+#   29: usage_questions 에 모델별 토큰 내역(model_tokens JSON) 추가(서브에이전트 합산 · 다중 모델 정확한 가중치 계산). Antigravity 기록을 다시 수집하도록 usage_files 의 transcript.jsonl 행을 비운다.
+#   30: Claude 대화 기록도 subagents/*.jsonl 합산 및 model_tokens JSON 을 채우도록 usage_files 의 Claude 세션 행을 1회 비워 재수집한다.
+$script:AgyDbSchemaVersion = 30
 $script:AgyDbSchemaSql = @(
     "CREATE TABLE IF NOT EXISTS tasks (
         task_id TEXT PRIMARY KEY NOT NULL,
@@ -318,7 +321,7 @@ $script:AgyDbSchemaSql = @(
         in_tokens INTEGER, cc_tokens INTEGER, cr_tokens INTEGER, out_tokens INTEGER,
         agy_tokens INTEGER, agy_sec INTEGER, task_ids TEXT, task_ok INTEGER, task_fail INTEGER, task_cancel INTEGER,
         reason TEXT, preview TEXT, auto INTEGER DEFAULT 0, end_ts TEXT,
-        ctx_tokens INTEGER, ctx_model TEXT,
+        ctx_tokens INTEGER, ctx_model TEXT, cc1h_tokens INTEGER, model_tokens TEXT,
         PRIMARY KEY(session, q_ts))",
     "CREATE INDEX IF NOT EXISTS idx_usage_questions_ts ON usage_questions(q_ts)"
 )
@@ -368,7 +371,7 @@ function Initialize-AgyDbSchema($Db, [string]$Path = "") {
             [void]$Db.Execute("ALTER TABLE agy_sessions ADD COLUMN account TEXT DEFAULT 'primary'", $null)
         }
 
-        # 스키마 v17/v19/v25: 실측 통계 질문 표 열 보강 (오류 시 롤백해 user_version 이 앞서 올라가지 않게 함)
+        # 스키마 v17/v19/v25/v28: 실측 통계 질문 표 열 보강 (오류 시 롤백해 user_version 이 앞서 올라가지 않게 함)
         $uqCols = @{}
         foreach ($row in @($Db.Query("PRAGMA table_info(usage_questions)", $null))) { if ($row["name"]) { $uqCols[[string]$row["name"]] = $true } }
         $clearUsageFiles = $false
@@ -389,8 +392,25 @@ function Initialize-AgyDbSchema($Db, [string]$Path = "") {
             [void]$Db.Execute("ALTER TABLE usage_questions ADD COLUMN ctx_model TEXT", $null)
             $clearUsageFiles = $true
         }
+        if ($uqCols.Count -gt 0 -and -not $uqCols.ContainsKey('cc1h_tokens')) {
+            [void]$Db.Execute("ALTER TABLE usage_questions ADD COLUMN cc1h_tokens INTEGER", $null)
+            $clearUsageFiles = $true
+        }
+        $clearAgyUsageFiles = $false
+        if ($uqCols.Count -gt 0 -and -not $uqCols.ContainsKey('model_tokens')) {
+            [void]$Db.Execute("ALTER TABLE usage_questions ADD COLUMN model_tokens TEXT", $null)
+            $clearAgyUsageFiles = $true
+        }
+        $curVer = if ($verRows.Count -gt 0) { [int64]$verRows[0]["user_version"] } else { 0L }
         if ($clearUsageFiles) {
             [void]$Db.Execute("DELETE FROM usage_files", $null)
+        } else {
+            if ($clearAgyUsageFiles) {
+                [void]$Db.Execute("DELETE FROM usage_files WHERE path LIKE '%transcript.jsonl'", $null)
+            }
+            if ($curVer -eq 29) {
+                [void]$Db.Execute("DELETE FROM usage_files WHERE path NOT LIKE '%transcript.jsonl'", $null)
+            }
         }
         return $false
     }
@@ -763,8 +783,8 @@ function Get-QaRecordsJson([string]$DbPath, [long]$Since = 0) {
     if (-not (Test-Path -LiteralPath $DbPath)) { return ('{{"records":[],"seq":{0},"total":0}}' -f $Since) }
     $db = Open-AgyDb $DbPath
     try {
-        $total = [int64]($db.Query('SELECT COUNT(*) AS n FROM tasks WHERE answer IS NOT NULL', $null))[0]['n']
-        $rows = $db.Query('SELECT * FROM tasks WHERE answer IS NOT NULL AND updated_seq > ? ORDER BY updated_seq', [object[]]@($Since))
+        $total = [int64]($db.Query("SELECT COUNT(*) AS n FROM tasks WHERE answer IS NOT NULL AND task_id NOT LIKE 'subchat_%'", $null))[0]['n']
+        $rows = $db.Query("SELECT * FROM tasks WHERE answer IS NOT NULL AND task_id NOT LIKE 'subchat_%' AND updated_seq > ? ORDER BY updated_seq", [object[]]@($Since))
     } finally { $db.Dispose() }
     $seq = $Since
     $sb = New-Object System.Text.StringBuilder

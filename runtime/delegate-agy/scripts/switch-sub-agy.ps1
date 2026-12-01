@@ -144,7 +144,7 @@ function Invoke-SubAccountSwitch {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     if (-not $RefreshOnly) {
-        Write-Host ("[i] 부계정 [{0}] ({1}\{2}) 로 agy 로그인 세션을 엽니다. 다른 Google 계정으로 로그인한 뒤 창을 닫아 주세요..." -f $slotObj.Id, $ComputerName, $slotObj.WindowsUser) -ForegroundColor Cyan
+        Write-Host ("[i] 부계정 [{0}] ({1}\{2}) 로 Agy 로그인 세션을 엽니다. 다른 Google 계정으로 로그인한 뒤 창을 닫아 주세요..." -f $slotObj.Id, $ComputerName, $slotObj.WindowsUser) -ForegroundColor Cyan
         if ($null -ne $InteractiveRunner) {
             & $InteractiveRunner $slotObj.WindowsUser $ComputerName
         } else {

@@ -35,6 +35,10 @@ function ConvertFrom-AgyUsageText([string]$Text) {
                 foreach ($g in $groups) {
                     if ($null -eq $g) { continue }
                     $gName = if ($g.PSObject.Properties['name']) { ([string]$g.name).Trim() } else { "" }
+                    if ($gName -ieq 'Gemini Models' -and $g.PSObject.Properties['description'] -and $g.description) {
+                        $gDesc = ([string]$g.description).Trim()
+                        if ($gDesc) { $result.gemini_group_desc = $gDesc }
+                    }
                     $buckets = if ($g.PSObject.Properties['buckets']) { @($g.buckets) } else { @() }
                     foreach ($b in $buckets) {
                         if ($null -eq $b) { continue }
@@ -84,6 +88,43 @@ function ConvertFrom-AgyUsageText([string]$Text) {
         }
     }
     return $result
+}
+
+# 직전 sub-quota.json 과 새 /usage 결과를 비교해 계정/플랜 변경 여부를 판정한다.
+# - Gemini Models 그룹 설명(모델 목록)이 바뀌거나
+# - 주간 리셋 시각이 7일 주기 자연 롤오버가 아닌 다른 시각으로 바뀌면 계정 변경으로 간주한다.
+function Test-AgySubAccountChanged($PrevQuota, [string]$NewGroupDesc, [string]$NewWeekReset) {
+    if ($null -eq $PrevQuota) { return $false }
+    $prevDesc = ""
+    if ($PrevQuota -is [System.Collections.IDictionary] -and $PrevQuota.Contains("gemini_group_desc")) {
+        $prevDesc = ([string]$PrevQuota["gemini_group_desc"]).Trim()
+    } elseif ($PrevQuota.PSObject -and $PrevQuota.PSObject.Properties["gemini_group_desc"] -and $null -ne $PrevQuota.gemini_group_desc) {
+        $prevDesc = ([string]$PrevQuota.gemini_group_desc).Trim()
+    }
+    $nd = if ($NewGroupDesc) { $NewGroupDesc.Trim() } else { "" }
+    if ($prevDesc -and $nd -and ($prevDesc -ine $nd)) {
+        return $true
+    }
+
+    $prevReset = ""
+    if ($PrevQuota -is [System.Collections.IDictionary] -and $PrevQuota.Contains("week_reset")) {
+        $prevReset = ([string]$PrevQuota["week_reset"]).Trim()
+    } elseif ($PrevQuota.PSObject -and $PrevQuota.PSObject.Properties["week_reset"] -and $null -ne $PrevQuota.week_reset) {
+        $prevReset = ([string]$PrevQuota.week_reset).Trim()
+    }
+    $nr = if ($NewWeekReset) { $NewWeekReset.Trim() } else { "" }
+    if ($prevReset -and $nr -and ($prevReset -ne $nr)) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+        $d1 = [datetime]::MinValue; $d2 = [datetime]::MinValue
+        if ([datetime]::TryParse($prevReset, $inv, $styles, [ref]$d1) -and [datetime]::TryParse($nr, $inv, $styles, [ref]$d2)) {
+            $absDiff = [Math]::Abs(($d2 - $d1).TotalSeconds)
+            if ($absDiff -gt 120 -and [Math]::Abs($absDiff - 604800.0) -gt 3600) {
+                return $true
+            }
+        }
+    }
+    return $false
 }
 
 # `agy -p "/usage"` 를 콘솔 창 없이 실행해 표준 출력을 돌려준다. 실패하거나 시간 안에 끝나지 않으면 $null.
@@ -225,7 +266,7 @@ function Get-AgyQuotaSnapshot([string]$CacheFile, [int]$MaxAgeSec = 600, [script
                     $rtDir = Split-Path -Path $CacheFile -Parent
                     $e5 = $parsed.Item('gemini_5h')
                     $ew = $parsed.Item('gemini_weekly')
-                    [void](Add-UsageHistory -RuntimeDir $rtDir -Src "agy" -FiveUsed (100 - [int]$e5.pct) -FiveReset ([string]$e5.reset) -WeekUsed (100 - [int]$ew.pct) -WeekReset ([string]$ew.reset) -AtUtc $now)
+                    [void](Add-UsageHistory -RuntimeDir $rtDir -Src "agy" -FiveUsed (100.0 - [double]$e5.pct) -FiveReset ([string]$e5.reset) -WeekUsed (100.0 - [double]$ew.pct) -WeekReset ([string]$ew.reset) -AtUtc $now)
                 }
             } catch {}
         }

@@ -1,6 +1,6 @@
 // app.js
 // samjil 에이전트 통합 대시보드 & 뷰어
-// 2단 사이드바 레이아웃: 대시보드(Home), 세션별 에이전트 위임(QA), 프로젝트별 인수인계(Handoff)
+// 2단 사이드바 레이아웃: 대시보드(Home), 세션별 에이전트 위임(QA), 부계정 채팅(Chat), 실측 통계(Stats)
 (function () {
   "use strict";
 
@@ -18,13 +18,13 @@
     // 1차 네비게이션
     navBtnDashboard:      document.getElementById("nav-btn-dashboard"),
     navBtnQa:             document.getElementById("nav-btn-qa"),
-    navBtnHandoff:        document.getElementById("nav-btn-handoff"),
+    navBtnChat:           document.getElementById("nav-btn-chat"),
     navBtnStats:          document.getElementById("nav-btn-stats"),
 
     // 2차 서브 패널
     subDashboard:         document.getElementById("sidebar-sub-dashboard"),
     subQa:                document.getElementById("sidebar-sub-qa"),
-    subHandoff:           document.getElementById("sidebar-sub-handoff"),
+    subChat:              document.getElementById("sidebar-sub-chat"),
 
     // 대시보드 서브 패널: 최근 세션 바로가기
     quickSessionsList:    document.getElementById("quick-sessions-list"),
@@ -39,19 +39,7 @@
     statusFilter:         document.getElementById("statusfilter"),
     sidebarBackdrop:      document.getElementById("sidebar-backdrop"),
 
-    // Handoff 프로젝트 사이드바
-    handoffProjectCount:  document.getElementById("handoff-project-count"),
-    handoffProjectSearch: document.getElementById("handoff-project-search"),
-    handoffProjectList:   document.getElementById("handoff-project-list"),
-    handoffTreeSort:      document.getElementById("handoff-tree-sort"),
-    handoffDirFilter:     document.getElementById("handoff-dir-filter"),
-    handoffStatusFilter:  document.getElementById("handoff-status-filter"),
-    handoffLegendClaude:  document.getElementById("handoff-legend-claude"),
-    handoffLegendAgy:     document.getElementById("handoff-legend-agy"),
-    handoffAutoBar:       document.getElementById("handoff-auto-bar"),
-
     // 사이드바 푸터 & 컨트롤
-    sidebarQuotas:        document.getElementById("sidebar-quotas"),
     watcherPulseDot:      document.getElementById("watcher-pulse-dot"),
     watcherStatusText:    document.getElementById("watcher-status-text"),
     watcherStartBtn:      document.getElementById("watcher-start"),
@@ -72,8 +60,31 @@
     // 메인 뷰 패널들
     viewDashboard:        document.getElementById("view-dashboard"),
     viewQa:               document.getElementById("view-qa"),
-    viewHandoff:          document.getElementById("view-handoff"),
+    viewChat:             document.getElementById("view-chat"),
     viewStats:            document.getElementById("view-stats"),
+
+    // 부계정 채팅 UI 엘리먼트
+    subchatNewBtn:        document.getElementById("subchat-new-btn"),
+    subchatList:          document.getElementById("subchat-list"),
+    subchatTitle:         document.getElementById("subchat-title"),
+    subchatMeta:          document.getElementById("subchat-meta"),
+    subchatCopyPath:      document.getElementById("subchat-copy-path"),
+    subchatCopyMd:        document.getElementById("subchat-copy-md"),
+    subchatMessages:      document.getElementById("subchat-messages"),
+    subchatComposer:      document.getElementById("subchat-composer"),
+    subchatAttStrip:      document.getElementById("subchat-att-strip"),
+    subchatCwdRow:        document.getElementById("subchat-cwd-row"),
+    subchatCwdInput:      document.getElementById("subchat-cwd-input"),
+    subchatCwdToggle:     document.getElementById("subchat-cwd-toggle"),
+    subchatInput:         document.getElementById("subchat-input"),
+    subchatFileInput:     document.getElementById("subchat-file-input"),
+    subchatAttachBtn:     document.getElementById("subchat-attach-btn"),
+    subchatAccount:       document.getElementById("subchat-account"),
+    subchatFamily:        document.getElementById("subchat-family"),
+    subchatEffort:        document.getElementById("subchat-effort"),
+    subchatStatusMsg:     document.getElementById("subchat-status-msg"),
+    subchatStopBtn:       document.getElementById("subchat-stop-btn"),
+    subchatSendBtn:       document.getElementById("subchat-send-btn"),
     statsQuotasBlock:     document.getElementById("stats-quotas-block"),
     statsQuotasMeta:      document.getElementById("stats-quotas-meta"),
     statsQuotasRefresh:   document.getElementById("stats-quotas-refresh"),
@@ -119,10 +130,7 @@
     dashAttention:        document.getElementById("dash-attention"),
     dashAttentionCount:   document.getElementById("dash-attention-count"),
     dashTimeline:         document.getElementById("dash-timeline"),
-    dashStats:            document.getElementById("dash-stats"),
     btnViewAllQa:         document.getElementById("btn-view-all-qa"),
-    btnViewAllHandoff:    document.getElementById("btn-view-all-handoff"),
-    modelBarsContainer:   document.getElementById("model-bars-container"),
 
     // QA 메인 뷰 내부
     qaCurrentSessionTitle: document.getElementById("qa-current-session-title"),
@@ -135,19 +143,10 @@
     qaDiagChip:           document.getElementById("qa-diag-chip"),
     cards:                document.getElementById("cards"),
     loadMoreBtn:          document.getElementById("loadmore"),
-
-    // Handoff 메인 뷰 내부
-    handoffCurrentProjectTitle: document.getElementById("handoff-current-project-title"),
-    handoffCurrentProjectCount: document.getElementById("handoff-current-project-count"),
-    handoffSearch:        document.getElementById("handoff-search"),
-    handoffBriefCard:    document.getElementById("handoff-brief-card"),
-    briefProjectName:     document.getElementById("brief-project-name"),
-    handoffBriefContent:  document.getElementById("handoff-brief-content"),
-    handoffCards:         document.getElementById("handoff-cards"),
   };
 
   // 애플리케이션 상태
-  var currentNav = "dashboard"; // "dashboard" | "qa" | "handoff" | "stats"
+  var currentNav = "dashboard"; // "dashboard" | "qa" | "chat" | "stats"
   var usageDays = 7;            // 실측 통계의 기간(7 · 30 · 90일)
   var usageData = null;         // /api/usage-stats 의 마지막 응답
   var usageError = "";
@@ -168,16 +167,9 @@
   var QA_CHIP_VISIBLE = 8;       // 접은 상태에서 늘 보이는 최근 세션 칩 수(진행 중·선택된 세션은 더 보인다)
   var currentQaAgy = "";        // ""(범위 안의 모든 agy 세션) | "__none__"(@session 없는 단발성) | agy 세션 이름
   var claudeTree = null;        // 마지막으로 받은 /api/claude/tree 응답
-  var currentHandoffProject = ""; // ""(전체 프로젝트) | 프로젝트 노드 id
-  var currentHandoffSession = ""; // ""(프로젝트 전체) | 세션 노드 id
-  var handoffChannels = {};     // 채널 이름 -> /api/handoff/project 응답 ({name, brief, files, messages})
 
   var allItems = [];            // 전체 완료 QA 레코드
   var pendingItems = [];        // inbox 대기/진행 작업
-  var handoffProjects = [];     // 인수인계 프로젝트 목록
-  var currentHandoffData = null;// 선택된 프로젝트 상세
-  var handoffMessageCache = {}; // 메시지 본문 캐시
-  var openHandoffNums = {};     // 열려 있는 메시지 번호
   var expandedMeta = {};        // 식별 줄을 펼친 카드 키(task_id 또는 data-key)
   var metaMoreSeq = 0;          // aria-controls 연결용 고유 id 번호
 
@@ -187,6 +179,7 @@
   var qaSeq = 0;                // 위임 기록 API 에서 마지막으로 받은 갱신 번호
   var lastPendingKey = "";      // pending 변경 감지 키
   var refreshTimer = null;
+  var refreshRetryTimer = null;
   var watcherStarting = false;   // 켜기 요청 후 켜질 때까지 true
   var updateStarting = false;    // 업데이트 시작 요청 진행 중
   var updatePollTimer = null;    // 업데이트 진행 중 3초마다 /api/status 확인
@@ -202,7 +195,14 @@
 
   function fetchText(url) {
     return fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) { throw new Error(url + " -> HTTP " + res.status); }
+      if (!res.ok) {
+        var err = new Error(url + " -> HTTP " + res.status);
+        err.status = res.status;
+        var retryAfter = res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : "";
+        var busyHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Samjil-Busy") : "";
+        err.busy = (res.status === 503) && Boolean(retryAfter || busyHeader);
+        throw err;
+      }
       return res.text();
     });
   }
@@ -318,7 +318,7 @@
         var splitParts = validModels.map(function (m) {
           return shortAgyModel(m.model);
         });
-        var titleLines = ["실제로 돈 모델별 토큰(입력+출력, agy 대화 기록 기준)"];
+        var titleLines = ["실제로 돈 모델별 토큰(입력+출력, Agy 대화 기록 기준)"];
         validModels.forEach(function (m) {
           var thk = Number(m.thinking) || 0;
           titleLines.push(
@@ -430,10 +430,6 @@
     var s = sec % 60;
     if (m < 60) return m + "분 " + pad2(s) + "초";
     return Math.floor(m / 60) + "시간 " + pad2(m % 60) + "분";
-  }
-
-  function localDateKey(d) {
-    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
   }
 
   // 기록의 모델명. 실패 기록은 model 이 빈 문자열이라, 시도한 모델(tried_models)로 대신한다.
@@ -726,6 +722,9 @@
     if (path === "#/qa") {
       return { nav: "qa", session: params.session || "", project: params.project || "", agy: params.agy || "", task: params.task || "" };
     }
+    if (path === "#/chat") {
+      return { nav: "chat", chat: params.id || "", session: "", project: "" };
+    }
     if (path === "#/stats") {
       return { nav: "stats", session: "", project: "" };
     }
@@ -748,6 +747,8 @@
       if (parts.length > 0) {
         newHash += "?" + parts.join("&");
       }
+    } else if (currentNav === "chat" && typeof subChatCurrentId === "string" && subChatCurrentId) {
+      newHash += "?id=" + encodeURIComponent(subChatCurrentId);
     }
     if (window.location.hash !== newHash) {
       if (typeof saveCurrentScroll === "function") {
@@ -774,7 +775,7 @@
   }
 
   function switchNav(nav, updateUrl) {
-    if (nav !== "dashboard" && nav !== "qa" && nav !== "stats") {
+    if (nav !== "dashboard" && nav !== "qa" && nav !== "chat" && nav !== "stats") {
       nav = "dashboard";
     }
 
@@ -785,7 +786,7 @@
     currentNav = nav;
 
     // 1차 네비게이션 버튼 활성화
-    [els.navBtnDashboard, els.navBtnQa, els.navBtnStats].forEach(function (btn) {
+    [els.navBtnDashboard, els.navBtnQa, els.navBtnChat, els.navBtnStats].forEach(function (btn) {
       if (btn) {
         var isActive = (btn.dataset.nav === nav);
         btn.classList.toggle("active", isActive);
@@ -796,11 +797,14 @@
     // 2차 서브 패널 전환
     if (els.subDashboard) els.subDashboard.style.display = ((nav === "dashboard" || nav === "stats") ? "flex" : "none");
     if (els.subQa) els.subQa.style.display = (nav === "qa" ? "flex" : "none");
+    if (els.subChat) els.subChat.style.display = (nav === "chat" ? "flex" : "none");
 
     // 메인 뷰 전환
     if (els.viewDashboard) els.viewDashboard.style.display = (nav === "dashboard" ? "block" : "none");
     if (els.viewQa) els.viewQa.style.display = (nav === "qa" ? "block" : "none");
+    if (els.viewChat) els.viewChat.style.display = (nav === "chat" ? "flex" : "none");
     if (els.viewStats) els.viewStats.style.display = (nav === "stats" ? "block" : "none");
+    if (els.mainScroll && els.mainScroll.classList) els.mainScroll.classList.toggle("is-chat-mode", nav === "chat");
 
     // 상단 브레드크럼 및 상태 갱신
     updateBreadcrumbs();
@@ -832,6 +836,9 @@
     } else if (nav === "qa") {
       applyQaFilters();
     }
+    if (typeof enterOrLeaveSubChat === "function") {
+      enterOrLeaveSubChat(nav === "chat");
+    }
     if (typeof enterOrLeaveUsageStats === "function") {
       enterOrLeaveUsageStats(nav === "stats");
     }
@@ -843,6 +850,9 @@
     if (currentNav === "dashboard") {
       els.topbarCategory.textContent = "홈";
       els.topbarCurrent.textContent = "대시보드";
+    } else if (currentNav === "chat") {
+      els.topbarCategory.textContent = "부계정 채팅";
+      els.topbarCurrent.textContent = (subChatDetail && subChatDetail.chat && subChatDetail.chat.title) ? subChatDetail.chat.title : "새 대화";
     } else if (currentNav === "qa") {
       els.topbarCategory.textContent = "에이전트 위임";
       if (!currentQaProject) {
@@ -900,8 +910,8 @@
           }
           if (els.watcherStatusText) {
             els.watcherStatusText.textContent = isWatcherAlive
-              ? "agy 워처 켜짐"
-              : (status.manualStop ? "agy 워처 꺼짐 (수동 정지)" : "agy 워처 꺼짐");
+              ? "Agy 워처 켜짐"
+              : (status.manualStop ? "Agy 워처 꺼짐 (수동 정지)" : "Agy 워처 꺼짐");
           }
         }
         updateWatcherStartButton(status);
@@ -1175,59 +1185,6 @@
     });
   }
 
-  // 인수인계 채널 목록 및 모든 채널 상세 로드
-  function loadHandoffProjects(force) {
-    return fetchJson("/api/handoff/projects").then(function (projects) {
-      if (!Array.isArray(projects)) { projects = []; }
-      handoffProjects = projects;
-
-      var loaders = projects.map(function (p) {
-        var cName = p.name;
-        var cached = handoffChannels[cName];
-        if (!force && cached && cached.updated === p.updated && Array.isArray(cached.messages) && cached.messages.length === (p.msgCount || 0)) {
-          return Promise.resolve(cached);
-        }
-        return fetchJson("/api/handoff/project?name=" + encodeURIComponent(cName))
-          .then(function (data) {
-            if (data && typeof data === "object") {
-              handoffChannels[cName] = data;
-              return data;
-            }
-            return cached || { name: cName, brief: "", files: [], messages: [] };
-          })
-          .catch(function (err) {
-            console.warn("Handoff channel load error (" + cName + "):", err);
-            return cached || { name: cName, brief: "", files: [], messages: [] };
-          });
-      });
-
-      return Promise.all(loaders).then(function () {
-        var validMap = {};
-        projects.forEach(function (p) { validMap[p.name] = true; });
-        for (var k in handoffChannels) {
-          if (!validMap[k]) delete handoffChannels[k];
-        }
-        if (currentHandoffProject && !currentHandoffSession && handoffChannels[currentHandoffProject]) {
-          var treeCheck = buildHandoffTree(handoffChannels, claudeTree);
-          var matchProj = treeCheck.some(function (p) { return p.id === currentHandoffProject; });
-          if (!matchProj) {
-            currentHandoffSession = "c:" + currentHandoffProject;
-            currentHandoffProject = QA_UNLINKED;
-          }
-        }
-
-        renderHandoffTree();
-        if (currentNav === "handoff") {
-          renderHandoffView();
-        }
-        return projects;
-      });
-    }).catch(function (err) {
-      console.warn("Handoff projects load error:", err);
-      return [];
-    });
-  }
-
   // ==========================================================================
   // Session Grouping & QA Side-Panel List
   // ==========================================================================
@@ -1328,7 +1285,48 @@
 
   function qaNodeOf(item, tree) {
     var agyUnlinkedId = (typeof QA_AGY_UNLINKED !== "undefined") ? QA_AGY_UNLINKED : "__agy_unlinked__";
+    var isAgy = Boolean(item && (String(item.src_client || "").trim().toLowerCase() === "antigravity" || String(item.src_client || "").trim().toLowerCase() === "agy" || String(item.source || "").trim().toLowerCase() === "agy"));
     var link = (tree && tree.taskLinks && item && item.task_id) ? tree.taskLinks[item.task_id] : null;
+    var srcSess = (item && item.src_session) ? String(item.src_session).trim() : "";
+    var mappedSess = (!srcSess && tree && tree.agyParentMap && item && item.task_id) ? tree.agyParentMap[item.task_id] : srcSess;
+
+    function findInAgyProjects(targetId) {
+      if (!targetId || !tree || !Array.isArray(tree.agyProjects)) return null;
+      for (var ai = 0; ai < tree.agyProjects.length; ai++) {
+        var ap = tree.agyProjects[ai];
+        if (ap && Array.isArray(ap.sessions)) {
+          for (var aj = 0; aj < ap.sessions.length; aj++) {
+            var as = ap.sessions[aj];
+            if (as && as.id === targetId) {
+              return {
+                projectId: ap.id,
+                projectName: ap.name,
+                sessionId: targetId,
+                sessionTitle: as.title ? as.title : targetId.slice(0, 8),
+                source: "agy"
+              };
+            }
+          }
+        }
+      }
+      return null;
+    }
+
+    // Antigravity 에서 보낸 위임(src_client=antigravity/agy)은 Claude 대화 기록에 작업 ID 가 우연히 언급돼도
+    // Claude 프로젝트(tree.taskLinks -> tree.projects)로 오귀속되지 않도록 Antigravity 트리에서만 연결한다.
+    if (isAgy) {
+      var agyHit = findInAgyProjects(mappedSess) || findInAgyProjects(link);
+      if (agyHit) return agyHit;
+      var sNameAgy = (item && item.session != null && String(item.session).trim() !== "") ? String(item.session) : "";
+      return {
+        projectId: agyUnlinkedId,
+        projectName: "Antigravity (연결 안 됨)",
+        sessionId: "u:" + (sNameAgy ? sNameAgy : "__none__"),
+        sessionTitle: sNameAgy ? sNameAgy : "단발성 (세션 없음)",
+        source: "agy"
+      };
+    }
+
     if (link) {
       if (tree && Array.isArray(tree.projects)) {
         for (var i = 0; i < tree.projects.length; i++) {
@@ -1361,63 +1359,18 @@
           }
         }
       }
-      if (tree && Array.isArray(tree.agyProjects)) {
-        for (var ai = 0; ai < tree.agyProjects.length; ai++) {
-          var ap = tree.agyProjects[ai];
-          if (ap && Array.isArray(ap.sessions)) {
-            for (var aj = 0; aj < ap.sessions.length; aj++) {
-              var as = ap.sessions[aj];
-              if (as && as.id === link) {
-                return {
-                  projectId: ap.id,
-                  projectName: ap.name,
-                  sessionId: link,
-                  sessionTitle: as.title ? as.title : link.slice(0, 8),
-                  source: "agy"
-                };
-              }
-            }
-          }
-        }
-      }
+      var linkAgyHit = findInAgyProjects(link);
+      if (linkAgyHit) return linkAgyHit;
     }
-    var srcSess = (item && item.src_session) ? String(item.src_session).trim() : "";
-    var mappedSess = (!srcSess && tree && tree.agyParentMap && item && item.task_id) ? tree.agyParentMap[item.task_id] : srcSess;
-    if (mappedSess && tree && Array.isArray(tree.agyProjects)) {
-      for (var api = 0; api < tree.agyProjects.length; api++) {
-        var ap2 = tree.agyProjects[api];
-        if (ap2 && Array.isArray(ap2.sessions)) {
-          for (var apj = 0; apj < ap2.sessions.length; apj++) {
-            var as2 = ap2.sessions[apj];
-            if (as2 && as2.id === mappedSess) {
-              return {
-                projectId: ap2.id,
-                projectName: ap2.name,
-                sessionId: mappedSess,
-                sessionTitle: as2.title ? as2.title : mappedSess.slice(0, 8),
-                source: "agy"
-              };
-            }
-          }
-        }
-      }
-    }
+    var mappedAgyHit = findInAgyProjects(mappedSess);
+    if (mappedAgyHit) return mappedAgyHit;
+
     // 대기·진행 중인 작업(완료 기록과 달리 timestamp 가 없고 state 가 있다)은 작업 폴더로 세션을 짐작해 본다
     if (item && item.state && !item.timestamp) {
       var guessed = qaGuessSessionByCwd(item, tree);
       if (guessed) return guessed;
     }
-    var isAgy = Boolean(item && (String(item.src_client || "").trim().toLowerCase() === "antigravity" || String(item.src_client || "").trim().toLowerCase() === "agy" || String(item.source || "").trim().toLowerCase() === "agy"));
     var sName = (item && item.session != null && String(item.session).trim() !== "") ? String(item.session) : "";
-    if (isAgy) {
-      return {
-        projectId: agyUnlinkedId,
-        projectName: "Antigravity (연결 안 됨)",
-        sessionId: "u:" + (sName ? sName : "__none__"),
-        sessionTitle: sName ? sName : "단발성 (세션 없음)",
-        source: "agy"
-      };
-    }
     return {
       projectId: QA_UNLINKED,
       projectName: "연결 안 됨",
@@ -1891,19 +1844,6 @@
     return TREE_SORT_DEFAULT;
   }
 
-  // 프로젝트 행의 부제에 보일 "최근 시각": 기록의 최근 시각과 Desktop 세션의 최근 활동 중 늦은 것(기록이 없는 프로젝트도 "-" 대신 시각이 보인다)
-  function treeNodeLatest(node) {
-    var best = String((node && node.latestTime) || "");
-    var list = (node && Array.isArray(node.sessions)) ? node.sessions : [];
-    for (var i = 0; i < list.length; i++) {
-      var t = String(list[i].latestTime || "");
-      var a = String(list[i].lastActivity || "");
-      if (t > best) { best = t; }
-      if (a > best) { best = a; }
-    }
-    return best;
-  }
-
   // opts.dateSource === "records" 이면 날짜 정렬이 위임 기록(agy 작업)의 최근 완료 시각만 본다(Desktop 세션의 최근 활동은 무시하고,
   // 시각이 같거나 기록이 없을 때만 보조 기준으로 쓴다). 기본은 기록과 Desktop 활동 중 늦은 쪽.
   function sortTreeNodes(nodes, mode, opts) {
@@ -2168,505 +2108,6 @@
     };
   }
 
-  function handoffMsgFileOf(msg, channelData) {
-    if (!msg || msg.num == null || !channelData || !Array.isArray(channelData.files)) {
-      return "";
-    }
-    var prefix = String(msg.num) + "-";
-    for (var i = 0; i < channelData.files.length; i++) {
-      var f = channelData.files[i];
-      if (typeof f === "string" && f.indexOf(prefix) === 0) {
-        return f;
-      }
-    }
-    return "";
-  }
-
-  // 세션 연결은 "채널/파일" 키를 먼저 보고, 파일 이름만 나온 기록은 같은 이름이 다른 채널에 없을 때만 쓴다.
-  function handoffLinkOf(tree, channelName, file) {
-    var links = tree && tree.handoffLinks;
-    if (!links || !file) { return null; }
-    if (channelName && links[channelName + "/" + file]) { return links[channelName + "/" + file]; }
-    if (!links[file]) { return null; }
-    for (var cn in handoffChannels) {
-      if (!Object.prototype.hasOwnProperty.call(handoffChannels, cn) || cn === channelName) { continue; }
-      var cf = handoffChannels[cn] && handoffChannels[cn].files;
-      if (Array.isArray(cf) && cf.indexOf(file) >= 0) { return null; }
-    }
-    return links[file];
-  }
-
-  // 세션 id 를 트리에서 찾아 노드로. 세션이 사라졌으면 null.
-  function handoffSessionNodeOf(tree, link) {
-    if (!link) { return null; }
-    if (tree && Array.isArray(tree.projects)) {
-      for (var i = 0; i < tree.projects.length; i++) {
-        var p = tree.projects[i];
-        if (p && Array.isArray(p.sessions)) {
-          for (var j = 0; j < p.sessions.length; j++) {
-            var s = p.sessions[j];
-            if (s && s.id === link) {
-              return {
-                projectId: p.id,
-                projectName: p.name,
-                sessionId: link,
-                sessionTitle: s.title ? s.title : link.slice(0, 8)
-              };
-            }
-          }
-        }
-      }
-    }
-    if (tree && Array.isArray(tree.ungrouped)) {
-      for (var k = 0; k < tree.ungrouped.length; k++) {
-        var us = tree.ungrouped[k];
-        if (us && us.id === link) {
-          return {
-            projectId: QA_UNGROUPED,
-            projectName: "그룹 없음",
-            sessionId: link,
-            sessionTitle: us.title ? us.title : link.slice(0, 8)
-          };
-        }
-      }
-    }
-    return null;
-  }
-
-  // 파일 이름이 기록에 안 남아 연결이 없는 메시지(Claude 가 번호만 출력한 c2a 등)는 머리말의 답장대상으로 이어진 메시지(자기가 답한 쪽, 자기에게 답한 쪽)를
-  // 따라가 가장 가까운(홉이 적은, 같으면 번호가 작은) 연결된 메시지의 세션을 쓴다. 파일 이름 근거의 직접 연결은 호출하는 쪽에서 먼저 쓴다.
-  // 같은 채널 안의 번호끼리만 잇는다(다른 채널의 같은 번호가 섞이지 않게 handoffLinkOf 에 채널 이름을 넘긴다).
-  function handoffChainNodeOf(channelName, msg, channelData, tree) {
-    if (!msg || msg.num == null || !channelData || !Array.isArray(channelData.messages)) { return null; }
-    var neighbors = {};
-    function addEdge(a, b) {
-      if (!a || !b || a === b) { return; }
-      (neighbors[a] = neighbors[a] || []).push(b);
-      (neighbors[b] = neighbors[b] || []).push(a);
-    }
-    var byNum = {};
-    var msgs = channelData.messages;
-    for (var i = 0; i < msgs.length; i++) {
-      var m = msgs[i];
-      if (!m || m.num == null) { continue; }
-      byNum[String(m.num)] = m;
-      if (m.replyTo) { addEdge(String(m.num), String(m.replyTo)); }
-    }
-    var start = String(msg.num);
-    var seen = {};
-    seen[start] = true;
-    var level = [start];
-    while (level.length) {
-      var found = [];
-      var next = [];
-      level.sort();
-      for (var l = 0; l < level.length; l++) {
-        var nbs = neighbors[level[l]] || [];
-        for (var n = 0; n < nbs.length; n++) {
-          var nn = nbs[n];
-          if (seen[nn] || !byNum[nn]) { continue; }
-          seen[nn] = true;
-          next.push(nn);
-          var node = handoffSessionNodeOf(tree, handoffLinkOf(tree, channelName, handoffMsgFileOf(byNum[nn], channelData)));
-          if (node) { found.push({ num: nn, node: node }); }
-        }
-      }
-      if (found.length) {
-        found.sort(function (a, b) { return a.num < b.num ? -1 : (a.num > b.num ? 1 : 0); });
-        return found[0].node;
-      }
-      level = next;
-    }
-    return null;
-  }
-
-  // BRIEF.md 의 "세션 ID: `ID1`, `ID2`" 줄에서 세션 ID 를 모두 꺼낸다(자리표시자 <...> 는 뺀다). handoff-lib.ps1 의 Get-HandoffBriefSessionIds 와 같은 규칙이다.
-  function handoffBriefSessionIds(brief) {
-    var line = /세션\s*ID\*{0,2}\s*[:：]([^\r\n]*)/.exec(String(brief == null ? "" : brief));
-    var ids = [];
-    if (!line) { return ids; }
-    var re = /`([^`]+)`/g, m;
-    while ((m = re.exec(line[1])) !== null) {
-      var id = m[1].trim();
-      if (id && id.charAt(0) !== "<" && ids.indexOf(id) < 0) { ids.push(id); }
-    }
-    return ids;
-  }
-
-  // 세션 전용 채널(BRIEF 에 세션 ID 가 적힌 채널)의 메시지는 그 세션에 붙인다. 세션 기록에 파일 이름이 안 찍혀 연결이 없고 답장대상 이웃도 연결이 없을 때의 마지막 근거다.
-  // 이어서 다시 열어 ID 가 여럿이면 목록의 뒤쪽(최근) 것부터 보고, 트리에 있는 세션만 쓴다.
-  function handoffBriefNodeOf(channelData, tree) {
-    var ids = handoffBriefSessionIds(channelData && channelData.brief);
-    for (var i = ids.length - 1; i >= 0; i--) {
-      var node = handoffSessionNodeOf(tree, ids[i]);
-      if (node) { return node; }
-    }
-    return null;
-  }
-
-  // 메시지의 주인 세션: c2a 는 머리말의 `세션`(Claude 가 쓴 세션 ID — Stop 훅이 적는다), agy 회신(a2c)은 그 회신이 답한 c2a 의 `세션`.
-  // 같은 채널을 세션 둘이 함께 쓸 때 회신을 읽은 세션이 아니라 질문을 보낸 세션에 붙이려는 것이다(읽은 쪽으로 붙이면 엉뚱한 세션에 걸린다).
-  // 세션을 이어서 다시 열면 세션 ID 가 바뀌어 머리말의 세션이 트리에 없을 수 있다. 그때 회신은 질문(c2a) 파일 이름이 나오는 대화 기록의 세션을 따른다
-  // (이어 연 세션의 기록에는 앞선 대화가 이어져 있어 질문 파일 이름이 나온다). 둘 다 없으면(예전 메시지) null — 아래의 기존 근거를 쓴다.
-  function handoffOwnerNodeOf(channelName, msg, channelData, tree) {
-    if (!msg) { return null; }
-    var ask = msg;
-    if (msg.dir === "a2c") {
-      ask = null;
-      if (msg.replyTo && channelData && Array.isArray(channelData.messages)) {
-        for (var i = 0; i < channelData.messages.length; i++) {
-          var m = channelData.messages[i];
-          if (m && String(m.num) === String(msg.replyTo)) { ask = m; break; }
-        }
-      }
-      if (!ask) { return null; }
-    }
-    var sid = String(ask.session || "");
-    var node = sid ? handoffSessionNodeOf(tree, sid) : null;
-    if (node) { return node; }
-    if (msg.dir === "a2c") {
-      return handoffSessionNodeOf(tree, handoffLinkOf(tree, channelName, handoffMsgFileOf(ask, channelData)));
-    }
-    return null;
-  }
-
-  function handoffNodeOf(channelName, msg, channelData, tree) {
-    var owner = handoffOwnerNodeOf(channelName, msg, channelData, tree);
-    if (owner) { return owner; }
-    var file = handoffMsgFileOf(msg, channelData);
-    var link = handoffLinkOf(tree, channelName, file);
-    var direct = handoffSessionNodeOf(tree, link);
-    if (direct) { return direct; }
-    var chained = handoffChainNodeOf(channelName, msg, channelData, tree);
-    if (chained) { return chained; }
-    var bound = handoffBriefNodeOf(channelData, tree);
-    if (bound) { return bound; }
-    var cName = (channelName != null && String(channelName).trim() !== "") ? String(channelName) : "";
-    return {
-      projectId: QA_UNLINKED,
-      projectName: "연결 안 됨",
-      sessionId: "c:" + cName,
-      sessionTitle: cName
-    };
-  }
-
-  function buildHandoffTree(channels, tree) {
-    var projectList = [];
-    var sessionLookup = {};
-
-    if (tree && Array.isArray(tree.projects)) {
-      for (var i = 0; i < tree.projects.length; i++) {
-        var p = tree.projects[i];
-        if (!p) continue;
-        var pNode = {
-          id: p.id,
-          name: p.name || "",
-          total: 0,
-          waiting: 0,
-          latestTime: "",
-          sessions: []
-        };
-        if (Array.isArray(p.sessions)) {
-          for (var j = 0; j < p.sessions.length; j++) {
-            var s = p.sessions[j];
-            if (!s) continue;
-            var sNode = {
-              id: s.id,
-              title: s.title ? s.title : String(s.id || "").slice(0, 8),
-              cwd: s.cwd || "",
-              total: 0,
-              waiting: 0,
-              latestTime: "",
-              archived: Boolean(s.archived),
-              forkOf: s.forkOf || "",
-              lastActivity: s.lastActivity || ""
-            };
-            pNode.sessions.push(sNode);
-            sessionLookup[s.id] = sNode;
-          }
-        }
-        projectList.push(pNode);
-      }
-    }
-
-    var ungroupedNode = null;
-    if (tree && Array.isArray(tree.ungrouped) && tree.ungrouped.length > 0) {
-      ungroupedNode = {
-        id: QA_UNGROUPED,
-        name: "그룹 없음",
-        total: 0,
-        waiting: 0,
-        latestTime: "",
-        sessions: []
-      };
-      for (var u = 0; u < tree.ungrouped.length; u++) {
-        var us = tree.ungrouped[u];
-        if (!us) continue;
-        var usNode = {
-          id: us.id,
-          title: us.title ? us.title : String(us.id || "").slice(0, 8),
-          cwd: us.cwd || "",
-          total: 0,
-          waiting: 0,
-          latestTime: "",
-          archived: Boolean(us.archived),
-          lastActivity: us.lastActivity || ""
-        };
-        ungroupedNode.sessions.push(usNode);
-        sessionLookup[us.id] = usNode;
-      }
-    }
-
-    var unlinkedNode = {
-      id: QA_UNLINKED,
-      name: "연결 안 됨",
-      total: 0,
-      waiting: 0,
-      latestTime: "",
-      sessions: []
-    };
-    var unlinkedSessionMap = {};
-
-    if (channels && typeof channels === "object") {
-      var channelNames = Object.keys(channels);
-      for (var cI = 0; cI < channelNames.length; cI++) {
-        var cName = channelNames[cI];
-        var cData = channels[cName];
-        if (!cData || !Array.isArray(cData.messages)) continue;
-
-        for (var mI = 0; mI < cData.messages.length; mI++) {
-          var msg = cData.messages[mI];
-          if (!msg || typeof msg !== "object") continue;
-
-          var nodeInfo = handoffNodeOf(cName, msg, cData, tree);
-          var time = msg.time || "";
-          var isWaiting = (msg.status === "보냄" || msg.status === "읽음");
-
-          var targetSession = null;
-          if (nodeInfo.projectId === QA_UNLINKED) {
-            targetSession = unlinkedSessionMap[nodeInfo.sessionId];
-            if (!targetSession) {
-              targetSession = {
-                id: nodeInfo.sessionId,
-                title: nodeInfo.sessionTitle,
-                cwd: "",
-                total: 0,
-                waiting: 0,
-                latestTime: "",
-                archived: false,
-                lastActivity: ""
-              };
-              unlinkedSessionMap[nodeInfo.sessionId] = targetSession;
-              unlinkedNode.sessions.push(targetSession);
-            }
-          } else {
-            targetSession = sessionLookup[nodeInfo.sessionId];
-          }
-
-          if (targetSession) {
-            targetSession.total++;
-            if (isWaiting) {
-              targetSession.waiting++;
-            }
-            if (time && (!targetSession.latestTime || time > targetSession.latestTime)) {
-              targetSession.latestTime = time;
-            }
-          }
-        }
-      }
-    }
-
-    function finalizeProject(p) {
-      var validSessions = [];
-      for (var i = 0; i < p.sessions.length; i++) {
-        var s = p.sessions[i];
-        if (s.archived && s.total === 0) {
-          continue;
-        }
-        validSessions.push(s);
-      }
-
-      validSessions.sort(function (a, b) {
-        var aTime = a.latestTime || "";
-        if (a.lastActivity && (!aTime || a.lastActivity > aTime)) {
-          aTime = a.lastActivity;
-        }
-        var bTime = b.latestTime || "";
-        if (b.lastActivity && (!bTime || b.lastActivity > bTime)) {
-          bTime = b.lastActivity;
-        }
-        if (bTime !== aTime) {
-          return bTime > aTime ? 1 : -1;
-        }
-        return (a.title || "").localeCompare(b.title || "");
-      });
-
-      var pTotal = 0;
-      var pWaiting = 0;
-      var pLatest = "";
-
-      for (var j = 0; j < validSessions.length; j++) {
-        var vs = validSessions[j];
-        pTotal += vs.total;
-        pWaiting += vs.waiting;
-        if (vs.latestTime && (!pLatest || vs.latestTime > pLatest)) {
-          pLatest = vs.latestTime;
-        }
-      }
-
-      p.sessions = validSessions;
-      p.total = pTotal;
-      p.waiting = pWaiting;
-      p.latestTime = pLatest;
-    }
-
-    var result = [];
-
-    for (var pIdx = 0; pIdx < projectList.length; pIdx++) {
-      finalizeProject(projectList[pIdx]);
-      result.push(projectList[pIdx]);
-    }
-
-    if (ungroupedNode) {
-      finalizeProject(ungroupedNode);
-      if (ungroupedNode.sessions.length > 0) {
-        result.push(ungroupedNode);
-      }
-    }
-
-    finalizeProject(unlinkedNode);
-    if (unlinkedNode.sessions.length > 0 && unlinkedNode.total > 0) {
-      result.push(unlinkedNode);
-    }
-
-    return result;
-  }
-
-  function handoffFilterTree(nodes, query) {
-    if (!Array.isArray(nodes)) return [];
-    var q = (query == null ? "" : String(query)).trim().toLowerCase();
-    if (!q) {
-      return nodes.slice();
-    }
-    var result = [];
-    for (var i = 0; i < nodes.length; i++) {
-      var p = nodes[i];
-      if (!p) continue;
-      var pName = (p.name || "").toLowerCase();
-      if (pName.indexOf(q) !== -1) {
-        result.push({
-          id: p.id,
-          name: p.name,
-          total: p.total,
-          waiting: p.waiting,
-          latestTime: p.latestTime,
-          sessions: Array.isArray(p.sessions) ? p.sessions.slice() : []
-        });
-      } else {
-        var matchingSessions = [];
-        if (Array.isArray(p.sessions)) {
-          for (var j = 0; j < p.sessions.length; j++) {
-            var s = p.sessions[j];
-            if (s && (s.title || "").toLowerCase().indexOf(q) !== -1) {
-              matchingSessions.push(s);
-            }
-          }
-        }
-        if (matchingSessions.length > 0) {
-          result.push({
-            id: p.id,
-            name: p.name,
-            total: p.total,
-            waiting: p.waiting,
-            latestTime: p.latestTime,
-            sessions: matchingSessions
-          });
-        }
-      }
-    }
-    return result;
-  }
-
-  function handoffMessagesOf(channels, tree, projectId, sessionId) {
-    if (!channels || typeof channels !== "object") return [];
-
-    var list = [];
-    var channelMap = {};
-    var channelCount = 0;
-
-    var cNames = Object.keys(channels);
-    for (var i = 0; i < cNames.length; i++) {
-      var cName = cNames[i];
-      var cData = channels[cName];
-      if (!cData || !Array.isArray(cData.messages)) continue;
-
-      for (var j = 0; j < cData.messages.length; j++) {
-        var msg = cData.messages[j];
-        if (!msg) continue;
-        var node = handoffNodeOf(cName, msg, cData, tree);
-        if (projectId && node.projectId !== projectId) continue;
-        if (sessionId && node.sessionId !== sessionId) continue;
-
-        var file = handoffMsgFileOf(msg, cData);
-        if (!channelMap[cName]) {
-          channelMap[cName] = true;
-          channelCount++;
-        }
-        list.push({
-          msg: msg,
-          channel: cName,
-          file: file,
-          _seq: list.length
-        });
-      }
-    }
-
-    if (channelCount > 1) {
-      list.sort(function (a, b) {
-        var tA = (a.msg && a.msg.time) || "";
-        var tB = (b.msg && b.msg.time) || "";
-        if (tA !== tB) {
-          return tA > tB ? 1 : -1;
-        }
-        return a._seq - b._seq;
-      });
-    }
-
-    return list.map(function (it) {
-      return {
-        msg: it.msg,
-        channel: it.channel,
-        file: it.file
-      };
-    });
-  }
-
-  function findHandoffNodeTitles(treeNodes, projectId, sessionId) {
-    var pName = "";
-    var sTitle = "";
-    if (!projectId) return { projectName: "", sessionTitle: "" };
-    var list = Array.isArray(treeNodes) ? treeNodes : [];
-    for (var i = 0; i < list.length; i++) {
-      var p = list[i];
-      if (p && p.id === projectId) {
-        pName = p.name;
-        if (sessionId && Array.isArray(p.sessions)) {
-          for (var j = 0; j < p.sessions.length; j++) {
-            if (p.sessions[j] && p.sessions[j].id === sessionId) {
-              sTitle = p.sessions[j].title;
-              break;
-            }
-          }
-        }
-        break;
-      }
-    }
-    return {
-      projectName: pName || projectId,
-      sessionTitle: sTitle || sessionId
-    };
-  }
-
   function getQaTreeSortMode() {
     try {
       return normalizeTreeSortMode(localStorage.getItem("samjil.treeSort.qa.v1"));
@@ -2678,20 +2119,6 @@
   function setQaTreeSortMode(mode) {
     try {
       localStorage.setItem("samjil.treeSort.qa.v1", normalizeTreeSortMode(mode));
-    } catch (e) {}
-  }
-
-  function getHandoffTreeSortMode() {
-    try {
-      return normalizeTreeSortMode(localStorage.getItem("samjil.treeSort.handoff.v1"));
-    } catch (e) {
-      return TREE_SORT_DEFAULT;
-    }
-  }
-
-  function setHandoffTreeSortMode(mode) {
-    try {
-      localStorage.setItem("samjil.treeSort.handoff.v1", normalizeTreeSortMode(mode));
     } catch (e) {}
   }
 
@@ -2754,8 +2181,8 @@
 
   // 에이전트 위임 화면의 날짜 정렬은 agy 작업(위임 기록) 시각 기준이라 라벨도 그렇게 보인다
   function qaSortLabel(m) {
-    if (m.value === "recent-desc") return "agy 최근 작업순";
-    if (m.value === "recent-asc") return "agy 오래된 작업순";
+    if (m.value === "recent-desc") return "Agy 최근 작업순";
+    if (m.value === "recent-asc") return "Agy 오래된 작업순";
     return m.label;
   }
 
@@ -2772,20 +2199,6 @@
       els.qaTreeSort.addEventListener("change", function () {
         setQaTreeSortMode(this.value);
         renderQaTree();
-      });
-    }
-    if (els.handoffTreeSort) {
-      els.handoffTreeSort.innerHTML = "";
-      TREE_SORT_MODES.forEach(function (m) {
-        var opt = document.createElement("option");
-        opt.value = m.value;
-        opt.textContent = m.label;
-        els.handoffTreeSort.appendChild(opt);
-      });
-      els.handoffTreeSort.value = getHandoffTreeSortMode();
-      els.handoffTreeSort.addEventListener("change", function () {
-        setHandoffTreeSortMode(this.value);
-        renderHandoffTree();
       });
     }
   }
@@ -2883,7 +2296,7 @@
         badgeHtml = '<span class="pending-pulse-dot" title="진행/대기 중 ' + p.pending + '건"></span> ' + badgeHtml;
       }
 
-      var srcBadge = p.source === "agy" ? '<span class="tree-src-badge is-agy">agy</span>' : '';
+      var srcBadge = p.source === "agy" ? '<span class="tree-src-badge is-agy">Agy</span>' : '';
 
       pItem.innerHTML = [
         '<span class="project-icon">' + icon("folder") + '</span>',
@@ -3050,265 +2463,8 @@
   }
 
   // ==========================================================================
-  // Handoff Tree & Selection Management
+  // 1. 대시보드 뷰 렌더링: 지금 / 확인 필요 / 최근 활동
   // ==========================================================================
-
-  var HANDOFF_TREE_OPEN_KEY = "samjil.handoffTreeOpen.v1";
-
-  function getHandoffTreeOpenMap() {
-    try {
-      var raw = localStorage.getItem(HANDOFF_TREE_OPEN_KEY);
-      if (raw) {
-        var parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object") return parsed;
-      }
-    } catch (e) {}
-    return {};
-  }
-
-  function setHandoffTreeOpen(projectId, isOpen) {
-    if (!projectId) return;
-    try {
-      var map = getHandoffTreeOpenMap();
-      map[projectId] = Boolean(isOpen);
-      localStorage.setItem(HANDOFF_TREE_OPEN_KEY, JSON.stringify(map));
-    } catch (e) {}
-  }
-
-  function isHandoffProjectOpen(projectId, hasSearchQuery) {
-    if (hasSearchQuery) return true;
-    var map = getHandoffTreeOpenMap();
-    if (Object.prototype.hasOwnProperty.call(map, projectId)) {
-      return Boolean(map[projectId]);
-    }
-    if (currentHandoffProject === projectId) return true;
-    return false;
-  }
-
-  function renderHandoffTree() {
-    if (!els.handoffProjectList) return;
-
-    var allNodes = buildHandoffTree(handoffChannels, claudeTree);
-    if (els.handoffProjectCount) {
-      els.handoffProjectCount.textContent = allNodes.length;
-    }
-
-    var q = (els.handoffProjectSearch && els.handoffProjectSearch.value || "").trim().toLowerCase();
-    var filtered = handoffFilterTree(allNodes, q);
-    var sorted = sortTreeNodes(filtered, getHandoffTreeSortMode());
-    var hasQuery = Boolean(q);
-
-    // 전체 메시지 수 계산
-    var totalAllMsgs = 0;
-    if (handoffChannels && typeof handoffChannels === "object") {
-      for (var cKey in handoffChannels) {
-        var cVal = handoffChannels[cKey];
-        if (cVal && Array.isArray(cVal.messages)) {
-          totalAllMsgs += cVal.messages.length;
-        }
-      }
-    }
-
-    var frag = document.createDocumentFragment();
-
-    // 1. [전체 프로젝트] 항목
-    var allItem = document.createElement("div");
-    var isFeedActive = (currentHandoffProject === "" && currentHandoffSession === "");
-    allItem.className = "project-item" + (isFeedActive ? " active" : "");
-    allItem.dataset.project = "";
-    allItem.innerHTML = [
-      '<span class="project-icon">' + icon("feed") + '</span>',
-      '<div class="project-info">',
-      '  <span class="project-name">전체 프로젝트</span>',
-      '  <span class="project-sub session-sub">모든 협의를 시간순으로</span>',
-      '</div>',
-      '<span class="project-badge">' + totalAllMsgs + '</span>'
-    ].join("");
-    makeActivatable(allItem);
-    allItem.onclick = function () { selectHandoffProject(""); };
-    frag.appendChild(allItem);
-
-    // 2. 프로젝트 트리 목록
-    sorted.forEach(function (p) {
-      var isOpen = isHandoffProjectOpen(p.id, hasQuery);
-      var isProjectActive = (currentHandoffProject === p.id && currentHandoffSession === "");
-
-      var pItem = document.createElement("div");
-      var pClass = "project-item tree-project" + (isProjectActive ? " active" : "") + (isOpen ? " open" : "");
-      pItem.className = pClass;
-      pItem.dataset.project = p.id;
-      pItem.setAttribute("role", "treeitem");
-      pItem.setAttribute("aria-expanded", isOpen ? "true" : "false");
-
-      var sessCount = p.sessions ? p.sessions.length : 0;
-      var waitHtml = p.waiting > 0 ? '<span class="tree-time-count who-agy">대기 중 ' + p.waiting + '</span>' : '';
-      // 시각 두 줄: 세션(Desktop 세션의 마지막 활동, 세션 개수 포함) / 인수인계(마지막 메시지 시각)
-      var subHtml = treeTimePairHtml("project-sub session-sub", p, "협의", p.latestTime ? formatRelativeTime(p.latestTime) : "없음", p.latestTime, '<span class="tree-time-count">' + sessCount + '개</span>' + waitHtml);
-
-      var badgeHtml = '<span class="project-badge">' + p.total + '</span>';
-      if (p.waiting > 0) {
-        badgeHtml = '<span class="pending-pulse-dot" title="대기 중 ' + p.waiting + '건"></span> ' + badgeHtml;
-      }
-
-      pItem.innerHTML = [
-        '<span class="project-icon">' + icon("folder") + '</span>',
-        '<div class="project-info">',
-        '  <span class="project-name" title="' + escapeHtml(p.name) + '">' + escapeHtml(p.name) + '</span>',
-        '  ' + subHtml,
-        '</div>',
-        '<span class="tree-chevron" aria-hidden="true"></span>',
-        badgeHtml
-      ].join("");
-
-      makeActivatable(pItem);
-
-      var chevron = pItem.querySelector(".tree-chevron");
-      if (chevron) {
-        chevron.onclick = function (e) {
-          e.stopPropagation();
-          var nextState = !isOpen;
-          setHandoffTreeOpen(p.id, nextState);
-          renderHandoffTree();
-        };
-      }
-
-      pItem.onclick = function () {
-        // 스마트 토글: 이미 이 프로젝트의 전체 목록이 활성화된 상태에서 다시 누를 때만 접기/펼치기 토글
-        // 하위 세션이 선택되어 있거나 다른 프로젝트에서 진입 시에는 항상 목록을 펼친 상태(open)로 유지
-        var isAlreadyProjectActive = (currentHandoffProject === p.id && !currentHandoffSession);
-        var nextOpen = isAlreadyProjectActive ? !isOpen : true;
-        currentHandoffProject = p.id;
-        currentHandoffSession = "";
-        setHandoffTreeOpen(p.id, nextOpen);
-        renderHandoffTree();
-        updateBreadcrumbs();
-        updateHash();
-        renderHandoffView();
-      };
-
-      frag.appendChild(pItem);
-
-      // 세션 목록
-      if (isOpen && p.sessions && p.sessions.length > 0) {
-        var groupDiv = document.createElement("div");
-        groupDiv.className = "tree-children";
-        groupDiv.setAttribute("role", "group");
-
-        p.sessions.forEach(function (s) {
-          var isSessionActive = (currentHandoffProject === p.id && currentHandoffSession === s.id);
-          var sItem = document.createElement("div");
-          sItem.className = "session-item tree-session" + (isSessionActive ? " active" : "") + (s.forkDepth ? " fork-child" : "");
-          if (s.forkDepth) { sItem.style.setProperty("--fork-depth", String(Math.min(s.forkDepth, 3))); sItem.title = "포크한 세션"; }
-          sItem.dataset.session = s.id;
-          sItem.setAttribute("role", "treeitem");
-
-          var sWaitHtml = s.waiting > 0 ? '<span class="tree-time-count who-agy">대기 중 ' + s.waiting + '</span>' : '';
-          var sSubHtml = treeTimePairHtml("session-sub", s, "협의", s.latestTime ? formatRelativeTime(s.latestTime) : "없음", s.latestTime, sWaitHtml);
-
-          var sBadgeHtml = '<span class="session-badge">' + s.total + '</span>';
-          if (s.waiting > 0) {
-            sBadgeHtml = '<span class="pending-pulse-dot" title="대기 중 ' + s.waiting + '건"></span> ' + sBadgeHtml;
-          }
-
-          var archivedHtml = s.archived ? '<span class="tree-archived">(보관됨)</span>' : '';
-
-          sItem.innerHTML = [
-            '<span class="session-icon">' + icon("thread") + '</span>',
-            '<div class="session-info">',
-            '  <span class="session-name" title="' + escapeHtml(s.title) + '">' + escapeHtml(s.title) + archivedHtml + '</span>',
-            '  ' + sSubHtml,
-            '</div>',
-            sBadgeHtml
-          ].join("");
-
-          makeActivatable(sItem);
-          sItem.onclick = function () {
-            selectHandoffSession(s.id, p.id);
-          };
-
-          groupDiv.appendChild(sItem);
-        });
-
-        frag.appendChild(groupDiv);
-      }
-    });
-
-    var prevScroll = els.handoffProjectList.scrollTop;
-    els.handoffProjectList.innerHTML = "";
-    els.handoffProjectList.appendChild(frag);
-    els.handoffProjectList.scrollTop = prevScroll;
-  }
-
-  function selectHandoffProject(id, forceOpen) {
-    if (id && handoffChannels && handoffChannels[id]) {
-      var tree = buildHandoffTree(handoffChannels, claudeTree);
-      var isRealProject = false;
-      for (var pi = 0; pi < tree.length; pi++) {
-        if (tree[pi] && tree[pi].id === id) {
-          isRealProject = true;
-          break;
-        }
-      }
-      if (!isRealProject) {
-        selectHandoffSession("c:" + id, QA_UNLINKED);
-        return;
-      }
-    }
-    currentHandoffProject = id || "";
-    currentHandoffSession = "";
-    if (currentHandoffProject && forceOpen !== false) {
-      setHandoffTreeOpen(currentHandoffProject, true);
-    }
-    renderHandoffTree();
-    updateBreadcrumbs();
-    updateHash();
-    renderHandoffView();
-  }
-
-  function selectHandoffSession(sessionId, projectId) {
-    currentHandoffSession = sessionId || "";
-    if (projectId !== undefined) {
-      currentHandoffProject = projectId || "";
-    } else {
-      if (sessionId) {
-        var tree = buildHandoffTree(handoffChannels, claudeTree);
-        var foundProject = null;
-        for (var i = 0; i < tree.length; i++) {
-          var p = tree[i];
-          if (p && p.sessions) {
-            for (var j = 0; j < p.sessions.length; j++) {
-              if (p.sessions[j] && p.sessions[j].id === sessionId) {
-                foundProject = p.id;
-                break;
-              }
-            }
-          }
-          if (foundProject !== null) break;
-        }
-        if (foundProject !== null) {
-          currentHandoffProject = foundProject;
-        } else {
-          currentHandoffSession = "";
-          currentHandoffProject = "";
-        }
-      } else {
-        currentHandoffProject = "";
-      }
-    }
-    if (currentHandoffProject) {
-      setHandoffTreeOpen(currentHandoffProject, true);
-    }
-    renderHandoffTree();
-    updateBreadcrumbs();
-    updateHash();
-    renderHandoffView();
-  }
-
-  // ==========================================================================
-  // 1. 대시보드 뷰 렌더링: 지금 / 확인 필요 / 최근 활동 / 누적
-  // ==========================================================================
-
-  var STATUS_STEPS = { "보냄": 1, "읽음": 2, "처리됨": 3, "확인함": 4 };
 
   function renderDashboard() {
     if (currentNav !== "dashboard") return;
@@ -3316,7 +2472,6 @@
     renderAccountQuotas();
     renderAttention();
     renderTimeline();
-    renderStats();
     renderQuickSessions();
   }
 
@@ -3378,7 +2533,7 @@
       meta.push('<span><code>~/.samjil/viewer/serve-viewer.ps1</code>을 다시 실행하면 이 화면이 이어서 갱신됩니다.</span>');
     } else if (running) {
       state = "running";
-      statusText = runningCount > 1 ? "agy가 " + runningCount + "건을 동시에 작업 중" : "agy가 작업 중";
+      statusText = runningCount > 1 ? "Agy가 " + runningCount + "건을 동시에 작업 중" : "Agy가 작업 중";
       if (queued > 0) { aside = "대기 " + queued + "건"; }
       title = extractQuestionKeyword(running.question) || "(질문 내용 없음)";
       if (running.model) { meta.push('<span>모델 <code>' + escapeHtml(running.model) + '</code></span>'); }
@@ -3396,7 +2551,7 @@
       clickItem = running;
     } else if (systemStatus && systemStatus.watcherAlive) {
       state = "idle";
-      statusText = "agy 워처 대기 중";
+      statusText = "Agy 워처 대기 중";
       var last = allItems[0];
       if (last) {
         title = "마지막 위임: " + (extractQuestionKeyword(last.question) || "(질문 내용 없음)");
@@ -3409,7 +2564,7 @@
       }
     } else {
       state = "stopped";
-      statusText = "agy 워처가 꺼져 있습니다";
+      statusText = "Agy 워처가 꺼져 있습니다";
       var autoRestart = systemStatus && systemStatus.autoRestart;
       if (systemStatus && systemStatus.manualStop) {
         title = "stop-agy로 끈 상태라 자동으로 켜지 않습니다";
@@ -3477,23 +2632,6 @@
     els.outcomeStrip.setAttribute("aria-label", label);
   }
 
-  function stepsHtml(status) {
-    var step = STATUS_STEPS[status] || 0;
-    var hold = (status === "보류");
-    return '<span class="steps' + (hold ? " on-hold" : "") + '" data-step="' + step + '" title="보냄 → 읽음 → 처리됨 → 확인함">' +
-      '<span class="steps-track" aria-hidden="true"><i></i><i></i><i></i><i></i></span>' +
-      '<span class="steps-label">' + escapeHtml(status || "상태 없음") + '</span></span>';
-  }
-
-  // 핸드오프 채널 이름 -> 워처가 위임 작업 이름(handoff_<이름>_<번호>_<시각>)에 쓰는 이름.
-  // handoff-pump.ps1 의 ConvertTo-HandoffSafeName 와 같은 규칙이다(영문·숫자·한글·_· - 만 남기고 40자까지).
-  function handoffSafeName(name) {
-    var s = String(name == null ? "" : name).replace(/[^A-Za-z0-9가-힣_-]+/g, "-").replace(/^-+|-+$/g, "");
-    if (!s) s = "channel";
-    if (s.length > 40) s = s.substring(0, 40).replace(/-+$/g, "");
-    return s;
-  }
-
   // 토큰 수를 짧게: 1만 이상은 "2.4만", 그 밖에는 천 단위 쉼표.
   function tokenShort(n) {
     n = Number(n) || 0;
@@ -3501,350 +2639,6 @@
   }
 
   function tokenRecordKey(r) { return r && r.task_id ? String(r.task_id) : "t:" + String(r && r.timestamp || ""); }
-
-  // 한 채널의 핸드오프 위임 기록(위임 완료 레코드)에서 "메시지 번호 -> 그 호출이 쓴 토큰"을 만든다.
-  // 레코드의 task_id 는 handoff_<채널>_<c2a 번호>_<시각> 이다. agy 는 채널마다 대화 하나를 이어 쓰고 usage 는 그 대화의 누적값이라,
-  // 같은 대화(session_id)의 앞 호출과의 차이를 "이번 호출이 쓴 양"으로 본다. 앞 호출보다 줄었거나 앞 호출이 없으면(새 대화) 그 값이 곧 이번 호출이다.
-  function handoffUsageIndex(channel, records) {
-    var prefix = "handoff_" + handoffSafeName(channel) + "_";
-    var num = function (v) { var n = parseInt(v, 10); return isNaN(n) ? 0 : n; };
-    var list = [];
-    (Array.isArray(records) ? records : []).forEach(function (r) {
-      var id = r && r.task_id ? String(r.task_id) : "";
-      if (id.indexOf(prefix) !== 0) { return; }
-      var mm = /^(\d{4})_\d+$/.exec(id.slice(prefix.length));
-      if (!mm) { return; }
-      var total = num(r.total_tokens);
-      if (total <= 0) { return; }
-      list.push({
-        num: mm[1], ts: String(r.timestamp || ""), sid: String(r.session_id || r.session || ""), model: String(r.model || ""),
-        input: num(r.input_tokens), output: num(r.output_tokens), thinking: num(r.thinking_tokens), total: total,
-        cum_total: num(r.cum_total_tokens), cum_input: num(r.cum_input_tokens), cum_output: num(r.cum_output_tokens), cum_thinking: num(r.cum_thinking_tokens),
-        usage_basis: r && r.usage_basis ? String(r.usage_basis) : ""
-      });
-    });
-    list.sort(function (a, b) { return a.ts < b.ts ? -1 : (a.ts > b.ts ? 1 : 0); });
-    var prev = {};
-    var out = {};
-    list.forEach(function (c) {
-      var p = prev[c.sid];
-      var baseline = true;
-      var d = { input: c.input, output: c.output, thinking: c.thinking, total: c.total };
-      if (c.usage_basis) {
-        baseline = (c.usage_basis === "own");
-        var cumTotal = c.cum_total || (p ? p.cum_total + c.total : c.total);
-        var cumIn = c.cum_input || (p ? p.cum_in + c.input : c.input);
-        var cumOut = c.cum_output || (p ? p.cum_out + c.output : c.output);
-        var cumThink = c.cum_thinking || (p ? p.cum_think + c.thinking : c.thinking);
-        c.cum_total = cumTotal; c.cum_in = cumIn; c.cum_out = cumOut; c.cum_think = cumThink;
-        out[c.num] = { num: c.num, model: c.model, ts: c.ts, delta: d, cumulative: { input: cumIn, output: cumOut, thinking: cumThink, total: cumTotal }, baseline: baseline };
-      } else {
-        if (p && c.total >= p.total && c.input >= p.input && c.output >= p.output && c.thinking >= p.thinking) {
-          baseline = false;
-          d = { input: c.input - p.input, output: c.output - p.output, thinking: c.thinking - p.thinking, total: c.total - p.total };
-        }
-        out[c.num] = { num: c.num, model: c.model, ts: c.ts, delta: d, cumulative: { input: c.input, output: c.output, thinking: c.thinking, total: c.total }, baseline: baseline };
-      }
-      prev[c.sid] = c;
-    });
-    return out;
-  }
-
-  // 머리줄 칩 글자와 설명(title). 설명은 이 숫자가 대화 누적에서 뺀 증가분이라는 것과 세부 값을 알려 준다.
-  function handoffUsageText(u) {
-    if (!u || !u.delta) { return null; }
-    var d = u.delta, c = u.cumulative;
-    var sign = u.baseline ? "" : "+";
-    var tip = [
-      u.baseline ? "이 대화의 첫 호출(누적값이 곧 이번 호출)" : "이번 호출이 쓴 양 (agy 대화 누적값의 증가분)",
-      "총 " + sign + d.total.toLocaleString() + " · 입력 " + sign + d.input.toLocaleString() + " · 출력 " + sign + d.output.toLocaleString() + " · 사고 " + sign + d.thinking.toLocaleString(),
-      "대화 누적 총 " + c.total.toLocaleString() + " 토큰" + (u.model ? " · " + u.model : "")
-    ].join("\n");
-    return { chip: sign + tokenShort(d.total) + " 토큰", title: tip, delta: d, cumulative: c, baseline: u.baseline };
-  }
-
-  // Claude 가 보낸 c2a 카드의 사용량(근사). u 는 서버(/api/handoff/claude-usage)가 돌려준 호출 하나의 값:
-  //   front = 출력 + 새 입력(이 호출이 한 일의 크기), context = 그 호출이 본 대화 맥락의 크기(캐시에서 다시 읽은 입력 포함).
-  // 맥락은 호출마다 대화 전체가 거의 그대로 다시 읽혀 "이 메시지에 든 양"이 아니라서 앞에 두지 않고 따로 보인다.
-  function claudeUsageText(u) {
-    if (!u || typeof u.front !== "number") { return null; }
-    var n = function (v) { return Number(v || 0).toLocaleString(); };
-    var tip = [
-      "이 메시지를 만든 Claude 호출 한 번의 사용량 (근사치)",
-      "출력 " + n(u.output) + " + 새 입력 " + n(u.newInput) + " = " + n(u.front) + " 토큰",
-      "새 입력 = 이 호출에서 처음 들어간 맥락(일반 입력 + 캐시에 새로 쓴 입력)",
-      "대화 맥락 " + n(u.context) + " 토큰 = 새 입력 + 캐시에서 다시 읽은 " + n(u.cacheRead) + " (맥락 크기이지 이 메시지에 든 양이 아닙니다)",
-      "근사치인 이유: 어느 호출이 메시지를 만들었는지는 기록에 없어 파일이 생긴 시각 바로 앞의 호출로 짐작했고, 그 호출 안의 다른 일도 함께 들어 있으며, 메시지를 만들기까지 이어진 다른 호출은 빠졌습니다." + (u.model ? "\n모델 " + u.model : "")
-    ].join("\n");
-    return { chip: "≈" + tokenShort(u.front) + " 토큰", title: tip, output: u.output, newInput: u.newInput, front: u.front, context: u.context };
-  }
-
-  // 펼친 c2a 카드의 Claude 사용량 줄(agy 쪽 줄과 같은 모양, 앞에는 한 일의 크기, 맥락은 따로).
-  function buildClaudeUsageEl(t) {
-    var el = document.createElement("div");
-    el.className = "handoff-usage is-claude";
-    el.title = t.title;
-    var items = [["출력", t.output.toLocaleString()], ["새 입력", t.newInput.toLocaleString()], ["합계", "≈" + t.front.toLocaleString()]];
-    el.innerHTML = '<span class="handoff-usage-head">Claude 사용량 · 근사</span>' + items.map(function (it) {
-      return '<span class="handoff-usage-item"><span class="handoff-usage-k">' + escapeHtml(it[0]) + '</span> ' + escapeHtml(it[1]) + '</span>';
-    }).join("") + '<span class="handoff-usage-item handoff-usage-ctx"><span class="handoff-usage-k">대화 맥락</span> ' + escapeHtml(t.context.toLocaleString()) + '</span>';
-    return el;
-  }
-
-  // c2a 메시지가 붙은 세션의 기록에서 읽은 값을 세션|생성시각 키로 모아 둔다. 값이 없으면(못 찾음) false 로 두어 다시 묻지 않는다.
-  var claudeUsageStore = {};
-  var claudeUsageAsked = {};
-  var claudeUsageQueue = {};
-  var claudeUsageTimer = null;
-
-  function claudeUsageFor(channel, m) {
-    if (!m || m.dir !== "c2a" || !m.created) { return null; }
-    var node = handoffNodeOf(channel, m, handoffChannels[channel], claudeTree);
-    if (!node || node.projectId === QA_UNLINKED || String(node.sessionId).indexOf("c:") === 0) { return null; }
-    var key = node.sessionId + "|" + m.created;
-    if (Object.prototype.hasOwnProperty.call(claudeUsageStore, key)) { return claudeUsageStore[key] || null; }
-    if (!claudeUsageAsked[key]) {
-      claudeUsageAsked[key] = true;
-      (claudeUsageQueue[node.sessionId] = claudeUsageQueue[node.sessionId] || []).push(m.created);
-      if (!claudeUsageTimer) { claudeUsageTimer = setTimeout(flushClaudeUsage, 0); }
-    }
-    return null;
-  }
-
-  // 모아 둔 요청을 세션별로 한 번에 보내고, 새 값이 있으면 카드를 다시 그린다.
-  function flushClaudeUsage() {
-    claudeUsageTimer = null;
-    var queue = claudeUsageQueue;
-    claudeUsageQueue = {};
-    var sids = Object.keys(queue);
-    if (!sids.length) { return; }
-    Promise.all(sids.map(function (sid) {
-      var all = queue[sid];
-      var batches = [];
-      for (var i = 0; i < all.length; i += 100) { batches.push(all.slice(i, i + 100)); }
-      return Promise.all(batches.map(function (ts) {
-        return fetchJson("/api/handoff/claude-usage?session=" + encodeURIComponent(sid) + "&ts=" + encodeURIComponent(ts.join(","))).then(function (res) {
-          ts.forEach(function (t) { claudeUsageStore[sid + "|" + t] = (res && res.items && res.items[t]) ? res.items[t] : false; });
-        }).catch(function () {
-          ts.forEach(function (t) { claudeUsageStore[sid + "|" + t] = false; });
-        });
-      }));
-    })).then(function () {
-      if (currentNav === "handoff") { renderHandoffMessages(); }
-    });
-  }
-
-  var handoffUsageCache = { key: "", maps: {} };
-  // 렌더마다 채널별로 한 번만 만든다. 위임 기록이 바뀌면(개수나 가장 최근 시각) 다시 만든다.
-  function handoffUsageFor(channel) {
-    var key = allItems.length + "|" + (allItems[0] && allItems[0].timestamp || "");
-    if (handoffUsageCache.key !== key) { handoffUsageCache = { key: key, maps: {} }; }
-    if (!handoffUsageCache.maps[channel]) { handoffUsageCache.maps[channel] = handoffUsageIndex(channel, allItems); }
-    return handoffUsageCache.maps[channel];
-  }
-
-  // 펼친 카드의 사용량 줄(에이전트 위임 카드의 토큰 줄과 같은 항목).
-  function buildHandoffUsageEl(t) {
-    var el = document.createElement("div");
-    el.className = "handoff-usage";
-    var s = t.baseline ? "" : "+";
-    var items = [
-      ["총 토큰", s + t.delta.total.toLocaleString()],
-      ["입력", s + t.delta.input.toLocaleString()],
-      ["출력", s + t.delta.output.toLocaleString()],
-      ["사고", s + t.delta.thinking.toLocaleString()],
-      ["대화 누적", t.cumulative.total.toLocaleString()]
-    ];
-    el.title = t.title;
-    el.innerHTML = '<span class="handoff-usage-head">agy 사용량 · ' + (t.baseline ? "첫 호출" : "이번 호출") + '</span>' + items.map(function (it) {
-      return '<span class="handoff-usage-item"><span class="handoff-usage-k">' + escapeHtml(it[0]) + '</span> ' + escapeHtml(it[1]) + '</span>';
-    }).join("");
-    return el;
-  }
-
-  function dirParty(dir) {
-    return dir === "c2a" ? "claude" : (dir === "a2c" ? "agy" : null);
-  }
-
-  // 모델 ID -> 사람이 읽는 이름. 모르는 모양이면 추측하지 않고 그대로 돌려준다.
-  //   claude-opus-4-5-20251101 -> Claude Opus 4.5 · claude-sonnet-5-5 -> Claude Sonnet 5.5 · claude-3-5-sonnet-20241022 -> Claude 3.5 Sonnet
-  //   gemini-4-hydrogen-medium -> Gemini 4 Hydrogen (Medium) · gemini-4-neon-xhigh -> Gemini 4 Neon (Extra) · gemini-4-carbon-high -> Gemini 4 Carbon (High)
-  //   gemini-pro-orchestrator-neon -> Orchestrator (Neon) · gemini-pro-orchestrator -> Orchestrator (Carbon) · gemini-pro-orchestrator-argon -> Orchestrator (Argon)
-  //   gemini-3.8-flash-high -> Gemini 3.8 Flash (High) · "Claude Opus 5.5" 처럼 이미 사람이 쓴 이름(공백·대문자)은 그대로
-  function formatModelName(raw) {
-    var s = String(raw == null ? "" : raw).trim();
-    if (!s) return "";
-    if (/[\sA-Z]/.test(s)) return s;
-    s = s.replace(/\[[^\]]*\]$/, "");
-    var cap = function (w) { return w.charAt(0).toUpperCase() + w.slice(1); };
-    var m = s.match(/^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/);
-    if (m) return "Claude " + cap(m[1]) + " " + m[2] + (m[3] ? "." + m[3] : "");
-    m = s.match(/^claude-(\d+)(?:-(\d+))?-(opus|sonnet|haiku)(?:-\d{8})?$/);
-    if (m) return "Claude " + m[1] + (m[2] ? "." + m[2] : "") + " " + cap(m[3]);
-    if (/^gemini-pro-orchestrator-neon$/.test(s)) return "Orchestrator (Neon)";
-    if (/^gemini-pro-orchestrator$/.test(s)) return "Orchestrator (Carbon)";
-    if (/^gemini-pro-orchestrator/.test(s)) return "Orchestrator (Argon)";
-    m = s.match(/^gemini-(\d+)-(hydrogen|argon|neon|carbon)-(low|medium|high|xhigh)$/);
-    if (m) return "Gemini " + m[1] + " " + cap(m[2]) + " (" + (m[3] === "xhigh" ? "Extra" : cap(m[3])) + ")";
-    m = s.match(/^gemini-(\d+(?:\.\d+)?)-(flash|pro|ultra|nano|lite)(?:-(low|medium|high))?$/);
-    if (m) return "Gemini " + m[1] + " " + cap(m[2]) + (m[3] ? " (" + cap(m[3]) + ")" : "");
-    return s;
-  }
-
-  // 노력 단계 이름: low -> Low · xhigh -> XHigh · max -> Max. 모르는 값은 첫 글자만 대문자로.
-  function formatEffortName(raw) {
-    var s = String(raw == null ? "" : raw).trim();
-    if (!s) return "";
-    var low = s.toLowerCase();
-    if (low === "xhigh") return "XHigh";
-    return low.charAt(0).toUpperCase() + low.slice(1);
-  }
-
-  // 모델 ID(+노력)를 화면 이름으로. agy(Gemini) 모델 ID 는 이름에 노력이 들어 있다("Gemini 4 Hydrogen (Medium)").
-  // Claude 는 모델 ID 에 노력이 없으니 메시지 머리말의 `노력:` 을 "Claude Sonnet 5.5 (High)" 처럼 덧붙인다. 모델을 모르면 빈 문자열.
-  function handoffNameOf(model, effort, party) {
-    var base = formatModelName(model);
-    if (!base) return "";
-    if (party === "claude" && effort) return base + " (" + formatEffortName(effort) + ")";
-    return base;
-  }
-
-  // 메시지 목록(번호 오름차순)에서 두 쪽이 가장 최근에 쓴 모델(메시지 머리말의 `모델:` 기준). 없으면 빈 문자열.
-  function handoffLatestModels(messages) {
-    var out = { claude: "", agy: "" };
-    var list = Array.isArray(messages) ? messages : [];
-    for (var i = list.length - 1; i >= 0; i--) {
-      var m = list[i];
-      if (!m || !m.model) continue;
-      var p = dirParty(m.dir);
-      if (p && !out[p]) out[p] = m.model;
-      if (out.claude && out.agy) break;
-    }
-    return out;
-  }
-
-  // 두 쪽이 가장 최근에 쓴 "화면 이름"(모델 + Claude 는 노력). 같은 메시지의 모델과 노력을 짝으로 본다. 없으면 빈 문자열.
-  function handoffLatestNames(messages) {
-    var out = { claude: "", agy: "" };
-    var list = Array.isArray(messages) ? messages : [];
-    for (var i = list.length - 1; i >= 0; i--) {
-      var m = list[i];
-      if (!m || !m.model) continue;
-      var p = dirParty(m.dir);
-      if (p && !out[p]) out[p] = handoffNameOf(m.model, m.effort, p);
-      if (out.claude && out.agy) break;
-    }
-    return out;
-  }
-
-  // agy 가 쓴 회신(a2c)에 머리말 모델이 없으면, 그 회신이 답한 메시지(답장대상)를 처리한 위임의 모델로 채운다.
-  // resolver(num) 은 { model, inferred } 또는 null. 이미 모델이 있으면 그대로. 새 배열을 돌려준다.
-  function handoffEnrichMessages(messages, resolver) {
-    var list = Array.isArray(messages) ? messages : [];
-    if (typeof resolver !== "function") return list;
-    return list.map(function (m) {
-      if (!m || m.model || dirParty(m.dir) !== "agy" || !m.replyTo) return m;
-      var r = resolver(m.replyTo);
-      if (!r || !r.model) return m;
-      var c = {};
-      for (var k in m) { if (Object.prototype.hasOwnProperty.call(m, k)) c[k] = m[k]; }
-      c.model = r.model;
-      return c;
-    });
-  }
-
-  // 채널의 위임 기록으로 "이 c2a 번호를 처리한 agy 모델"을 찾는 함수를 만든다.
-  //   채널 응답의 auto.dispatches(번호 -> 위임 작업 ID) -> 진행 중이면 대기 작업(pendingItems)의 모델, 끝났으면 위임 기록(allItems)의 모델.
-  //   둘 다 모르면 위임 때 고른 단계(tier)의 기본 주 모델(config\models.json 의 기본값)을 짐작한다(inferred).
-  //   옛 기록의 low · medium · high 는 그때 쓰던 gemini-3.8-flash-<단계> 로 짐작한다.
-  function handoffDispatchResolver(channelData, records, pendings) {
-    // 단계 -> 기본 주 모델(화면에서 짐작할 때만 쓴다. 실제 선택은 워처가 config\models.json 으로 한다).
-    var tierModels = {
-      "quick": "gemini-4-hydrogen-low", "build": "gemini-4-hydrogen-medium", "build-hard": "gemini-4-neon-medium",
-      "feature": "gemini-pro-orchestrator-neon", "feature-carbon": "gemini-pro-orchestrator", "feature-argon": "gemini-pro-orchestrator",
-      "think": "gemini-4-neon-high", "think-carbon": "gemini-4-carbon-high", "think-argon": "gemini-4-carbon-high", "deep": "gemini-4-neon-xhigh"
-    };
-    var ds = channelData && channelData.auto && Array.isArray(channelData.auto.dispatches) ? channelData.auto.dispatches : [];
-    var recs = Array.isArray(records) ? records : [];
-    var pend = Array.isArray(pendings) ? pendings : [];
-    var usable = function (v) { v = String(v == null ? "" : v).trim(); return v && v.charAt(0) !== "(" ? v : ""; };
-    return function (num) {
-      if (num == null || num === "") return null;
-      for (var i = ds.length - 1; i >= 0; i--) {
-        var d = ds[i];
-        if (!d || String(d.num) !== String(num)) continue;
-        var id = d.taskId, j, v;
-        if (id) {
-          for (j = 0; j < pend.length; j++) { if (pend[j] && pend[j].task_id === id && (v = usable(pend[j].model))) return { model: v, inferred: false }; }
-          for (j = 0; j < recs.length; j++) { if (recs[j] && recs[j].task_id === id && (v = usable(recs[j].model))) return { model: v, inferred: false }; }
-        }
-        if (d.tier && Object.prototype.hasOwnProperty.call(tierModels, String(d.tier))) return { model: tierModels[String(d.tier)], inferred: true };
-        if (d.tier && /^(low|medium|high)$/.test(String(d.tier))) return { model: "gemini-3.8-flash-" + d.tier, inferred: true };
-        return null;
-      }
-      return null;
-    };
-  }
-
-  // 메시지 하나의 "보낸 쪽 → 받는 쪽" 이름.
-  //   보낸 쪽: 그 메시지 머리말의 모델(+Claude 는 노력). 머리말에 모델이 없는 agy 회신은 그 회신이 답한 위임의 모델. 그것도 없으면 그 쪽이 가장 최근에 쓴 모델
-  //            (senderInferred=true 로 표시해 "추정"임을 밝힌다). 그것도 없으면 Claude/agy 라고만.
-  //   받는 쪽: 그 메시지에 답한 메시지(답장대상이 이 번호)의 모델이 있으면 그것(실제로 받은 쪽). 아직 답이 없는 c2a 는 그 메시지를 처리 중인(처리한) 위임의 모델.
-  //            그것도 없으면 그 쪽이 가장 최근에 쓴 모델(inferred=true). 그것도 없으면 Claude/agy 라고만.
-  //   resolver: handoffDispatchResolver 의 함수(선택). 없으면 메시지 머리말만으로 정한다.
-  function handoffLabelParts(m, messages, resolver) {
-    var senderParty = m ? dirParty(m.dir) : null;
-    if (!senderParty) return null;
-    var receiverParty = senderParty === "claude" ? "agy" : "claude";
-    var generic = { claude: "Claude", agy: "agy" };
-    var list = handoffEnrichMessages(Array.isArray(messages) ? messages : [], resolver);
-    var full = m;
-    if (m.model === undefined) {
-      for (var k = 0; k < list.length; k++) { if (list[k] && String(list[k].num) === String(m.num)) { full = list[k]; break; } }
-    } else if (!m.model && senderParty === "agy") {
-      full = handoffEnrichMessages([m], resolver)[0];
-    }
-    var sender = handoffNameOf(full.model, full.effort, senderParty);
-    var senderInferred = false;
-    if (!sender) {
-      var latestSender = handoffLatestNames(list)[senderParty];
-      if (latestSender) { sender = latestSender; senderInferred = true; }
-    }
-    if (!sender) sender = generic[senderParty];
-    var receiver = "";
-    var inferred = false;
-    for (var i = 0; i < list.length; i++) {
-      var r = list[i];
-      if (r && r.model && r.replyTo && String(r.replyTo) === String(m.num) && dirParty(r.dir) === receiverParty) {
-        receiver = handoffNameOf(r.model, r.effort, receiverParty);
-        break;
-      }
-    }
-    if (!receiver && receiverParty === "agy" && typeof resolver === "function") {
-      var dm = resolver(m.num);
-      if (dm && dm.model) { receiver = handoffNameOf(dm.model, "", "agy"); inferred = !!dm.inferred; }
-    }
-    if (!receiver) {
-      var latest = handoffLatestNames(list)[receiverParty];
-      if (latest) { receiver = latest; inferred = true; }
-    }
-    if (!receiver) receiver = generic[receiverParty];
-    return { senderParty: senderParty, sender: sender, receiverParty: receiverParty, receiver: receiver, inferred: inferred, senderInferred: senderInferred };
-  }
-
-  // 방향 표시: 모델명으로 "Claude Opus 5.5 → Gemini 4 Carbon (High)". 채널 정보가 없으면 예전처럼 Claude/agy.
-  function dirLabelHtml(dir, m, channelName) {
-    var data = (m && channelName && handoffChannels[channelName]) ? handoffChannels[channelName] : null;
-    var parts = m ? handoffLabelParts(m, data ? data.messages : null, data ? handoffDispatchResolver(data, allItems, pendingItems) : null) : null;
-    if (parts) {
-      var tip = parts.inferred ? ' title="이 메시지에 답한 기록이 아직 없어, 그 쪽이 가장 최근에 쓴 모델로 표시했습니다"' : "";
-      var sTip = parts.senderInferred ? ' title="이 메시지 머리말에 모델이 없어, 그 쪽이 가장 최근에 쓴 모델로 표시했습니다"' : "";
-      return '<span class="who-' + parts.senderParty + '"' + sTip + '>' + escapeHtml(parts.sender) + '</span> → <span' + tip + '>' + escapeHtml(parts.receiver) + '</span>';
-    }
-    if (dir === "c2a") return '<span class="who-claude">Claude</span> → agy';
-    if (dir === "a2c") return '<span class="who-agy">agy</span> → Claude';
-    return escapeHtml(dir || "");
-  }
 
   function qaStatusBadge(r) {
     if (!r.status) return '<span class="badge status-unknown">상태 미기록</span>';
@@ -3892,39 +2686,6 @@
       }
       switchNav("qa");
     };
-  }
-
-  function goHandoffProject(name, m) {
-    return function () {
-      if (m && handoffChannels[name]) {
-        var node = handoffNodeOf(name, m, handoffChannels[name], claudeTree);
-        selectHandoffSession(node.sessionId, node.projectId);
-      } else if (name && handoffChannels[name]) {
-        selectHandoffSession("c:" + name, QA_UNLINKED);
-      } else {
-        selectHandoffProject("");
-      }
-      switchNav("handoff");
-    };
-  }
-
-  function handoffRow(projectName, m, subPrefix) {
-    var waitText = "";
-    if (m.status === "보냄" || m.status === "읽음") {
-      var waitData = handoffChannels[projectName];
-      var waitParts = handoffLabelParts(m, waitData ? waitData.messages : null, waitData ? handoffDispatchResolver(waitData, allItems, pendingItems) : null);
-      if (waitParts) waitText = '<span class="who-' + waitParts.receiverParty + '">' + escapeHtml(waitParts.receiver) + ' 처리 대기</span>';
-    }
-    return buildRow({
-      party: dirParty(m.dir),
-      time: m.time,
-      titleHtml: '<span class="num">#' + escapeHtml(m.num) + '</span>' + escapeHtml(m.title || "(제목 없음)"),
-      subHtml: (subPrefix ? '<span>' + subPrefix + '</span>' : "") +
-        '<span>' + escapeHtml(projectName) + '</span>' +
-        (waitText || '<span>' + dirLabelHtml(m.dir, m, projectName) + '</span>'),
-      sideHtml: stepsHtml(m.status),
-      onClick: goHandoffProject(projectName, m)
-    });
   }
 
   function dashSkeletonRowsHtml(count) {
@@ -4049,66 +2810,6 @@
     els.dashTimeline.appendChild(frag);
   }
 
-  function renderStats() {
-    if (!hasLoadedStatusOnce) {
-      if (els.dashStats) {
-        var labels = ["누적 위임", "오늘", "성공률", "평균 소요"];
-        els.dashStats.innerHTML = labels.map(function (lb) {
-          return '<div aria-hidden="true"><dt>' + lb + '</dt><dd><span class="skel skel-md"></span></dd></div>';
-        }).join("");
-      }
-      if (els.modelBarsContainer) {
-        var mHtml = "";
-        for (var mi = 0; mi < 3; mi++) {
-          mHtml += '<div class="model-bar-row is-skeleton" aria-hidden="true">' +
-            '<span class="skel skel-sub"></span>' +
-            '<div class="model-bar-track"><span class="skel skel-bar" style="margin:0"></span></div>' +
-            '<span class="skel skel-sm"></span>' +
-          '</div>';
-        }
-        els.modelBarsContainer.innerHTML = mHtml;
-      }
-      return;
-    }
-    var totalQa = allItems.length;
-    var okCount = 0;
-    var errCount = 0;
-    var todayCount = 0;
-    var totalElapsed = 0;
-    var elapsedItemCount = 0;
-    var todayKey = localDateKey(new Date());
-    var modelUsage = {};
-
-    allItems.forEach(function (r) {
-      if (isOkStatus(r)) { okCount++; } else if (r.status) { errCount++; }
-      if (r.timestamp && String(r.timestamp).slice(0, 10) === todayKey) { todayCount++; }
-      if (r.elapsed_sec && !isNaN(Number(r.elapsed_sec))) {
-        totalElapsed += Number(r.elapsed_sec);
-        elapsedItemCount++;
-      }
-      var m = recordModel(r) || "기타";
-      modelUsage[m] = (modelUsage[m] || 0) + 1;
-    });
-
-    var decided = okCount + errCount;
-    var successRate = decided > 0 ? Math.round((okCount / decided) * 100) + "%" : "-";
-    var avgSec = elapsedItemCount > 0 ? formatDuration(totalElapsed / elapsedItemCount) : "-";
-
-    if (els.dashStats) {
-      var stats = [
-        ["누적 위임", totalQa.toLocaleString() + "건"],
-        ["오늘", todayCount + "건"],
-        ["성공률", successRate],
-        ["평균 소요", avgSec]
-      ];
-      els.dashStats.innerHTML = stats.map(function (s) {
-        return '<div' + (s[2] ? ' title="' + escapeHtml(s[2]) + '"' : '') + '><dt>' + s[0] + '</dt><dd>' + escapeHtml(s[1]) + '</dd></div>';
-      }).join("");
-    }
-
-    renderDashboardModelStats(modelUsage, totalQa);
-  }
-
   function renderQuickSessions() {
     if (!els.quickSessionsList) return;
     var sessions = groupQaSessions();
@@ -4148,38 +2849,6 @@
     els.quickSessionsList.appendChild(frag);
   }
 
-  function renderDashboardModelStats(modelUsage, totalCount) {
-    if (!els.modelBarsContainer) return;
-    var models = Object.keys(modelUsage).sort(function (a, b) {
-      return modelUsage[b] - modelUsage[a];
-    });
-
-    if (models.length === 0) {
-      els.modelBarsContainer.innerHTML = "";
-      return;
-    }
-
-    var frag = document.createDocumentFragment();
-    models.forEach(function (m) {
-      var count = modelUsage[m];
-      var pct = totalCount > 0 ? Math.round((count / totalCount) * 100) : 0;
-
-      var row = document.createElement("div");
-      row.className = "model-bar-row";
-      row.innerHTML = [
-        '<span class="model-bar-name" title="' + escapeHtml(m) + '">' + escapeHtml(m) + '</span>',
-        '<div class="model-bar-track" aria-hidden="true">',
-        '  <div class="model-bar-fill" style="width: ' + pct + '%;"></div>',
-        '</div>',
-        '<span class="model-bar-val">' + count + '건 ' + pct + '%</span>'
-      ].join("");
-      frag.appendChild(row);
-    });
-
-    els.modelBarsContainer.innerHTML = "";
-    els.modelBarsContainer.appendChild(frag);
-  }
-
   // ==========================================================================
   // 실측 통계 (#/stats): 질문마다 직접/위임 · 모델 · 소요 시간 · 토큰 · 사유. 측정된 값만 보인다(예상치 없음).
   // 데이터는 /api/usage-stats?days=7|30|90. 서버가 대화 기록을 읽는 동안(collecting)은 3초마다 다시 묻는다.
@@ -4187,6 +2856,23 @@
 
   function usageModeLabel(mode) {
     return mode === "delegate" ? "위임" : (mode === "chat" ? "대화" : "직접");
+  }
+
+  // 처리 방식 배지: 질문 기록 · 모델 조합 표가 같이 쓴다. isAgySrc 는 Antigravity 가 보낸 질문인지.
+  function usageModeBadgeHtml(mode, isAgySrc) {
+    if (mode === "direct") {
+      return isAgySrc
+        ? '<span class="badge usage-agy-direct" title="Antigravity 직접 처리">Agy</span>'
+        : '<span class="badge usage-direct" title="Claude 직접 처리">Claude</span>';
+    }
+    if (mode === "delegate") {
+      return isAgySrc
+        ? '<span class="badge usage-delegate usage-a2a" title="Antigravity → Agy 위임">A → A</span>'
+        : '<span class="badge usage-delegate usage-c2a" title="Claude → Agy 위임">C → A</span>';
+    }
+    // 대화(작업 아님)는 회색 바탕을 두고, 글자색만 보낸 쪽(Claude 호박색 · Agy 청록)으로 구별한다
+    var chatTip = isAgySrc ? "Antigravity 대화" : "Claude 대화";
+    return '<span class="badge usage-' + escapeHtml(String(mode || "chat")) + (isAgySrc ? ' usage-src-agy' : ' usage-src-claude') + '" title="' + chatTip + '">' + usageModeLabel(mode) + '</span>';
   }
 
   function usageNum(n) {
@@ -4221,9 +2907,9 @@
     var out = [
       ["질문", (s.total || 0).toLocaleString() + "건"],
       ["직접", count("direct").toLocaleString() + "건", "도구를 쓰고 Claude 가 직접 처리한 질문"],
-      ["위임", count("delegate").toLocaleString() + "건", "agy 에 작업을 보낸 질문"],
+      ["위임", count("delegate").toLocaleString() + "건", "Agy 에 작업을 보낸 질문"],
       ["대화", count("chat").toLocaleString() + "건", "도구 호출 없이 답한 질문"],
-      ["위임 작업", "성공 " + (t.ok || 0) + " · 실패 " + (t.fail || 0) + " · 취소 " + (t.cancel || 0), "위임 질문들이 보낸 agy 작업의 결과"],
+      ["위임 작업", "성공 " + (t.ok || 0) + " · 실패 " + (t.fail || 0) + " · 취소 " + (t.cancel || 0), "위임 질문들이 보낸 Agy 작업의 결과"],
       ["사유 기록", rate, "사유가 남은 직접 · 위임 질문의 비율."]
     ];
     if (s.auto > 0) out.push(["자동 진행", s.auto + "건", "/loop · 예약 실행으로 이어진 질문(구간을 나눌 수 없어 한 건으로 셉니다)"]);
@@ -4232,7 +2918,7 @@
       if (agyDirNode != null) {
         var agyDirectCnt = typeof agyDirNode === "object" ? Number(agyDirNode.count || 0) : Number(agyDirNode || 0);
         if (agyDirectCnt > 0) {
-          out.push(["agy 직접", agyDirectCnt.toLocaleString() + "건", "Antigravity 가 위임 없이 직접 처리한 질문"]);
+          out.push(["Agy 직접", agyDirectCnt.toLocaleString() + "건", "Antigravity 가 위임 없이 직접 처리한 질문"]);
         }
       }
     }
@@ -4242,37 +2928,41 @@
   function usageModeTableHtml(summary) {
     var m = (summary && summary.by_mode) || {};
     var bc = (summary && summary.by_client) || null;
-    var head = '<thead><tr><th scope="col">방식</th><th scope="col" class="num">건수</th><th scope="col" class="num">소요 시간(중앙값)</th>' +
-      '<th scope="col" class="num">총 토큰(중앙값)</th><th scope="col" class="num">캐시 읽기(중앙값)</th><th scope="col" class="num">agy 토큰(중앙값)</th>' +
-      '<th scope="col" class="num">총 토큰 합</th><th scope="col" class="num">소요 시간 합</th></tr></thead>';
+    var head = '<thead><tr><th scope="col">방식</th><th scope="col" class="num">건수</th><th scope="col" class="num">소요 시간</th>' +
+      '<th scope="col" class="num">Claude 토큰</th><th scope="col" class="num">캐시 읽기</th><th scope="col" class="num">Agy 토큰</th>' +
+      '<th scope="col" class="num">Claude 토큰 합</th><th scope="col" class="num">소요 시간 합</th></tr></thead>';
+    // 빈 값은 모델 조합 표와 같이 칸마다 "-" 로 통일한다(Claude만 쓴 방식의 Agy 칸도 "-").
     var rowHtml = function (labelHtml, x, isDelegate, trClass) {
+      var hasTok = !!(x.count && x.tokens_median !== null && x.tokens_median !== undefined);
+      var hasDur = !!(x.count && x.dur_median !== null && x.dur_median !== undefined);
       return '<tr' + (trClass ? ' class="' + trClass + '"' : '') + '><th scope="row">' + labelHtml + '</th>' +
         '<td class="num">' + (x.count || 0).toLocaleString() + '</td>' +
         '<td class="num">' + usageDur(x.dur_median) + '</td>' +
         '<td class="num">' + usageNum(x.tokens_median) + '</td>' +
         '<td class="num">' + usageNum(x.cr_median) + '</td>' +
-        '<td class="num">' + (isDelegate ? usageNum(x.agy_tokens_median) : "") + '</td>' +
-        '<td class="num">' + (x.count ? usageNum(x.tokens_sum) : "-") + '</td>' +
-        '<td class="num">' + (x.count ? usageDur(x.dur_sum) : "-") + '</td></tr>';
+        '<td class="num">' + usageNum(x.agy_tokens_median) + '</td>' +
+        '<td class="num">' + (hasTok ? usageNum(x.tokens_sum) : "-") + '</td>' +
+        '<td class="num">' + (hasDur ? usageDur(x.dur_sum) : "-") + '</td></tr>';
     };
     var body = ["direct", "delegate", "chat"].map(function (k) {
       var x = m[k] || {};
       var html = rowHtml('<span class="badge usage-' + k + '">' + usageModeLabel(k) + '</span>', x, k === "delegate", "");
-      if (k === "direct" && bc && (bc.claude || bc.agy)) {
-        var cRaw = bc.claude ? ((bc.claude.by_mode && bc.claude.by_mode.direct != null) ? bc.claude.by_mode.direct : bc.claude.direct) : null;
-        var aRaw = bc.agy ? ((bc.agy.by_mode && bc.agy.by_mode.direct != null) ? bc.agy.by_mode.direct : bc.agy.direct) : null;
-        var cDir = cRaw != null ? (typeof cRaw === "object" ? cRaw : (Number(cRaw) > 0 ? { count: Number(cRaw) } : null)) : null;
-        var aDir = aRaw != null ? (typeof aRaw === "object" ? aRaw : (Number(aRaw) > 0 ? { count: Number(aRaw) } : null)) : null;
-        if (cDir && (cDir.count || 0) > 0) {
-          html += rowHtml('<span class="usage-sub-indent">↳</span> <span class="badge usage-claude">Claude 직접</span>', cDir, false, "usage-sub-row");
+      if ((k === "direct" || k === "chat") && bc && (bc.claude || bc.agy)) {
+        var modeLabel = usageModeLabel(k);
+        var cRaw = bc.claude ? ((bc.claude.by_mode && bc.claude.by_mode[k] != null) ? bc.claude.by_mode[k] : bc.claude[k]) : null;
+        var aRaw = bc.agy ? ((bc.agy.by_mode && bc.agy.by_mode[k] != null) ? bc.agy.by_mode[k] : bc.agy[k]) : null;
+        var cSub = cRaw != null ? (typeof cRaw === "object" ? cRaw : (Number(cRaw) > 0 ? { count: Number(cRaw) } : null)) : null;
+        var aSub = aRaw != null ? (typeof aRaw === "object" ? aRaw : (Number(aRaw) > 0 ? { count: Number(aRaw) } : null)) : null;
+        if (cSub && (cSub.count || 0) > 0) {
+          html += rowHtml('<span class="usage-sub-indent">↳</span> <span class="badge usage-claude">Claude ' + modeLabel + '</span>', cSub, false, "usage-sub-row");
         }
-        if (aDir && (aDir.count || 0) > 0) {
-          html += rowHtml('<span class="usage-sub-indent">↳</span> <span class="badge usage-agy-direct">agy 직접</span>', aDir, true, "usage-sub-row");
+        if (aSub && (aSub.count || 0) > 0) {
+          html += rowHtml('<span class="usage-sub-indent">↳</span> <span class="badge usage-agy-direct">Agy ' + modeLabel + '</span>', aSub, true, "usage-sub-row");
         }
       }
       return html;
     }).join("");
-    return head + "<tbody>" + body + "</tbody>";
+    return '<caption class="usage-table-note">"합" 열 말고는 모두 중앙값</caption>' + head + "<tbody>" + body + "</tbody>";
   }
 
   // 모델 체인에서 모델 이름 중간이 쪼개지지 않게 각 이름 조각을 nowrap span 으로 감싼다(줄바꿈은 " › " · " → " · " · " · 공백에서만).
@@ -4283,15 +2973,54 @@
     }).join("");
   }
 
-  function usageModelTableHtml(list) {
-    var rows = list || [];
+  // 모델 조합 표의 막대 채움 색 클래스: Claude 직접(호박색) · Agy 직접/위임(청록) · 대화(회색)
+  function usageShareFillClass(mode, isAgySrc) {
+    if (mode === "delegate") return "is-agy";
+    if (mode === "direct") return isAgySrc ? "is-agy" : "is-claude";
+    return "is-chat";
+  }
+
+  function usageModelShareCellHtml(count, total, fillCls) {
+    var c = Math.max(0, Number(count) || 0);
+    if (!(total > 0)) {
+      return '<div class="usage-cell num usage-cell-share" role="cell" data-label="건수">-</div>';
+    }
+    var rawPct = (c / total) * 100;
+    var barPct = c <= 0 ? 0 : Math.min(100, Number(rawPct.toFixed(2)));
+    var pctText = c <= 0 ? "0%" : (rawPct < 1 ? "<1%" : Math.round(rawPct) + "%");
+    var valText = c.toLocaleString() + "건 " + pctText;
+    return '<div class="usage-cell num usage-cell-share" role="cell" data-label="건수">' +
+      '<div class="usage-share">' +
+        '<div class="model-bar-track usage-share-track" aria-hidden="true">' +
+          '<div class="model-bar-fill usage-share-fill ' + fillCls + '" style="width: ' + barPct + '%;"></div>' +
+        '</div>' +
+        '<span class="usage-share-val">' + escapeHtml(valText) + '</span>' +
+      '</div></div>';
+  }
+
+  function usageModelTableHtml(list, totalCount) {
+    var rows = (list || []).slice();
     if (!rows.length) return "";
+    // 서버가 count 내림차순으로 주지만, 순서가 어긋난 경우 화면에서 내림차순으로 맞춘다.
+    var sorted = rows.every(function (r, i) {
+      return i === 0 || (Number((rows[i - 1] && rows[i - 1].count) || 0) >= Number((r && r.count) || 0));
+    });
+    if (!sorted) {
+      rows.sort(function (a, b) {
+        return Number((b && b.count) || 0) - Number((a && a.count) || 0);
+      });
+    }
+    var hasTotal = (totalCount !== undefined && totalCount !== null && totalCount !== "" && typeof totalCount !== "boolean" && isFinite(Number(totalCount)));
+    var total = hasTotal
+      ? Math.max(0, Number(totalCount))
+      : rows.reduce(function (acc, r) { return acc + Math.max(0, Number((r && r.count) || 0)); }, 0);
     var head = '<div class="usage-grid-row usage-grid-head" role="row">' +
+      '<div class="usage-cell usage-cell-mode" role="columnheader">방식</div>' +
       '<div class="usage-cell usage-cell-model" role="columnheader">모델</div>' +
-      '<div class="usage-cell num" role="columnheader">건수</div>' +
-      '<div class="usage-cell num" role="columnheader">소요 시간(중앙값)</div>' +
-      '<div class="usage-cell num" role="columnheader">Claude 총 토큰(중앙값)</div>' +
-      '<div class="usage-cell num" role="columnheader">agy 토큰(중앙값)</div></div>';
+      '<div class="usage-cell num" role="columnheader">건수 · 비율</div>' +
+      '<div class="usage-cell num" role="columnheader">소요 시간</div>' +
+      '<div class="usage-cell num" role="columnheader">Claude 토큰</div>' +
+      '<div class="usage-cell num" role="columnheader">Agy 토큰</div></div>';
     var body = rows.map(function (x) {
       var comboStr = String(x.combo || "");
       var modelHtml = usageWrapModelNames(comboStr);
@@ -4309,12 +3038,15 @@
           modelHtml += ' <span class="usage-model-real">(' + realShorts.map(usageWrapModelNames).join(" · ") + ')</span>';
         }
       }
+      var isAgySrc = Boolean(x.agy_caller);
+      // 방식 배지는 질문 기록과 같은 모양 · 색(Claude · Agy · C → A · A → A · 대화)
       return '<div class="usage-grid-row" role="row">' +
+        '<div class="usage-cell usage-cell-mode" role="cell">' + usageModeBadgeHtml(x.mode, isAgySrc) + '</div>' +
         '<div class="usage-cell usage-cell-model usage-model" role="cell">' + modelHtml + '</div>' +
-        '<div class="usage-cell num" role="cell" data-label="건수">' + (x.count || 0).toLocaleString() + '</div>' +
-        '<div class="usage-cell num" role="cell" data-label="소요(중앙값)">' + usageDur(x.dur_median) + '</div>' +
-        '<div class="usage-cell num" role="cell" data-label="Claude(중앙값)">' + usageNum(x.tokens_median) + '</div>' +
-        '<div class="usage-cell num" role="cell" data-label="agy(중앙값)">' + (x.mode === "delegate" ? usageNum(x.agy_tokens_median) : "") + '</div></div>';
+        usageModelShareCellHtml(x.count, total, usageShareFillClass(x.mode, isAgySrc)) +
+        '<div class="usage-cell num" role="cell" data-label="소요 시간">' + usageDur(x.dur_median) + '</div>' +
+        '<div class="usage-cell num" role="cell" data-label="Claude 토큰">' + usageNum(x.tokens_median) + '</div>' +
+        '<div class="usage-cell num" role="cell" data-label="Agy 토큰">' + usageNum(x.agy_tokens_median) + '</div></div>';
     }).join("");
     return head + body;
   }
@@ -4412,16 +3144,17 @@
     }
     var failed = (Array.isArray(r.agy_failed) ? r.agy_failed : (r.agy_failed ? [r.agy_failed] : [])).map(function (m) { return usageAgyShort(m); }).filter(Boolean);
     var agy = String(r.agy_models || "").split(",").map(function (m) { return usageAgyShort(m); }).filter(Boolean);
-    var agyPart = agy.length ? (agy.length > 2 ? agy[0] + " 외 " + (agy.length - 1) : agy.join(", ")) : "?";
+    var agyPart = agy.length ? (agy.length > 2 ? agy[0] + " 외 " + (agy.length - 1) : agy.join(", ")) : usageMissingAgyLabel(r);
+    var agyPartHtml = agy.length ? usageWrapModelNames(agyPart) : escapeHtml(agyPart);
     var agyHtml = "";
     if (failed.length) {
       var failedHtml = failed.map(function (m) {
         var title = "한도 · 과부하로 실패해 다음 모델로 넘어갔습니다: " + m;
         return '<span class="agy-failed usage-model-name" title="' + escapeHtml(title) + '">' + escapeHtml(m) + ' ✕</span>';
       }).join(" → ");
-      agyHtml = '→ ' + failedHtml + ' → ' + usageWrapModelNames(agyPart);
+      agyHtml = '→ ' + failedHtml + ' → ' + agyPartHtml;
     } else {
-      agyHtml = '→ ' + usageWrapModelNames(agyPart);
+      agyHtml = '→ ' + agyPartHtml;
     }
     var realList = Array.isArray(r.real_models) ? r.real_models.filter(function (m) { return m && (m.short || m.model); }).slice() : [];
     realList.sort(function (a, b) {
@@ -4466,28 +3199,33 @@
 
   // 장부 한 줄: 이름 + 입력 · 캐시 쓰기 · 캐시 읽기 · 출력 · 합계(없는 값은 "–")
   function usageLedgerRowHtml(label, v, cls) {
+    var cw1h = (v.cw !== null && Number(v.cw1h) > 0) ? ' <small class="ur-think">(1시간 ' + escapeHtml(usageLedgerNum(v.cw1h)) + ')</small>' : "";
     var think = Number(v.thinking) > 0 ? ' <small class="ur-think">사고 ' + escapeHtml(usageLedgerNum(v.thinking)) + '</small>' : "";
     return '<tr' + (cls ? ' class="' + cls + '"' : '') + '><th scope="row">' + label + '</th>' +
-      '<td>' + usageLedgerNum(v.input) + '</td><td>' + (v.cw === null ? USAGE_DASH : usageLedgerNum(v.cw)) + '</td><td>' + usageLedgerNum(v.cr) + '</td>' +
+      '<td>' + usageLedgerNum(v.input) + '</td><td>' + (v.cw === null ? USAGE_DASH : usageLedgerNum(v.cw) + cw1h) + '</td><td>' + usageLedgerNum(v.cr) + '</td>' +
       '<td>' + usageLedgerNum(v.output) + think + '</td><td>' + usageLedgerNum(v.total) + '</td></tr>';
   }
   function usageLedgerHtml(r) {
     var p = usageTokenParts(r);
     var rows = [];
-    var cu = function (u) { return { input: u.input, cw: u.cache_write, cr: u.cache_read, output: u.output, total: u.total }; };
-    if (p.main) rows.push(usageLedgerRowHtml("Claude 본 세션 <small>(" + (Number(p.main.calls) || 0) + "회)</small>", cu(p.main)));
-    if (p.sub) rows.push(usageLedgerRowHtml("Claude 서브 <small>(" + (Number(p.sub.calls) || 0) + "회)</small>", cu(p.sub)));
-    if (p.main && p.sub) rows.push(usageLedgerRowHtml("Claude 합계", cu(p.claude), "ur-sum-row"));
+    var cu = function (u, cw1h) { return { input: u.input, cw: u.cache_write, cw1h: cw1h, cr: u.cache_read, output: u.output, total: u.total }; };
+    var rowCc1h = (r && r.cc1h_tokens != null) ? r.cc1h_tokens : null;
+    var main1h = p.main ? (p.main.cache_write_1h != null ? p.main.cache_write_1h : rowCc1h) : null;
+    var sub1h = p.sub ? p.sub.cache_write_1h : null;
+    var sum1h = (p.claude && p.claude.cache_write_1h != null) ? p.claude.cache_write_1h : ((Number(main1h) || 0) + (Number(sub1h) || 0));
+    if (p.main) rows.push(usageLedgerRowHtml("Claude 본 세션 <small>(" + (Number(p.main.calls) || 0) + "회)</small>", cu(p.main, main1h)));
+    if (p.sub) rows.push(usageLedgerRowHtml("Claude 서브 <small>(" + (Number(p.sub.calls) || 0) + "회)</small>", cu(p.sub, sub1h)));
+    if (p.main && p.sub) rows.push(usageLedgerRowHtml("Claude 합계", cu(p.claude, sum1h), "ur-sum-row"));
     var sum = { input: 0, cw: null, cr: 0, output: 0, total: 0, thinking: 0 };
     p.models.forEach(function (m) {
-      rows.push(usageLedgerRowHtml('<span class="usage-model-name">agy ' + escapeHtml(usageAgyShort(m.model)) + '</span>',
+      rows.push(usageLedgerRowHtml('<span class="usage-model-name">Agy ' + escapeHtml(usageAgyShort(m.model)) + '</span>',
         { input: m.input, cw: null, cr: m.cache, output: m.output, total: m.total, thinking: m.thinking }));
       sum.input += Number(m.input) || 0; sum.cr += Number(m.cache) || 0; sum.output += Number(m.output) || 0; sum.total += Number(m.total) || 0; sum.thinking += Number(m.thinking) || 0;
     });
     if (!p.models.length && p.agy && p.agyTotal > 0) {
-      rows.push(usageLedgerRowHtml("agy", { input: p.agy.input, cw: null, cr: p.agy.cache, output: p.agy.output, total: p.agy.total, thinking: p.agy.thinking }));
+      rows.push(usageLedgerRowHtml("Agy", { input: p.agy.input, cw: null, cr: p.agy.cache, output: p.agy.output, total: p.agy.total, thinking: p.agy.thinking }));
     }
-    if (p.models.length >= 2) rows.push(usageLedgerRowHtml("agy 합계", sum, "ur-sum-row"));
+    if (p.models.length >= 2) rows.push(usageLedgerRowHtml("Agy 합계", sum, "ur-sum-row"));
     if (!rows.length) return '<p class="ur-none">토큰 기록 없음</p>';
     return '<div class="ur-ledger-wrap"><table class="ur-ledger"><thead><tr><th scope="col"><span class="ur-sr">출처</span></th>' +
       '<th scope="col">입력</th><th scope="col">캐시 쓰기</th><th scope="col">캐시 읽기</th><th scope="col">출력</th><th scope="col">합계</th></tr></thead><tbody>' +
@@ -4554,15 +3292,18 @@
       }
     }
     var pct = Number(entry.share_pct);
-    // 퍼센트 옆에 보이는 토큰은 분모(entry.est)와 같은 단위로 맞춘다(Claude 는 raw_tokens, agy 는 tokens_detail.agy.total).
+    // 퍼센트 옆에 보이는 토큰은 분모(entry.est)와 같은 단위로 맞춘다(side.est_tokens 가 있으면 우선 사용, 없으면 Claude 는 raw_tokens · agy 는 tokens_detail.agy.total).
     var tdSide = r && r.tokens_detail && r.tokens_detail[src];
-    var shownRaw = (src !== "claude" && tdSide && Number(tdSide.total) > 0) ? Number(tdSide.total) : (Number(raw) || 0);
+    var hasEstTokens = (typeof side.est_tokens === "number" && isFinite(side.est_tokens) && side.est_tokens > 0);
+    var shownRaw = hasEstTokens
+      ? side.est_tokens
+      : ((src !== "claude" && tdSide && Number(tdSide.total) > 0) ? Number(tdSide.total) : (Number(raw) || 0));
     return { src: src, pct: pct, text: usageFormatSharePct(pct), raw: shownRaw, limit: Number(entry.est) || 0, tip: usageQuotaTip(src === "claude" ? "Opus" : "Neon", raw, entry, mDelta, mFrom, mTo) };
   }
   // 작은 막대(100% 에서 멈춤) + 퍼센트. withLabel 이면 앞에 출처 이름.
   function usageMeterHtml(d, withLabel) {
     var width = Math.max(0, Math.min(100, isFinite(d.pct) ? d.pct : 0));
-    var name = d.src === "claude" ? "Claude" : "agy";
+    var name = d.src === "claude" ? "Claude" : "Agy";
     return '<span class="ur-m ur-m-' + d.src + (d.pct >= 10 ? ' ur-m-hi' : '') + '" title="' + escapeHtml(name + " " + d.text + " · " + d.tip) + '">' +
       (withLabel ? '<span class="ur-m-name">' + name + '</span>' : '') +
       '<span class="ur-m-track" aria-hidden="true"><span class="ur-m-fill" style="width: ' + width.toFixed(1) + '%;"></span></span>' +
@@ -4586,7 +3327,7 @@
       if (t) parts.push(label + " " + t);
     };
     if (q.claude) add("Claude", q.claude.sessions);
-    if (r.mode === "delegate" && q.agy) add("agy", q.agy.sessions);
+    if (r.mode === "delegate" && q.agy) add("Agy", q.agy.sessions);
     return parts.join(" · ");
   }
   function usageEndpointsTip() { return "초기 추정 — 처음·끝 기록 기준(반올림 오차 가능)"; }
@@ -4599,7 +3340,7 @@
   }
   // 컨텍스트 칸(출처 하나): 가장 큰 한 호출의 컨텍스트. 창 크기를 알면 막대 + 퍼센트 + 숫자, 모르면 숫자와 안내, 값이 없으면 "–".
   function usageContextCellHtml(r, src) {
-    var name = src === "claude" ? "Claude" : "agy";
+    var name = src === "claude" ? "Claude" : "Agy";
     var dash = '<span class="usage-muted">' + USAGE_DASH + '</span>';
     var empty = '<span class="ur-m ur-m-' + src + ' ur-m-empty"><span class="ur-m-name">' + name + '</span>' + dash + '</span>';
     var td = (r && r.tokens_detail && typeof r.tokens_detail === "object") ? r.tokens_detail : null;
@@ -4632,6 +3373,8 @@
   }
   function usageQuotaBlockHtml(r) {
     var dash = '<span class="usage-muted">' + USAGE_DASH + '</span>';
+    var isSubOnlyAgy = Boolean(r && Array.isArray(r.sub_accounts) && r.sub_accounts.length > 0 && !(r.quota && r.quota.agy));
+    var subOnlyNote = '<span class="usage-muted" title="부계정에서 실행되어 주 계정 한도에서 차감되지 않습니다">부계정</span>';
     // 출처마다 자리를 고정한다: 값이 없는 출처도 "–" 로 자리를 채워, Claude 주간이 없을 때 agy 값이 Claude 자리로 밀리지 않게 한다.
     var isNonClaude = Boolean(r && r.src_client && !r.claude_model && !(r.quota && r.quota.claude) && !(Number(r.tokens) > 0));
     var srcs = isNonClaude ? ["agy"] : (r && r.mode === "delegate" ? ["claude", "agy"] : ["claude"]);
@@ -4639,16 +3382,20 @@
       var cells = srcs.map(function (s) {
         var d = usageShareData(r, s, winKey);
         if (d) return usageMeterHtml(d, true);
-        return '<span class="ur-m ur-m-' + s + ' ur-m-empty"><span class="ur-m-name">' + (s === "claude" ? "Claude" : "agy") + '</span>' + dash + '</span>';
+        var emptyBody = (s === "agy" && isSubOnlyAgy) ? subOnlyNote : dash;
+        return '<span class="ur-m ur-m-' + s + ' ur-m-empty"><span class="ur-m-name">' + (s === "claude" ? "Claude" : "Agy") + '</span>' + emptyBody + '</span>';
       });
       return '<div class="ur-quota-row"><span class="ur-quota-k">' + label + '</span><span class="ur-quota-v">' + cells.join("") + '</span></div>';
     };
     // 주간 배수 줄: 5시간 · 주간 줄과 같은 출처 칸에 "5시간 × 7.5" 로 적어 무엇의 배수인지 읽히게 한다.
     var q = r && r.quota && typeof r.quota === "object" ? r.quota : {};
     var sessCells = srcs.map(function (s) {
-      var name = s === "claude" ? "Claude" : "agy";
+      var name = s === "claude" ? "Claude" : "Agy";
       var sv = q[s] && q[s].sessions && Number(q[s].sessions.ratio) > 0 ? q[s].sessions : null;
-      if (!sv) return '<span class="ur-m ur-m-' + s + ' ur-m-empty"><span class="ur-m-name">' + name + '</span>' + dash + '</span>';
+      if (!sv) {
+        var emptyBody = (s === "agy" && isSubOnlyAgy) ? subOnlyNote : dash;
+        return '<span class="ur-m ur-m-' + s + ' ur-m-empty"><span class="ur-m-name">' + name + '</span>' + emptyBody + '</span>';
+      }
       var ratioText = usageFormatSessRatio(sv.ratio);
       var tip = name + " 주간 한도 ≈ 5시간 한도의 " + ratioText + "배" +
         (Number(sv.five_points) > 0 && Number(sv.week_points) > 0 ? "\n같은 기간 5시간 사용률 " + sv.five_points + "%p 오르는 동안 주간 " + sv.week_points + "%p 상승" : "") +
@@ -4661,9 +3408,39 @@
       '<div class="ur-quota-row"><span class="ur-quota-k">주간 배수</span><span class="ur-quota-v">' + sessCells.join("") + '</span></div>' +
       '<div class="ur-quota-row"><span class="ur-quota-k">컨텍스트</span><span class="ur-quota-v">' + ctxCells.join("") + '</span></div></div>';
   }
+  function usageKoCompact(n) {
+    var v = Number(n);
+    if (!isFinite(v)) return "";
+    if (v >= 1e8) {
+      var eok = Number((v / 1e8).toPrecision(3));
+      return (eok >= 1000 ? eok.toLocaleString("en-US") : String(eok)) + "억";
+    }
+    if (v >= 1e4) {
+      return Math.round(v / 1e4).toLocaleString("en-US") + "만";
+    }
+    return Math.round(v).toLocaleString("en-US");
+  }
   function usageLimitBannerHtml(limits) {
     if (!limits || typeof limits !== "object") return "";
-    var sideHtml = function (label, eqLabel, side) {
+    var pendingHtml = '<span class="ulb-pending">계산 중</span>';
+    var windowCellHtml = function (entry, isFiveHour) {
+      var winLabel = isFiveHour ? "5시간" : "주간";
+      if (!entry) return '<span class="ulb-cell" role="cell" data-label="' + winLabel + '">' + pendingHtml + '</span>';
+      var est = Number(entry.est);
+      var out = '<span class="ulb-main" title="' + escapeHtml("캐시 포함 " + est.toLocaleString("en-US") + " 토큰") + '">' + escapeHtml(usageKoCompact(est)) + '</span>';
+      if (isFiveHour && entry.initial) {
+        out += '<span class="ulb-tag">초기</span>';
+      }
+      var nc = Number(entry.est_nocache);
+      if (nc > 0 && isFinite(nc)) {
+        var mult = est / nc;
+        var multText = (mult >= 100 ? String(Math.round(mult)) : mult.toFixed(1)).replace(/\.0$/, "");
+        out += '<span class="ulb-x" title="캐시 포함 ÷ 캐시 제외">×' + escapeHtml(multText) + '</span>';
+        out += '<span class="ulb-sub" title="' + escapeHtml("캐시 제외 " + nc.toLocaleString("en-US") + " 토큰") + '">캐시 빼면 ' + escapeHtml(usageKoCompact(nc)) + '</span>';
+      }
+      return '<span class="ulb-cell" role="cell" data-label="' + winLabel + '">' + out + '</span>';
+    };
+    var rowHtml = function (label, eqLabel, side) {
       var s = side && typeof side === "object" ? side : {};
       var fh = s.five_hour && Number(s.five_hour.est) > 0 ? s.five_hour : null;
       var wk = s.weekly && Number(s.weekly.est) > 0 ? s.weekly : null;
@@ -4673,22 +3450,6 @@
       var wPts = Number(basis.week_points || (sess && sess.week_points) || 0);
       var sfPts = Number(basis.sessions_five_points || (sess && sess.five_points) || 0);
 
-      var textParts = [];
-      if (fh) textParts.push("5시간 ≈" + Number(fh.est).toLocaleString("en-US"));
-      if (wk) textParts.push("주간 ≈" + Number(wk.est).toLocaleString("en-US"));
-      if (sess) textParts.push(usageFormatSessRatio(sess.ratio) + " 세션");
-
-      var bodyText;
-      if (!fh && !wk && !sess) {
-        bodyText = label + " 계산 중";
-      } else {
-        if (!fh) textParts.unshift("5시간 계산 중");
-        if (!wk && !sess) textParts.push("주간·세션 계산 중");
-        else if (!wk) textParts.push("주간 계산 중");
-        else if (!sess) textParts.push("세션 계산 중");
-        bodyText = label + " " + textParts.join(" · ");
-      }
-
       var tips = [];
       if (fPts > 0 || wPts > 0 || sfPts > 0) {
         tips.push("누적 기준: 5시간 +" + fPts + "%p (세션 구간 5시간 +" + sfPts + "%p / 주간 +" + wPts + "%p)");
@@ -4696,29 +3457,72 @@
         tips.push("계산 중 (클린 구간 누적 부족)");
       }
       tips.push("임계치: 5시간 10%p 초기 / 20%p 확정, 주간·세션은 주간 5%p + 5시간 20%p");
+      tips.push("캐시 포함 = 입력 + 캐시 쓰기 + 캐시 읽기 + 출력, 캐시 제외 = 캐시 읽기를 뺀 값(Agy 는 입력 + 출력). ×N = 캐시 포함 ÷ 캐시 제외");
       if (fh && Number(fh.est_cost) > 0) {
         tips.push(eqLabel + " 입력 등가 한도: 5시간 ≈" + Number(fh.est_cost).toLocaleString("en-US") + (wk && Number(wk.est_cost) > 0 ? " / 주간 ≈" + Number(wk.est_cost).toLocaleString("en-US") : ""));
+      }
+      if (fh && fh.window_tracked_pct != null && Number(fh.window_tracked_pct) > 0) {
+        var trLine = "현재 5시간 창 추적 합계: " + Number(fh.window_tracked_pct).toFixed(1) + "%";
+        if (fh.used_pct != null) trLine += " / 실측 " + Number(fh.used_pct).toFixed(1) + "%";
+        if (fh.window_coverage_pct != null) trLine += " (커버리지 " + Number(fh.window_coverage_pct).toFixed(0) + "%)";
+        tips.push(trLine);
       }
       if (fh && fh.initial) tips.push("5시간은 초기 추정");
       if (sess && sess.basis === "endpoints") tips.push("세션: " + usageEndpointsTip());
 
-      return '<span class="usage-limits-side" title="' + escapeHtml(tips.join(" · ")) + '">' + escapeHtml(bodyText) + '</span>';
+      var sessCell;
+      if (sess) {
+        var ratioText = usageFormatSessRatio(sess.ratio);
+        sessCell = '<span class="ulb-cell" role="cell" data-label="주간 ÷ 5시간" title="' + escapeHtml("주간 한도 ≈ 5시간 한도의 " + ratioText + "배") + '">' +
+          '<span class="ulb-main">' + escapeHtml(ratioText + "배") + '</span></span>';
+      } else {
+        sessCell = '<span class="ulb-cell" role="cell" data-label="주간 ÷ 5시간">' + pendingHtml + '</span>';
+      }
+
+      return '<div class="ulb-row" role="row" title="' + escapeHtml(tips.join("\n")) + '">' +
+        '<span class="ulb-src" role="cell">' + escapeHtml(label) + '</span>' +
+        windowCellHtml(fh, true) +
+        windowCellHtml(wk, false) +
+        sessCell +
+        '</div>';
     };
-    return '<span class="usage-limits-title">현재 추정 한도 —</span> ' +
-      sideHtml("Claude", "Opus", limits.claude) +
-      ' <span class="usage-muted">/</span> ' +
-      sideHtml("agy", "Neon", limits.agy);
+    return '<div class="ulb-head"><span class="ulb-title">현재 추정 한도</span><span class="ulb-note">조회 기간과 무관</span></div>' +
+      '<div class="ulb-grid" role="table" aria-label="현재 추정 한도">' +
+        '<div class="ulb-row ulb-row-head" role="row">' +
+          '<span class="ulb-th" role="columnheader"></span>' +
+          '<span class="ulb-th" role="columnheader">5시간</span>' +
+          '<span class="ulb-th" role="columnheader">주간</span>' +
+          '<span class="ulb-th" role="columnheader">주간 ÷ 5시간</span>' +
+        '</div>' +
+        rowHtml("Claude", "Opus", limits.claude) +
+        rowHtml("Agy", "Neon", limits.agy) +
+      '</div>';
+  }
+  function usageMissingAgyLabel(r) {
+    var n = Array.isArray(r && r.task_ids) ? r.task_ids.length : 0;
+    var ok = Number((r && r.task_ok) || 0);
+    var fail = Number((r && r.task_fail) || 0);
+    var cancel = Number((r && r.task_cancel) || 0);
+    if (n >= 1 && ok === 0 && (fail + cancel) === n) {
+      if (fail === 0) return "(취소)";
+      if (cancel === 0) return "(실패)";
+      return "(실패 · 취소)";
+    }
+    return "?";
   }
   function usageComboText(r) {
     // Claude 모델은 노력 단계까지("opus-5-5 (high)"). 예전 기록처럼 노력을 모르면 모델만.
     var srcCaller = r.src_label || r.src_model || (r.src_client ? (String(r.src_client).toLowerCase() === "antigravity" ? "Antigravity" : String(r.src_client)) : "");
     var claude = srcCaller || r.claude_label || r.claude_model || String(r.combo || "").split(" → ")[0] || "?";
-    if (r.mode !== "delegate") return claude;
+    if (r.mode !== "delegate") {
+      if (claude === "?" && Number(r.calls || 0) === 0) return "(응답 없음)";
+      return claude;
+    }
     if (r.agent_label && claude.indexOf(" › 서브 ") < 0) claude += " › 서브 " + r.agent_label;
     var agy = String(r.agy_models || "").split(",").map(function (m) { return usageAgyShort(m); }).filter(Boolean);
     var failed = (Array.isArray(r.agy_failed) ? r.agy_failed : (r.agy_failed ? [r.agy_failed] : [])).map(function (m) { return usageAgyShort(m); }).filter(Boolean);
     var failedPart = failed.length ? failed.map(function (m) { return m + " ✕"; }).join(" → ") + " → " : "";
-    if (!agy.length) return claude + " → " + (failedPart ? failedPart + "?" : "?");
+    if (!agy.length) return claude + " → " + failedPart + usageMissingAgyLabel(r);
     var agyPart = (agy.length > 2 ? agy[0] + " 외 " + (agy.length - 1) : agy.join(", "));
     return claude + " → " + failedPart + agyPart;
   }
@@ -4839,26 +3643,13 @@
     var preview = r.preview ? escapeHtml(r.preview) : '<span class="usage-muted">(글 없음)</span>';
     var tokTip = (function () {
       var p = usageTokenParts(r);
-      if (r && r.src_client && p.claudeTotal <= 0) return "agy " + usageDashNum(p.agyTotal);
-      return "Claude " + usageDashNum(p.claudeTotal) + (r.mode === "delegate" ? " · agy " + usageDashNum(p.agyTotal) : "");
+      if (r && r.src_client && p.claudeTotal <= 0) return "Agy " + usageDashNum(p.agyTotal);
+      return "Claude " + usageDashNum(p.claudeTotal) + (r.mode === "delegate" ? " · Agy " + usageDashNum(p.agyTotal) : "");
     })();
     var acctBadge = usageRowAccountBadgesHtml(r);
     var scLower = String((r && r.src_client) || "").trim().toLowerCase();
     var isAgySrc = (scLower === "antigravity" || scLower === "agy");
-    var rowModeBadgeHtml = (function () {
-      if (r.mode === "direct") {
-        return isAgySrc
-          ? '<span class="badge usage-agy-direct" title="Antigravity 직접 처리">Agy</span>'
-          : '<span class="badge usage-direct" title="Claude 직접 처리">Claude</span>';
-      }
-      if (r.mode === "delegate") {
-        return isAgySrc
-          ? '<span class="badge usage-delegate usage-a2a" title="Antigravity → Agy 위임">A → A</span>'
-          : '<span class="badge usage-delegate usage-c2a" title="Claude → Agy 위임">C → A</span>';
-      }
-      var chatTip = isAgySrc ? "Antigravity 대화" : "Claude 대화";
-      return '<span class="badge usage-' + escapeHtml(r.mode) + '" title="' + chatTip + '">' + usageModeLabel(r.mode) + '</span>';
-    })();
+    var rowModeBadgeHtml = usageModeBadgeHtml(r.mode, isAgySrc);
     var reason = r.reason
       ? '<span class="ur-reason-k">사유</span> <span class="ur-reason-v">' + escapeHtml(r.reason) + '</span>'
       : '<span class="ur-reason-k">사유</span> <span class="usage-muted">기록 없음</span>';
@@ -4985,7 +3776,7 @@
     }
     els.usageDiagnosticsSection.hidden = false;
     if (els.usageDiagSummary) {
-      els.usageDiagSummary.textContent = "최근 " + (diag.days || 14) + "일 · 실패/취소 " + diag.total_failed + "건 (스캔 " + (diag.total_scanned || 0) + "건)";
+      els.usageDiagSummary.textContent = "최근 " + (diag.days || usageDays) + "일 · 실패/취소 " + diag.total_failed + "건 (스캔 " + (diag.total_scanned || 0) + "건)";
     }
     var resSum = diag.resolution_summary || null;
     var samplesList = Array.isArray(diag.samples) ? diag.samples : (Array.isArray(diag.records) ? diag.records : []);
@@ -5122,8 +3913,10 @@
   }
 
   function loadUsageDiagnostics() {
-    return fetchJson("/api/qa/diagnostics?days=14&limit=200")
+    var asked = usageDays;
+    return fetchJson("/api/qa/diagnostics?days=" + asked + "&limit=200")
       .then(function (d) {
+        if (asked !== usageDays) return;
         usageDiagnosticsData = d;
         if (currentNav === "stats") renderUsageDiagnostics();
       })
@@ -5229,6 +4022,9 @@
     } else if (a.status === "cooldown") {
       stText = "쿨다운";
       stCls = "is-cooldown";
+    } else if (a.status === "logged_out") {
+      stText = "로그아웃";
+      stCls = "is-offline";
     } else if (a.status === "offline") {
       stText = "오프라인";
       stCls = "is-offline";
@@ -5274,54 +4070,6 @@
     var list = Array.isArray(accounts) ? accounts : [];
     if (!list.length) return "";
     return list.map(function (a) { return accountQuotaCardHtml(a); }).join("");
-  }
-
-  function sidebarQuotasHtml(accounts) {
-    var list = Array.isArray(accounts) ? accounts : [];
-    if (!list.length) return "";
-    var chips = list.map(function (a) {
-      a = a || {};
-      var id = a.id || "";
-      var provider = a.provider || "";
-      var shortLbl = a.short_label || a.label || id;
-      var fh = a.five_hour;
-      var wk = a.weekly;
-      var fhValid = Boolean(fh && fh.available && fh.remaining_pct != null && fh.remaining_pct !== "" && typeof fh.remaining_pct !== "boolean" && !isNaN(Number(fh.remaining_pct)));
-      var wkValid = Boolean(wk && wk.available && wk.remaining_pct != null && wk.remaining_pct !== "" && typeof wk.remaining_pct !== "boolean" && !isNaN(Number(wk.remaining_pct)));
-      var minPct = null;
-      if (fhValid && wkValid) {
-        minPct = Math.min(Number(fh.remaining_pct), Number(wk.remaining_pct));
-      } else if (fhValid) {
-        minPct = Number(fh.remaining_pct);
-      } else if (wkValid) {
-        minPct = Number(wk.remaining_pct);
-      }
-      var lvl = minPct != null ? quotaLevelClass(minPct) : "is-empty";
-      var pctText = minPct != null ? (Math.round(Math.max(0, Math.min(100, minPct))) + "%") : "\u2013";
-      var stText = a.refreshing ? "갱신 중…" : (a.status === "cooldown" ? "쿨다운" : (a.status === "offline" ? "오프라인" : (a.status === "idle" ? "대기" : (provider === "claude" ? "자동 기록" : (a.status === "online" ? "정상" : "대기")))));
-      var fhTxt = fhValid ? (formatQuotaPctText(fh.remaining_pct) + " (" + formatQuotaResetText(fh) + ")") : "-";
-      var wkTxt = wkValid ? (formatQuotaPctText(wk.remaining_pct) + " (" + formatQuotaResetText(wk) + ")") : "-";
-      var titleStr = (a.label || shortLbl) + (a.sub_label ? " (" + a.sub_label + ")" : "") + " · " + stText + "\n5시간: " + fhTxt + "\n주간: " + wkTxt;
-      var chipHueStyle = minPct != null ? (' style="--q-hue:' + quotaHueOf(minPct) + '"') : "";
-      return '<button type="button" class="sidebar-quota-chip ' + lvl + (a.refreshing ? ' is-refreshing' : '') + '" data-account-id="' + escapeHtml(id) + '"' + chipHueStyle + ' title="' + escapeHtml(titleStr) + '">' +
-        '<span class="sq-label">' + escapeHtml(shortLbl) + '</span>' +
-        '<span class="sq-pct">' + escapeHtml(pctText) + '</span>' +
-      '</button>';
-    }).join("");
-    return '<div class="sidebar-quotas-head">' +
-        '<span>남은 한도</span>' +
-        '<button type="button" class="sidebar-quotas-refresh" id="sidebar-quotas-refresh" title="계정별 한도 새로고침" aria-label="계정별 한도 새로고침">↻</button>' +
-      '</div>' +
-      '<div class="sidebar-quotas-row">' + chips + '</div>';
-  }
-
-  function sidebarQuotasSkeletonHtml() {
-    var chips = "";
-    for (var i = 0; i < 4; i++) {
-      chips += '<span class="sidebar-quota-chip is-skeleton" aria-hidden="true"><span class="skel skel-xs" style="width:32px;height:11px"></span></span>';
-    }
-    return '<div class="sidebar-quotas-head"><span>남은 한도</span><span class="sidebar-quotas-refresh" aria-hidden="true">↻</span></div>' +
-      '<div class="sidebar-quotas-row">' + chips + '</div>';
   }
 
   function accountQuotasSkeletonHtml() {
@@ -5385,22 +4133,6 @@
     if (els.statsQuotasRefresh) {
       els.statsQuotasRefresh.disabled = isRefreshing;
       els.statsQuotasRefresh.textContent = isRefreshing ? "조회 중…" : "한도 새로고침";
-    }
-
-    if (els.sidebarQuotas) {
-      els.sidebarQuotas.hidden = !showBlock;
-      if (isInitialLoading) {
-        els.sidebarQuotas.innerHTML = sidebarQuotasSkeletonHtml();
-      } else if (hasAccounts) {
-        els.sidebarQuotas.innerHTML = sidebarQuotasHtml(accounts);
-        var sbBtn = els.sidebarQuotas.querySelector("#sidebar-quotas-refresh");
-        if (sbBtn) {
-          sbBtn.disabled = isRefreshing;
-          sbBtn.classList.toggle("is-spinning", isRefreshing);
-        }
-      } else {
-        els.sidebarQuotas.innerHTML = "";
-      }
     }
   }
 
@@ -5524,30 +4256,14 @@
         : (isInitialLoading ? '<tbody><tr><td>' + usageSkeletonRowsHtml(4) + '</td></tr></tbody>' : "");
     }
     if (els.usageModels) {
-      els.usageModels.innerHTML = d ? (usageModelTableHtml(d.by_model) || "") : (isInitialLoading ? usageSkeletonRowsHtml(3) : "");
+      els.usageModels.innerHTML = d ? (usageModelTableHtml(d.by_model, summary ? summary.total : null) || "") : (isInitialLoading ? usageSkeletonRowsHtml(3) : "");
     }
     if (els.usageDaily) {
       els.usageDaily.innerHTML = d ? (usageDailyHtml(d.daily) || '<span class="empty-hint">표시할 날이 없습니다.</span>') : (isInitialLoading ? '<div class="skel-chart" aria-hidden="true"></div>' : "");
     }
     if (els.usageLimitsBanner) {
+      // 부계정 실측(summary.sub_quotas)은 작업이 끝날 때만 재는 지난 값이라 배너에 보이지 않는다.
       var limBanner = d ? usageLimitBannerHtml(d.limits) : "";
-      if (summary && summary.sub_quotas && typeof summary.sub_quotas === "object") {
-        var sqKeys = Object.keys(summary.sub_quotas).sort();
-        if (sqKeys.length) {
-          var sqParts = sqKeys.map(function (sk) {
-            var q = summary.sub_quotas[sk];
-            if (!q) return "";
-            var m = /^sub(\d+)$/i.exec(sk);
-            var nm = m ? ("부계정 " + m[1]) : sk;
-            var f = (q.five_used != null) ? (Math.round(Number(q.five_used)) + "%") : "-";
-            var w = (q.week_used != null) ? (Math.round(Number(q.week_used)) + "%") : "-";
-            return '<span class="usage-subquota-pill" title="부계정 참고 실측 (' + escapeHtml(q.measured_at || "") + ')">' + escapeHtml(nm + " 5h " + f + " · 주간 " + w) + '</span>';
-          }).filter(Boolean);
-          if (sqParts.length) {
-            limBanner = (limBanner ? limBanner + ' ' : '') + '<span class="usage-subquotas">' + sqParts.join(" ") + '</span>';
-          }
-        }
-      }
       els.usageLimitsBanner.innerHTML = limBanner;
       els.usageLimitsBanner.hidden = !limBanner;
     }
@@ -5581,31 +4297,46 @@
       if (allItems.length > 0 || pendingItems.length > 0) { renderQuickSessions(); }
       renderUsageStats();
       loadUsageStats(false);
-      if (!usageDiagnosticsData) { loadUsageDiagnostics(); }
+      if (!usageDiagnosticsData || usageDiagnosticsData.days !== usageDays) { loadUsageDiagnostics(); }
     } else if (usageTimer) {
       clearTimeout(usageTimer);
       usageTimer = null;
     }
   }
 
+  function usageStatsUrl(days, client, refresh) {
+    var url = "/api/usage-stats?days=" + days + "&limit=200";
+    if (client) url += "&client=" + encodeURIComponent(client);
+    if (refresh) url += "&refresh=1";
+    return url;
+  }
+
   function loadUsageStats(refresh) {
     if (usageTimer) { clearTimeout(usageTimer); usageTimer = null; }
     var asked = usageDays;
-    return fetchJson("/api/usage-stats?days=" + asked + "&limit=200" + (refresh ? "&refresh=1" : ""))
+    var askedClient = usageClientFilter || "";
+    var busy = false;
+    return fetchJson(usageStatsUrl(asked, askedClient, refresh))
       .then(function (d) {
-        if (asked !== usageDays) return;
+        var respClient = (d && typeof d.client === "string") ? d.client : askedClient;
+        if (asked !== usageDays || askedClient !== (usageClientFilter || "") || respClient !== (usageClientFilter || "")) return;
         usageData = d;
         usageError = "";
       })
-      .catch(function () {
-        if (asked !== usageDays) return;
-        usageError = "실측 통계를 불러오지 못했습니다. 뷰어 서버가 켜져 있는지 확인하세요.";
+      .catch(function (err) {
+        if (asked !== usageDays || askedClient !== (usageClientFilter || "")) return;
+        // 503 + Retry-After/X-Samjil-Busy: 서버가 다른 무거운 계산을 끝내는 중(뷰어를 막 켰을 때). 오류가 아니라 곧 다시 묻는다.
+        busy = Boolean(err && err.busy);
+        usageError = busy
+          ? "통계를 계산하는 중입니다. 몇 초 뒤 다시 불러옵니다."
+          : "실측 통계를 불러오지 못했습니다. 뷰어 서버가 켜져 있는지 확인하세요.";
       })
       .then(function () {
-        if (asked !== usageDays || currentNav !== "stats") return;
+        if (asked !== usageDays || askedClient !== (usageClientFilter || "") || currentNav !== "stats") return;
         renderUsageStats();
-        // 수집 중이면 3초 뒤, 아니면 1분 뒤 다시 묻는다(화면이 열려 있는 동안만)
-        usageTimer = setTimeout(function () { loadUsageStats(false); }, (usageData && usageData.collecting) ? 3000 : 60000);
+        // 서버가 바쁘면 3초, 수집 중이면 12초, 아니면 1분 뒤 다시 묻는다(화면이 열려 있는 동안만)
+        if (usageTimer) { clearTimeout(usageTimer); usageTimer = null; }
+        usageTimer = setTimeout(function () { loadUsageStats(false); }, busy ? 3000 : ((usageData && usageData.collecting) ? 12000 : 60000));
       });
   }
 
@@ -5895,10 +4626,15 @@
         if (cancelCnt > 0) parts.push("취소 " + cancelCnt);
         if (blockCnt > 0) parts.push("차단 " + blockCnt);
         els.qaDiagChip.textContent = "진단: " + parts.join(" · ");
-        els.qaDiagChip.classList.toggle("active", Boolean(els.statusFilter && (els.statusFilter.value === "ERROR" || els.statusFilter.value === "CANCELLED" || els.statusFilter.value === "BLOCKED")));
+        var diagActive = Boolean(els.statusFilter && (els.statusFilter.value === "ERROR" || els.statusFilter.value === "CANCELLED" || els.statusFilter.value === "BLOCKED"));
+        els.qaDiagChip.classList.toggle("active", diagActive);
+        els.qaDiagChip.setAttribute("aria-pressed", diagActive ? "true" : "false");
         els.qaDiagChip.hidden = false;
       } else {
         els.qaDiagChip.hidden = true;
+        els.qaDiagChip.textContent = "";
+        els.qaDiagChip.classList.remove("active");
+        els.qaDiagChip.setAttribute("aria-pressed", "false");
       }
     }
   }
@@ -6043,7 +4779,7 @@
       if (/^\s*$/.test(line)) continue;
       var m = line.match(/^\ufeff?@cwd:\s*(.+)$/i);
       if (m) { out.push(m[1].trim()); continue; }
-      if (/^\ufeff?@(session|model):/i.test(line)) continue;
+      if (/^\ufeff?@(session|model|cmd|mode|raw|upgrade|account|reason):/i.test(line)) continue;
       break;
     }
     return cwdListOf(out);
@@ -7046,8 +5782,8 @@
     for (var i = 0; i < lines.length; i++) {
       var t = lines[i].trim();
       if (!t) continue;
-      // 워처 지시어 줄(@cwd / @session / @model)은 질문 내용이 아니다
-      if (/^\ufeff?@(cwd|session|model):/i.test(t)) continue;
+      // 워처 지시어 줄(@cwd / @session / @model / @cmd / @mode / @raw / @upgrade / @account / @reason)은 질문 내용이 아니다
+      if (/^\ufeff?@(cwd|session|model|cmd|mode|raw|upgrade|account|reason):/i.test(t)) continue;
       if (t.indexOf("**읽기") === 0 || t.indexOf("**[읽기") === 0 || t.indexOf("<!--") === 0) continue;
       if (t.indexOf("```") === 0) continue;
       if (t.indexOf("|") === 0 && t.lastIndexOf("|") === t.length - 1) continue;
@@ -7498,7 +6234,7 @@
           var tipCwds = cwdListOf(cwd);
           tip.push("작업 폴더(@cwd): " + tipCwds.join(", ") + (tipCwds.length > 1 ? " — 여러 폴더라 목록에는 폴더 이름부터 줄여 보입니다" : " — 목록에는 이 폴더 아래 경로만 줄여 보입니다"));
         }
-        if (st.label) tip.push("agy 가 붙인 설명: " + st.label);
+        if (st.label) tip.push("Agy 가 붙인 설명: " + st.label);
       }
       var readDesc = describeReadStep(st, procSteps, idx);
       var readDescHtml = readDesc ? '<div class="proc-read-desc">' + escapeHtml(readDesc) + '</div>' : "";
@@ -7563,10 +6299,10 @@
       } else if (opts.convId) {
         var c = processFetchCache[opts.convId];
         if (c && c.state === "done" && c.found) { steps = c.steps; }
-        else if (c && c.state === "done") { out.message = "agy 대화 기록이 남아 있지 않아 과정을 볼 수 없습니다"; out.openable = false; }
-        else if (c && c.state === "loading") { out.message = "agy 대화 기록에서 읽어 오는 중입니다"; }
+        else if (c && c.state === "done") { out.message = "Agy 대화 기록이 남아 있지 않아 과정을 볼 수 없습니다"; out.openable = false; }
+        else if (c && c.state === "loading") { out.message = "Agy 대화 기록에서 읽어 오는 중입니다"; }
         else if (c && c.state === "error") { out.message = "과정을 불러오지 못했습니다"; out.fetchId = opts.convId; out.error = true; }
-        else { out.message = "기록에 저장되지 않은 위임입니다. 누르면 agy 대화 기록에서 읽어 옵니다"; out.fetchId = opts.convId; }
+        else { out.message = "기록에 저장되지 않은 위임입니다. 누르면 Agy 대화 기록에서 읽어 옵니다"; out.fetchId = opts.convId; }
       } else {
         out.message = "과정이 기록되지 않았습니다";
         out.openable = false;
@@ -7810,7 +6546,7 @@
     // 보기 전환: 번역본이 하나라도 있을 때만
     if (nA || nB) {
       var views = [["orig", "원문"]];
-      if (nA) views.push(["agy", "agy 번역"]);
+      if (nA) views.push(["agy", "Agy 번역"]);
       if (nB) views.push(["browser", "브라우저 번역"]);
       out.push('<span class="proc-tr-views" role="group" aria-label="보기">' + views.map(function (v) {
         return '<button type="button" class="proc-tr-btn proc-tr-view" data-act="view" data-view="' + v[0] + '" aria-pressed="' + (view === v[0] ? "true" : "false") + '">' + v[1] + '</button>';
@@ -7820,10 +6556,10 @@
     // agy 로 번역
     var aState = agy ? agy.state : "";
     if (aState === "running") {
-      out.push('<button type="button" class="proc-tr-btn" disabled>agy 번역 중… (30초~1분)</button>');
+      out.push('<button type="button" class="proc-tr-btn" disabled>Agy 번역 중… (30초~1분)</button>');
     } else if (aState !== "unavailable" && aState !== "done" && needA) {
-      out.push('<button type="button" class="proc-tr-btn" data-act="translate" title="agy(quick 단계 · hydrogen-low)가 번역합니다. 30초~1분 걸리고 agy 사용량을 씁니다. 결과는 서버에 저장됩니다.">' +
-        (nA > 0 ? "agy로 새 단계 번역" : (aState === "error" ? "agy로 다시 시도" : "agy로 번역")) + '</button>');
+      out.push('<button type="button" class="proc-tr-btn" data-act="translate" title="Agy(quick 단계 · hydrogen-low)가 번역합니다. 30초~1분 걸리고 Agy 사용량을 씁니다. 결과는 서버에 저장됩니다.">' +
+        (nA > 0 ? "Agy로 새 단계 번역" : (aState === "error" ? "Agy로 다시 시도" : "Agy로 번역")) + '</button>');
     }
 
     // 브라우저로 번역
@@ -7840,11 +6576,11 @@
     }
 
     // 안내
-    if (aState === "unavailable") out.push('<span class="proc-tr-note">' + escapeHtml((agy && agy.message) || "agy 로는 번역할 수 없습니다") + '.</span>');
-    if (aState === "error" && agy.message) out.push('<span class="proc-tr-note">agy 번역 실패: ' + escapeHtml(agy.message) + '</span>');
+    if (aState === "unavailable") out.push('<span class="proc-tr-note">' + escapeHtml((agy && agy.message) || "Agy 로는 번역할 수 없습니다") + '.</span>');
+    if (aState === "error" && agy.message) out.push('<span class="proc-tr-note">Agy 번역 실패: ' + escapeHtml(agy.message) + '</span>');
     if (bState === "error" && br.message) out.push('<span class="proc-tr-note">브라우저 번역 실패: ' + escapeHtml(br.message) + '</span>');
     if (bState === "done" && br.message) out.push('<span class="proc-tr-note">' + escapeHtml(br.message) + '.</span>');
-    if (view === "agy") out.push('<span class="proc-tr-note">AI(' + escapeHtml((agy && agy.model) || "agy") + ')가 번역한 글입니다.</span>');
+    if (view === "agy") out.push('<span class="proc-tr-note">AI(' + escapeHtml((agy && agy.model) || "Agy") + ')가 번역한 글입니다.</span>');
     if (view === "browser") out.push('<span class="proc-tr-note">브라우저 내장 번역 결과입니다. 틀릴 수 있습니다.</span>');
     return out.join("");
   }
@@ -8330,6 +7066,16 @@
     return { category: "error", label: "실행 오류", root_cause: "위임 실행 중 오류가 발생했습니다.", recommendation: "답변 본문과 과정 로그에서 실패 원인을 확인하세요." };
   }
 
+  function buildQaCallerChip(item) {
+    if (qaSource !== "all") return null;
+    var isAgy = qaIsAgyItem(item) || (qaNodeOf(item, claudeTree).source === "agy");
+    var el = document.createElement("span");
+    el.className = "qa-src-tag " + (isAgy ? "is-agy" : "is-claude");
+    el.textContent = isAgy ? "Agy" : "Claude";
+    el.title = isAgy ? "Antigravity에서 위임한 작업" : "Claude에서 위임한 작업";
+    return el;
+  }
+
   function buildCard(r) {
     var st = (r.status == null ? "" : String(r.status)).trim();
     var isOk = isOkStatus(r);
@@ -8342,6 +7088,8 @@
     var meta = document.createElement("div");
     meta.className = "meta";
     meta.appendChild(metaHead("실행"));
+    var callerChip = buildQaCallerChip(r);
+    if (callerChip) meta.appendChild(callerChip);
     // 보이는 시각은 프롬프트를 입력(접수)한 시각이다. 작업 ID(claude_<접수 시각 epoch>_N)에서 구하고, 없으면(옛 기록 · 핸드오프) 완료 시각을 그대로 쓴다. 완료 시각은 마우스를 올리면 보인다.
     var submitText = submitTimeText(r);
     meta.appendChild(labeledMeta("", String(submitText || r.timestamp || "").replace(/^\d{4}-/, ""), "ts", submitText ? "접수(프롬프트 입력) 시각 " + submitText + " · 완료 시각 " + (r.timestamp || "") : "완료 시각 " + (r.timestamp || "")));
@@ -8521,7 +7269,7 @@
     if (pg.tool) tip.push("도구: " + pg.tool);
     if (pg.detail) tip.push("대상: " + pg.detail);
     if (pg.cwd) tip.push("실행 폴더: " + pg.cwd);
-    if (pg.action) tip.push("agy 가 붙인 설명: " + pg.action);
+    if (pg.action) tip.push("Agy 가 붙인 설명: " + pg.action);
     return '<div class="pg-action" title="' + escapeHtml(tip.join("\n")) + '">' + html + '</div>' +
       buildNarrationHtml("pg", pg.say, pg.thinking);
   }
@@ -8531,7 +7279,7 @@
     var parts = [];
     if (pg.step != null) {
       parts.push('<span class="pg-step" title="' +
-        escapeHtml("agy 대화 기록의 번호입니다. 도구를 부르는 것과 그 결과가 각각 한 단계로 세어져서, 실제로 한 일의 수보다 큽니다.") +
+        escapeHtml("Agy 대화 기록의 번호입니다. 도구를 부르는 것과 그 결과가 각각 한 단계로 세어져서, 실제로 한 일의 수보다 큽니다.") +
         '">' + escapeHtml(String(pg.step)) + '단계 진행</span>');
     }
     if (pg.last_activity_ms) {
@@ -8606,112 +7354,6 @@
       return { kind: "quiet", label: "조용함", idleSec: idle, detail: join([idleText, healthStallMinutes(stall) + " 넘게 조용하면 생각 중인지 확인하고, " + healthStallMinutes(stall + grace) + "이면 같은 대화에 진행 상황을 묻습니다"]) };
     }
     return { kind: "running", label: "진행 중", idleSec: idle, detail: "" };   // 단계 수·마지막 활동은 바로 아래 진행 줄(pg-line)에 있어 되풀이하지 않는다
-  }
-
-  // 핸드오프 메시지가 위임된 작업 번호. 같은 메시지를 다시 위임한 적이 있으면 아직 안 끝난 것, 없으면 가장 마지막 것.
-  function handoffDispatchOf(channelData, num) {
-    var list = channelData && channelData.auto && Array.isArray(channelData.auto.dispatches) ? channelData.auto.dispatches : [];
-    var pick = null;
-    for (var i = 0; i < list.length; i++) {
-      var d = list[i];
-      if (!d || String(d.num) !== String(num) || !d.taskId) { continue; }
-      if (!pick || !d.done || pick.done) { pick = d; }   // 안 끝난 것을 우선하고, 같으면 나중 것
-    }
-    return pick;
-  }
-
-  // 채널 이름 -> 위임 작업 ID 에 들어가는 이름(펌프의 ConvertTo-HandoffSafeName 과 같은 규칙: 이름에 못 쓰는 글자는 -, 앞뒤 - 제거, 40자).
-  function handoffSafeChannelName(name) {
-    var s = String(name == null ? "" : name).replace(/[^A-Za-z0-9가-힣_-]+/g, "-").replace(/^-+|-+$/g, "");
-    if (!s) { s = "channel"; }
-    if (s.length > 40) { s = s.slice(0, 40).replace(/^-+|-+$/g, ""); }
-    return s;
-  }
-
-  // 메시지 번호를 처리한 위임 작업 ID. 채널 상태의 위임 연결(auto.dispatches, 최근 30건)에서 찾고, 밀려났으면 위임 기록에서
-  // 작업 ID 모양(handoff_<채널>_<번호>_<시각>)으로 찾는다(records 는 최근 것이 앞). 없으면 "".
-  function handoffTaskIdOf(channelData, channelName, num, records) {
-    if (num == null || num === "") { return ""; }
-    var disp = handoffDispatchOf(channelData, num);
-    if (disp && disp.taskId) { return String(disp.taskId); }
-    var prefix = "handoff_" + handoffSafeChannelName(channelName) + "_" + String(num) + "_";
-    var list = Array.isArray(records) ? records : [];
-    for (var i = 0; i < list.length; i++) {
-      var id = list[i] && list[i].task_id ? String(list[i].task_id) : "";
-      if (id.indexOf(prefix) === 0) { return id; }
-    }
-    return "";
-  }
-
-  // 끝난 메시지 카드에 "과정" 버튼을 붙일 위임 작업 ID(위임 기록이 있는 것만). 없으면 "".
-  //   Claude 가 보낸(c2a) 메시지가 처리됨·확인함·보류일 때: 그 메시지를 처리한 위임.
-  //   agy 가 쓴 회신(a2c): 그 회신이 답한 메시지(답장대상)를 처리한 위임.
-  //   보냄·읽음인 c2a 는 진행 줄(handoffLiveOf)이 과정 버튼을 맡는다.
-  function handoffFinishedTaskId(channelData, channelName, m, records) {
-    if (!m) { return ""; }
-    var num = null;
-    if (m.dir === "c2a" && (m.status === "처리됨" || m.status === "확인함" || m.status === "보류")) { num = m.num; }
-    else if (m.dir === "a2c" && m.replyTo) { num = m.replyTo; }
-    else { return ""; }
-    var id = handoffTaskIdOf(channelData, channelName, num, records);
-    if (!id) { return ""; }
-    var list = Array.isArray(records) ? records : [];
-    for (var i = 0; i < list.length; i++) { if (list[i] && list[i].task_id === id) { return id; } }
-    return "";
-  }
-
-  // 워처 펌프(handoff-pump.ps1 의 Get-HandoffMaxAgeHours)가 자동 위임하는 메시지의 최대 나이 기본값(시간). AGY_HANDOFF_MAX_AGE_HOURS 로 바꾼 PC 에서는 안내가 어긋날 수 있다.
-  var HANDOFF_AUTO_MAX_AGE_HOURS = 2;
-
-  // 메시지의 보낸 시각(밀리초). 목록의 시각은 "2026-09-22 15:15" 처럼 이 PC 의 현지 시각이다. 못 읽으면 0.
-  function handoffMessageTimeMs(msg) {
-    var t = msg && msg.time ? String(msg.time).trim() : "";
-    var m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/.exec(t);
-    if (!m) { return 0; }
-    var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0);
-    var ms = d.getTime();
-    return isNaN(ms) ? 0 : ms;
-  }
-
-  // 핸드오프 메시지 한 건의 진행 표시. Claude 가 보낸(c2a) 메시지가 보냄·읽음(또는 자동 처리 실패로 보류)일 때만 있다. 없으면 null.
-  //   보냄: agy 가 아직 가져가지 않음(워처가 꺼져 있거나 자동 이어가기가 꺼져 있으면 그렇게 알린다)
-  //   읽음: 위임됨 -> 위임 작업(pending)의 상태를 그대로. 작업이 끝났으면 "회신을 정리하는 중", 위임 기록이 없으면 확인 중
-  //   반환 { kind, label, detail, taskId, pending(진행 중인 위임 항목 또는 null), canOpen(과정 창을 열 수 있는가) }
-  function handoffLiveOf(channelData, msg, pendingList, records, watcherAlive, nowMs) {
-    if (!msg || msg.dir !== "c2a") { return null; }
-    var status = msg.status;
-    if (status !== "보냄" && status !== "읽음") { return null; }
-    var auto = channelData && channelData.auto;
-    var disp = handoffDispatchOf(channelData, msg.num);
-
-    if (status === "보냄" && !disp) {
-      // 워처의 핸드오프 펌프는 보낸 지 HANDOFF_AUTO_MAX_AGE_HOURS 시간이 지난 메시지를 자동으로 위임하지 않는다(옛 요청을 뒤늦게 시키지 않으려는 안전장치).
-      // 다른 이유(워처 꺼짐 등)로 기다리는 것처럼 보이지 않게, 먼저 이것부터 알린다.
-      var sentMs = handoffMessageTimeMs(msg);
-      if (sentMs && nowMs && (nowMs - sentMs) > HANDOFF_AUTO_MAX_AGE_HOURS * 3600000) {
-        return { kind: "stalled", label: "자동 위임 안 됨", detail: "보낸 지 " + HANDOFF_AUTO_MAX_AGE_HOURS + "시간이 지난 메시지는 자동으로 agy 에게 넘기지 않습니다. 더 필요하면 새 메시지로 다시 보내고, 아니면 상태를 '보류'로 바꾸세요", taskId: "", pending: null, canOpen: false };
-      }
-      if (auto && auto.enabled === false) { return { kind: "queued", label: "아직 안 넘어감", detail: "이 채널은 자동 이어가기가 꺼져 있어 agy 가 가져가지 않습니다", taskId: "", pending: null, canOpen: false }; }
-      if (auto && auto.halted) { return { kind: "stalled", label: "멈춤", detail: "자동 이어가기가 멈춰 있어 agy 에게 넘어가지 않았습니다", taskId: "", pending: null, canOpen: false }; }
-      if (watcherAlive === false) { return { kind: "stalled", label: "가져가지 못함", detail: "워처가 꺼져 있습니다. 워처를 켜면 자동으로 이어집니다", taskId: "", pending: null, canOpen: false }; }
-      return { kind: "queued", label: "agy 가 가져가기를 기다림", detail: "자동 이어가기가 켜져 있으면 몇 초 안에 agy 에게 넘어갑니다", taskId: "", pending: null, canOpen: false };
-    }
-    if (!disp) { return null; }   // 읽음인데 위임 기록이 없는 메시지(손으로 읽음으로 바꾼 것)
-
-    var p = null;
-    for (var i = 0; i < (pendingList || []).length; i++) { if (pendingList[i] && pendingList[i].task_id === disp.taskId) { p = pendingList[i]; break; } }
-    if (p) {
-      var h = delegateRunHealth(p, nowMs, watcherAlive);
-      return { kind: h.kind, label: h.label, detail: h.detail, taskId: disp.taskId, pending: p, canOpen: true };
-    }
-    var rec = null;
-    for (var j = 0; j < (records || []).length; j++) { if (records[j] && records[j].task_id === disp.taskId) { rec = records[j]; break; } }
-    if (rec) {
-      var ok = isOkStatus(rec);
-      return { kind: ok ? "done" : "failed", label: ok ? "agy 작업 끝남" : "agy 작업 실패", detail: ok ? "회신 메시지를 정리하는 중입니다" : "회신 메시지에 실패 사유가 남습니다", taskId: disp.taskId, pending: null, canOpen: true };
-    }
-    if (watcherAlive === false) { return { kind: "stalled", label: "멈춘 것으로 보임", detail: "워처가 꺼져 있습니다", taskId: disp.taskId, pending: null, canOpen: false }; }
-    return { kind: "queued", label: "상태 확인 중", detail: "위임한 작업이 대기열에도 기록에도 아직 보이지 않습니다", taskId: disp.taskId, pending: null, canOpen: false };
   }
 
   // 상태 표시 한 덩어리의 안쪽: 점 · 이름 · 설명. 카드 머리 배지와 별개로 설명까지 보이는 곳(진행 중 카드 본문, 핸드오프 줄, 과정 창)에서 쓴다.
@@ -8808,6 +7450,8 @@
     var meta = document.createElement("div");
     meta.className = "meta";
     meta.appendChild(metaHead("실행"));
+    var pCallerChip = buildQaCallerChip(p);
+    if (pCallerChip) meta.appendChild(pCallerChip);
     meta.appendChild(labeledMeta("", String(p.created || "").replace(/^\d{4}-/, ""), "ts", "접수 시각 " + (p.created || "")));
 
     // 상태 배지는 진행 중 / 조용함 / 멈춘 것으로 보임 / 중단된 것으로 보임 / 대기 중 중 하나. 1초마다 tickHealthElements 가 다시 판정한다.
@@ -8956,7 +7600,7 @@
     ab.innerHTML = [
       (isProcessing || p.interrupted ? '<div class="live-health" data-kind="' + health.kind + '"' + liveTask + ' data-sig="' + escapeHtml(health.label + "|" + health.detail) + '">' + healthInnerHtml(health) + '</div>' : ''),
       '<div class="pending-status-wrap ' + escapeHtml(p.state) + '">',
-      (isProcessing ? '  <span class="pending-spinner" aria-hidden="true"></span><span>agy가' + modelText + ' 응답을 만들고 있습니다. 끝나면 이 자리에 답변이 나옵니다.</span>' :
+      (isProcessing ? '  <span class="pending-spinner" aria-hidden="true"></span><span>Agy가' + modelText + ' 응답을 만들고 있습니다. 끝나면 이 자리에 답변이 나옵니다.</span>' :
        p.interrupted ? '  <span>이 작업은 실행 중이라는 표시 파일만 남아 있고 작업자 프로세스는 없습니다. 아래는 마지막으로 확인된 진행 상황입니다.</span>' :
                       '  <span>' + pendingWaitReasonHtml(p) + ' 조건이 풀리면' + modelText + ' 자동으로 실행됩니다.</span>'),
       '</div>',
@@ -8966,407 +7610,6 @@
     card.appendChild(da);
 
     return card;
-  }
-
-  // ==========================================================================
-  // 3. 에이전트 협의 메인 뷰 (Handoff Messages Thread Rendering)
-  // ==========================================================================
-
-  function renderHandoffView() {
-    var tree = buildHandoffTree(handoffChannels, claudeTree);
-    var titles = findHandoffNodeTitles(tree, currentHandoffProject, currentHandoffSession);
-
-    var displayTitle = "전체 프로젝트";
-    if (currentHandoffProject) {
-      if (currentHandoffSession) {
-        displayTitle = titles.sessionTitle;
-      } else {
-        displayTitle = titles.projectName;
-      }
-    }
-    if (els.handoffCurrentProjectTitle) {
-      els.handoffCurrentProjectTitle.textContent = displayTitle;
-    }
-
-    // BRIEF.md 요약 아코디언 카드: 연결 안 됨 아래의 채널 세션(c:<채널>)을 골랐을 때만 그 채널의 brief를 보인다.
-    if (els.handoffBriefCard && els.briefProjectName && els.handoffBriefContent) {
-      var isChannelSession = (currentHandoffProject === QA_UNLINKED && currentHandoffSession && currentHandoffSession.indexOf("c:") === 0);
-      var briefChannelName = isChannelSession ? currentHandoffSession.slice(2) : "";
-      var briefChannelData = briefChannelName ? handoffChannels[briefChannelName] : null;
-
-      if (briefChannelData && briefChannelData.brief && briefChannelData.brief.trim()) {
-        els.briefProjectName.textContent = briefChannelData.name || briefChannelName;
-        renderMarkdownBody(els.handoffBriefContent, briefChannelData.brief);
-        els.handoffBriefCard.style.display = "block";
-      } else {
-        els.handoffBriefCard.style.display = "none";
-      }
-    }
-
-    renderHandoffMessages();
-  }
-
-  function toggleHandoffMessage(cardEl, channel, msg, fileName) {
-    var bodyEl = cardEl.querySelector(".handoff-card-body");
-    if (!bodyEl) return;
-    var headerEl = cardEl.querySelector(".handoff-card-header");
-    var num = msg && msg.num != null ? msg.num : "";
-    var openKey = channel + "/" + num;
-    var isOpen = (bodyEl.style.display !== "none");
-    if (isOpen) {
-      bodyEl.style.display = "none";
-      cardEl.classList.remove("is-open");
-      if (headerEl) headerEl.setAttribute("aria-expanded", "false");
-      delete openHandoffNums[openKey];
-      return;
-    }
-    bodyEl.style.display = "block";
-    cardEl.classList.add("is-open");
-    if (headerEl) headerEl.setAttribute("aria-expanded", "true");
-    openHandoffNums[openKey] = true;
-
-    if (bodyEl.dataset.loaded === "true") return;
-
-    if (!fileName) {
-      fileName = handoffMsgFileOf(msg, handoffChannels[channel]);
-    }
-    if (!fileName) {
-      bodyEl.innerHTML = '<p class="empty">메시지 파일(msg/' + escapeHtml(num) + '-*.md)을 찾을 수 없습니다.</p>';
-      bodyEl.dataset.loaded = "true";
-      return;
-    }
-
-    var cacheKey = channel + "/" + fileName;
-    if (handoffMessageCache[cacheKey]) {
-      renderMarkdownBody(bodyEl, handoffMessageCache[cacheKey]);
-      bodyEl.dataset.loaded = "true";
-      return;
-    }
-
-    bodyEl.innerHTML = '<div class="handoff-card-body-loading">메시지 본문을 불러오는 중...</div>';
-    fetchText("/api/handoff/message?project=" + encodeURIComponent(channel) + "&file=" + encodeURIComponent(fileName))
-      .then(function (markdown) {
-        handoffMessageCache[cacheKey] = markdown;
-        if (openHandoffNums[openKey]) {
-          renderMarkdownBody(bodyEl, markdown);
-          bodyEl.dataset.loaded = "true";
-        }
-      })
-      .catch(function (err) {
-        bodyEl.innerHTML = '<p class="empty">본문 로드 실패: ' + escapeHtml(err.message) + '</p>';
-      });
-  }
-
-  function renderMarkdownBody(targetEl, markdown) {
-    try {
-      // 메시지 머리말(--- 번호/방향/시각/제목 ---)은 카드 머리에 이미 표시하므로 본문에서 뺀다.
-      // 그대로 두면 marked 가 구분선과 큰 제목으로 그려 버린다.
-      var body = String(markdown || "").replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
-      targetEl.innerHTML = renderMarkdownWithMath(body);
-      postProcessMarkdownElements(targetEl);
-    } catch (e) {
-      targetEl.innerHTML = "<pre>" + escapeHtml(markdown) + "</pre>";
-    }
-  }
-
-  // 머리 범례와 방향 필터의 이름을 지금 보는 메시지들의 최근 모델로(없으면 Claude/agy).
-  function updateHandoffPartyLabels(items) {
-    var msgs = (items || []).map(function (it) {
-      var data = it && it.channel ? handoffChannels[it.channel] : null;
-      return data ? handoffEnrichMessages([it.msg], handoffDispatchResolver(data, allItems, pendingItems))[0] : it.msg;
-    });
-    var latest = handoffLatestNames(msgs);
-    var claudeName = latest.claude || "Claude";
-    var agyName = latest.agy || "agy";
-    if (els.handoffLegendClaude) els.handoffLegendClaude.textContent = claudeName + " 보냄";
-    if (els.handoffLegendAgy) els.handoffLegendAgy.textContent = agyName + " 보냄";
-    if (els.handoffDirFilter) {
-      for (var i = 0; i < els.handoffDirFilter.options.length; i++) {
-        var o = els.handoffDirFilter.options[i];
-        if (o.value === "c2a") o.textContent = claudeName + " → " + agyName;
-        else if (o.value === "a2c") o.textContent = agyName + " → " + claudeName;
-      }
-    }
-  }
-
-  // 자동 이어가기 상태 줄: 보는 메시지가 속한 채널마다 한 줄. 상태는 /api/handoff/project 의 auto.
-  function handoffAutoText(auto, nowMs) {
-    if (!auto) return null;
-    if (!auto.enabled) return { state: "꺼짐", detail: "이 채널은 agy 가 자동으로 답하지 않습니다.", kind: "off" };
-    if (auto.halted) return { state: "멈춤 · 사용자 확인 필요", detail: auto.haltedReason || "자동 왕복 한도에 도달했습니다.", kind: "halted" };
-    var flight = Array.isArray(auto.inFlight) && auto.inFlight.length ? auto.inFlight[0] : null;
-    if (flight) {
-      var started = Date.parse(String(flight.at || "").replace(" ", "T"));
-      var mins = isNaN(started) ? null : Math.max(0, Math.round(((nowMs || Date.now()) - started) / 60000));
-      return { state: "켜짐 · agy 처리 중", detail: "#" + flight.num + (mins == null ? "" : " · " + mins + "분 경과") + " · 왕복 " + auto.rounds + "/" + auto.maxRounds, kind: "busy" };
-    }
-    return { state: "켜짐", detail: "왕복 " + auto.rounds + "/" + auto.maxRounds + " (최근 " + auto.windowMinutes + "분) · Claude 메시지에 agy 가 자동으로 답합니다.", kind: "on" };
-  }
-
-  // 지금 보는 메시지들이 속한 채널마다 자동 이어가기 상태 한 줄. 채널이 여럿이면 멈춤 > 처리 중 > 꺼짐 > 켜짐 순으로, 최대 limit 줄만 보이고 나머지는 개수만 알린다.
-  function handoffAutoRows(items, channelsMap, nowMs, limit) {
-    var order = [];
-    var seen = {};
-    (items || []).forEach(function (it) { if (it && it.channel && !seen[it.channel]) { seen[it.channel] = true; order.push(it.channel); } });
-    var rank = { halted: 0, busy: 1, off: 2, on: 3 };
-    var rows = [];
-    order.forEach(function (ch, i) {
-      var data = channelsMap ? channelsMap[ch] : null;
-      var txt = data ? handoffAutoText(data.auto, nowMs) : null;
-      if (txt) rows.push({ channel: ch, kind: txt.kind, state: txt.state, detail: txt.detail, enabled: !!data.auto.enabled, order: i });
-    });
-    if (rows.length > 1) {
-      rows.sort(function (x, y) { return (rank[x.kind] - rank[y.kind]) || (x.order - y.order); });
-    }
-    var max = limit > 0 ? limit : 5;
-    return { rows: rows.slice(0, max), hidden: Math.max(0, rows.length - max), multi: rows.length > 1 };
-  }
-
-  function renderHandoffAutoBar(items) {
-    if (!els.handoffAutoBar) return;
-    var res = handoffAutoRows(items, handoffChannels, Date.now(), 5);
-    if (res.rows.length === 0) { els.handoffAutoBar.style.display = "none"; els.handoffAutoBar.innerHTML = ""; return; }
-    var html = res.rows.map(function (r) {
-      return '<div class="auto-bar" data-channel="' + escapeHtml(r.channel) + '" data-kind="' + r.kind + '">' +
-        (res.multi ? '<span class="auto-channel">' + escapeHtml(r.channel) + '</span>' : "") +
-        '<span class="auto-state">자동 이어가기 · ' + escapeHtml(r.state) + '</span>' +
-        '<span class="auto-detail">' + escapeHtml(r.detail) + '</span>' +
-        '<span class="auto-actions">' +
-        (r.kind === "halted" ? '<button type="button" class="text-btn" data-act="reset">한도 초기화</button>' : "") +
-        '<button type="button" class="text-btn" data-act="' + (r.enabled ? "off" : "on") + '">' + (r.enabled ? "끄기" : "켜기") + '</button>' +
-        '</span></div>';
-    }).join("");
-    if (res.hidden > 0) html += '<div class="auto-more">외 ' + res.hidden + '개 채널은 채널을 골라 보면 나옵니다.</div>';
-    els.handoffAutoBar.innerHTML = html;
-    els.handoffAutoBar.style.display = "";
-  }
-
-  function postHandoffAuto(channel, action, rowEl) {
-    if (!channel) return;
-    fetch("/api/handoff/auto?name=" + encodeURIComponent(channel) + "&action=" + encodeURIComponent(action), { method: "POST", headers: { "X-Samjil-Viewer": "1" } })
-      .then(function (res) {
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        return loadHandoffProjects(true);
-      })
-      .catch(function (err) {
-        var d = rowEl ? rowEl.querySelector(".auto-detail") : null;
-        if (d) d.textContent = "요청에 실패했습니다: " + err.message;
-      });
-  }
-
-  // 핸드오프 메시지 카드 머리 아래의 진행 줄: 보냄·읽음 상태의 c2a 가 지금 어디쯤인지(상태 · 지금 하는 일 · 과정 버튼). 해당 없으면 null.
-  function handoffLiveFor(channel, m) {
-    var live = handoffLiveOf(handoffChannels[channel], m, pendingItems, allItems, watcherAliveNow(), Date.now());
-    return live;
-  }
-
-  function handoffLiveSig(live) {
-    if (!live) { return ""; }
-    var pg = (live.pending && live.pending.progress) || {};
-    return JSON.stringify([live.kind, live.label, live.taskId, live.canOpen, pg.step, pg.last_activity_ms, pg.tool, pg.detail, pg.say, pg.thinking, live.pending ? live.pending.state : ""]);
-  }
-
-  function buildHandoffLiveEl(channel, m, live) {
-    var el = document.createElement("div");
-    el.className = "handoff-live";
-    el.setAttribute("data-channel", channel);
-    el.setAttribute("data-num", m.num);
-    el.setAttribute("data-sig", handoffLiveSig(live));
-
-    var top = document.createElement("div");
-    top.className = "handoff-live-top";
-    var h = document.createElement("div");
-    h.className = "live-health";
-    h.setAttribute("data-kind", live.kind);
-    h.setAttribute("data-sig", live.label + "|" + live.detail);
-    if (live.pending && live.taskId) { h.setAttribute("data-health-task", live.taskId); }
-    h.innerHTML = healthInnerHtml(live);
-    top.appendChild(h);
-    if (live.canOpen && live.taskId) {
-      var key = "p:" + live.taskId;
-      var src = findProcessSource(key);
-      top.appendChild(buildProcessButton(key, src ? src.opts : { steps: null, waiting: true }));
-    }
-    el.appendChild(top);
-
-    if (live.pending && live.pending.progress) {
-      var wrap = document.createElement("div");
-      wrap.innerHTML = buildProgressHtml(live.pending.progress, cwdListOf(live.pending.cwd));
-      while (wrap.firstChild) { el.appendChild(wrap.firstChild); }
-    }
-    return el;
-  }
-
-  // 새로 불러온 대기열로 진행 줄을 제자리에서 고친다(카드 전체를 다시 그리지 않아 펼친 본문과 스크롤이 그대로다). 줄이 새로 생기거나 사라져야 하면 다시 그린다.
-  function refreshHandoffLive() {
-    if (currentNav !== "handoff" || !els.handoffCards) { return; }
-    var cards = els.handoffCards.querySelectorAll(".handoff-card");
-    var needRender = false;
-    for (var i = 0; i < cards.length; i++) {
-      var card = cards[i];
-      var ch = card.dataset.channel, num = card.dataset.num;
-      var data = handoffChannels[ch];
-      var msg = null;
-      if (data && Array.isArray(data.messages)) {
-        for (var k = 0; k < data.messages.length; k++) { if (String(data.messages[k].num) === String(num)) { msg = data.messages[k]; break; } }
-      }
-      // 끝난 메시지의 "과정" 버튼은 위임 기록이 늦게 들어오면 나중에 생긴다: 있어야 하는데 없거나 그 반대면 다시 그린다
-      var wantDone = msg ? handoffFinishedTaskId(data, ch, msg, allItems) : "";
-      var hasDone = Boolean(card.querySelector(":scope > .handoff-card-header .proc-open"));
-      if (Boolean(wantDone) !== hasDone) { needRender = true; break; }
-      var live = msg ? handoffLiveFor(ch, msg) : null;
-      var cur = card.querySelector(":scope > .handoff-live");
-      if (!live && !cur) { continue; }
-      if (!live || !cur) { needRender = true; break; }
-      if (cur.getAttribute("data-sig") !== handoffLiveSig(live)) {
-        card.replaceChild(buildHandoffLiveEl(ch, msg, live), cur);
-      }
-    }
-    if (needRender) { renderHandoffMessages(); }
-  }
-
-  function renderHandoffMessages() {
-    if (!els.handoffCards) return;
-
-    var items = handoffMessagesOf(handoffChannels, claudeTree, currentHandoffProject, currentHandoffSession);
-    updateHandoffPartyLabels(items);
-    renderHandoffAutoBar(items);
-
-    var q = (els.handoffSearch ? els.handoffSearch.value : "").trim().toLowerCase();
-    var dirFilter = els.handoffDirFilter ? els.handoffDirFilter.value : "";
-    var statusFilter = els.handoffStatusFilter ? els.handoffStatusFilter.value : "";
-
-    var filteredItems = items.filter(function (it) {
-      var m = it.msg;
-      if (!m) return false;
-      if (dirFilter && m.dir !== dirFilter) return false;
-      if (statusFilter && m.status !== statusFilter) return false;
-      if (q) {
-        var match = (m.num && String(m.num).toLowerCase().indexOf(q) >= 0) ||
-                    (m.title && m.title.toLowerCase().indexOf(q) >= 0) ||
-                    (m.time && m.time.indexOf(q) >= 0) ||
-                    (m.status && m.status.indexOf(q) >= 0);
-        if (!match) return false;
-      }
-      return true;
-    });
-
-    if (els.handoffCurrentProjectCount) {
-      els.handoffCurrentProjectCount.textContent = "메시지 " + filteredItems.length + "개";
-    }
-
-    var sortedItems = filteredItems.slice().reverse();
-
-    if (sortedItems.length === 0) {
-      if (items.length === 0) {
-        els.handoffCards.innerHTML = '<p class="empty">표시할 메시지가 없습니다.</p>';
-      } else {
-        els.handoffCards.innerHTML = '<p class="empty">조건에 일치하는 핸드오프 메시지가 없습니다.</p>';
-      }
-      updateTopbarMeta();
-      return;
-    }
-
-    var frag = document.createDocumentFragment();
-    sortedItems.forEach(function (it) {
-      var m = it.msg;
-      var channel = it.channel;
-      var fileName = it.file;
-      var openKey = channel + "/" + m.num;
-
-      var card = document.createElement("div");
-      var party = dirParty(m.dir);
-      card.className = "handoff-card" + (party ? " from-" + party : "");
-      card.dataset.num = m.num;
-      card.dataset.channel = channel;
-
-      // agy 가 쓴 회신(a2c)에는 그 회신을 만든 호출(답장대상 c2a)이 쓴 토큰을 보인다. Claude 쪽 사용량은 채널에 기록이 없어 보이지 않는다.
-      var usageText = (m.dir === "a2c" && m.replyTo) ? handoffUsageText(handoffUsageFor(channel)[m.replyTo]) : null;
-      // Claude 가 보낸 c2a 에는 그 메시지를 만든 Claude 호출의 사용량(근사)을 보인다. 값은 세션 기록에서 서버가 읽어 오고, 오기 전에는 칩이 없다가 도착하면 다시 그린다.
-      var claudeText = claudeUsageText(claudeUsageFor(channel, m));
-
-      // [#번호][제목 / 보낸 쪽 → 받는 쪽][토큰, 시각, 상태 진행 표시]
-      var header = document.createElement("div");
-      header.className = "handoff-card-header";
-      header.innerHTML = [
-        '<span class="handoff-num">#' + escapeHtml(m.num) + '</span>',
-        '<div class="handoff-card-header-left">',
-        '  <span class="handoff-title" title="' + escapeHtml(m.title || "") + '"><span class="handoff-channel">' + escapeHtml(channel) + '</span>' + escapeHtml(m.title || "(제목 없음)") + '</span>',
-        '  <span class="handoff-dir">' + dirLabelHtml(m.dir, m, channel) + '</span>',
-        '</div>',
-        // 오른쪽도 왼쪽(제목 / 방향)처럼 두 줄: 윗줄 [과정 버튼] [토큰], 아랫줄 [시각] [상태 진행 표시]. 윗줄이 비어도 아랫줄은 늘 아래에 맞춘다.
-        '<div class="handoff-card-header-right">',
-        '  <div class="hh-top">',
-        (usageText ? '    <span class="handoff-tokens" title="' + escapeHtml(usageText.title) + '">' + escapeHtml(usageText.chip) + '</span>' : ''),
-        (claudeText ? '    <span class="handoff-tokens is-claude" title="' + escapeHtml(claudeText.title) + '">' + escapeHtml(claudeText.chip) + '</span>' : ''),
-        '  </div>',
-        '  <div class="hh-bottom">',
-        '    <span class="handoff-time">' + escapeHtml(m.time || "") + '</span>',
-        '    ' + stepsHtml(m.status),
-        '  </div>',
-        '</div>'
-      ].join("");
-      makeActivatable(header);
-      header.setAttribute("aria-expanded", openHandoffNums[openKey] ? "true" : "false");
-
-      // 끝난 메시지(처리됨·확인함·agy 회신)도 위임 기록이 있으면 "과정" 버튼으로 agy 가 한 일을 볼 수 있다. 기록이 없는 메시지에는 버튼을 만들지 않는다.
-      var doneTaskId = handoffFinishedTaskId(handoffChannels[channel], channel, m, allItems);
-      var doneSrc = doneTaskId ? findProcessSource("r:" + doneTaskId) : null;
-      if (doneSrc) {
-        var topEl = header.querySelector(".handoff-card-header-right .hh-top");
-        if (topEl) { topEl.insertBefore(buildProcessButton("r:" + doneTaskId, doneSrc.opts), topEl.firstChild); }
-      }
-
-      var body = document.createElement("div");
-      body.className = "handoff-card-body md";
-
-      if (openHandoffNums[openKey]) {
-        body.style.display = "block";
-        card.classList.add("is-open");
-        if (fileName) {
-          var cacheKey = channel + "/" + fileName;
-          if (handoffMessageCache[cacheKey]) {
-            renderMarkdownBody(body, handoffMessageCache[cacheKey]);
-            body.dataset.loaded = "true";
-          } else {
-            body.innerHTML = '<div class="handoff-card-body-loading">메시지 본문을 불러오는 중...</div>';
-            fetchText("/api/handoff/message?project=" + encodeURIComponent(channel) + "&file=" + encodeURIComponent(fileName))
-              .then(function (md) {
-                handoffMessageCache[cacheKey] = md;
-                if (openHandoffNums[openKey]) {
-                  renderMarkdownBody(body, md);
-                  body.dataset.loaded = "true";
-                }
-              })
-              .catch(function (err) {
-                body.innerHTML = '<p class="empty">본문 로드 실패: ' + escapeHtml(err.message) + '</p>';
-              });
-          }
-        } else {
-          body.innerHTML = '<p class="empty">메시지 파일(msg/' + escapeHtml(m.num) + '-*.md)을 찾을 수 없습니다.</p>';
-          body.dataset.loaded = "true";
-        }
-      } else {
-        body.style.display = "none";
-      }
-
-      header.addEventListener("click", function (ev) {
-        if (ev.target && ev.target.closest && ev.target.closest(".proc-open")) { return; }   // 과정 버튼은 카드를 펴고 접지 않고 창만 연다
-        toggleHandoffMessage(card, channel, m, fileName);
-      });
-
-      card.appendChild(header);
-      if (claudeText) { card.appendChild(buildClaudeUsageEl(claudeText)); }
-      if (usageText) { card.appendChild(buildHandoffUsageEl(usageText)); }   // 닫힌 카드에서는 CSS 로 숨긴다(펼칠 때 다시 그리지 않으므로 늘 넣어 둔다)
-      var liveInfo = handoffLiveFor(channel, m);
-      if (liveInfo) { card.appendChild(buildHandoffLiveEl(channel, m, liveInfo)); }
-      card.appendChild(body);
-      frag.appendChild(card);
-    });
-
-    els.handoffCards.innerHTML = "";
-    els.handoffCards.appendChild(frag);
-    updateTopbarMeta();
   }
 
   function getCardWaitIcon(state, isProcessing, isInterrupted) {
@@ -9443,6 +7686,7 @@
   }
 
   function refresh(force) {
+    if (refreshRetryTimer) { clearTimeout(refreshRetryTimer); refreshRetryTimer = null; }
     if (force || !lastQuotaLoadAt || (Date.now() - lastQuotaLoadAt >= QUOTA_AUTO_RELOAD_MS)) {
       loadAccountQuotas();
     }
@@ -9484,6 +7728,14 @@
       updateTopbarMeta();
     }).catch(function (err) {
       console.warn("Refresh error:", err);
+      if (err && err.busy) {
+        // 서버가 무거운 계산(뷰어를 막 켰을 때 위임 기록 첫 응답 등)을 끝내는 중: 오류로 보이지 않고 3초 뒤 다시 부른다
+        if (els.topbarCount) { els.topbarCount.textContent = "기록을 준비하는 중…"; }
+        if (refreshRetryTimer) { clearTimeout(refreshRetryTimer); refreshRetryTimer = null; }
+        refreshRetryTimer = setTimeout(function () { refreshRetryTimer = null; refresh(false); }, 3000);
+        if (currentNav === "dashboard") { renderNow(); }
+        return;
+      }
       if (els.topbarCount) {
         els.topbarCount.textContent = "갱신 실패: " + err.message;
       }
@@ -9608,6 +7860,930 @@
   }
 
   // ==========================================================================
+  // 부계정 채팅 (#/chat): Antigravity Desktop 스타일 단독 질문 워크스페이스
+  // ==========================================================================
+
+  var subChatCatalog = null;
+  var subChatList = [];
+  var subChatCurrentId = "";
+  var subChatDetail = null;
+  var subChatPendingAtts = [];
+  var subChatPollTimer = null;
+  var subChatSending = false;
+  var subChatLastRenderSig = "";
+
+  function subChatAccountShort(acct) {
+    var a = String(acct || "").toLowerCase();
+    if (a === "sub-auto" || a === "sub" || !a) return "자동";
+    var m = /^sub(\d+)$/.exec(a);
+    return m ? ("Sub" + m[1]) : a;
+  }
+
+  function subChatParseModelId(modelId) {
+    var m = /^gemini-4-([a-z]+)-([a-z]+)$/.exec(String(modelId || "").trim().toLowerCase());
+    if (m) return { family: m[1], effort: m[2] };
+    return { family: "hydrogen", effort: "medium" };
+  }
+
+  function subChatSelectedModelId() {
+    if (els.subchatEffort && els.subchatEffort.value) return els.subchatEffort.value;
+    return (subChatCatalog && subChatCatalog.default_model) ? subChatCatalog.default_model : "gemini-4-hydrogen-medium";
+  }
+
+  function subChatPostJson(url, payload) {
+    return fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Samjil-Viewer": "1"
+      },
+      body: JSON.stringify(payload || {})
+    }).then(function (r) {
+      return r.text().then(function (txt) {
+        if (!r.ok) throw new Error(txt || ("HTTP " + r.status));
+        try { return JSON.parse(txt); } catch (e) { return {}; }
+      });
+    });
+  }
+
+  function subChatFamiliesForAccount(accountId) {
+    if (!subChatCatalog) return [];
+    var accts = Array.isArray(subChatCatalog.accounts) ? subChatCatalog.accounts : [];
+    for (var i = 0; i < accts.length; i++) {
+      if (accts[i] && accts[i].id === accountId && Array.isArray(accts[i].families) && accts[i].families.length > 0) {
+        return accts[i].families;
+      }
+    }
+    return Array.isArray(subChatCatalog.families) ? subChatCatalog.families : [];
+  }
+
+  function syncSubChatFamilyOptions(preferredModelId) {
+    if (!subChatCatalog || !els.subchatFamily) return;
+    var acctId = els.subchatAccount ? (els.subchatAccount.value || "sub-auto") : "sub-auto";
+    var fams = subChatFamiliesForAccount(acctId);
+    if (!fams.length) {
+      els.subchatFamily.innerHTML = '<option value="">사용 가능한 모델 없음</option>';
+      els.subchatFamily.disabled = true;
+      if (els.subchatEffort) {
+        els.subchatEffort.innerHTML = '<option value="">–</option>';
+        els.subchatEffort.disabled = true;
+      }
+      return;
+    }
+    els.subchatFamily.disabled = false;
+    if (els.subchatEffort) els.subchatEffort.disabled = false;
+    var curFam = preferredModelId ? subChatParseModelId(preferredModelId).family : (els.subchatFamily.value || "hydrogen");
+    var curEff = preferredModelId ? subChatParseModelId(preferredModelId).effort : "";
+    els.subchatFamily.innerHTML = fams.map(function (f) {
+      return '<option value="' + escapeHtml(f.id) + '">' + escapeHtml(f.label) + '</option>';
+    }).join("");
+    var matched = false;
+    for (var i = 0; i < fams.length; i++) {
+      if (fams[i].id === curFam) {
+        els.subchatFamily.value = curFam;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && fams.length > 0) {
+      els.subchatFamily.value = fams[0].id;
+    }
+    syncSubChatEffortOptions(curEff);
+  }
+
+  function syncSubChatEffortOptions(preferredEffort) {
+    if (!subChatCatalog || !els.subchatFamily || !els.subchatEffort) return;
+    var acctId = els.subchatAccount ? (els.subchatAccount.value || "sub-auto") : "sub-auto";
+    var famId = els.subchatFamily.value || "hydrogen";
+    var fams = subChatFamiliesForAccount(acctId);
+    var fam = null;
+    for (var i = 0; i < fams.length; i++) {
+      if (fams[i].id === famId) { fam = fams[i]; break; }
+    }
+    if (!fam && fams.length > 0) fam = fams[0];
+    if (!fam) return;
+    var curEffort = preferredEffort || (els.subchatEffort.selectedOptions && els.subchatEffort.selectedOptions[0] ? els.subchatEffort.selectedOptions[0].getAttribute("data-effort") : "") || "medium";
+    var effs = Array.isArray(fam.efforts) ? fam.efforts : [];
+    els.subchatEffort.innerHTML = effs.map(function (ef) {
+      return '<option value="' + escapeHtml(ef.model_id) + '" data-effort="' + escapeHtml(ef.id) + '">' + escapeHtml(ef.label) + '</option>';
+    }).join("");
+    var matched = false;
+    for (var j = 0; j < effs.length; j++) {
+      if (effs[j].id === curEffort) {
+        els.subchatEffort.value = effs[j].model_id;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched && effs.length > 0) {
+      els.subchatEffort.value = effs[Math.min(1, effs.length - 1)].model_id;
+    }
+  }
+
+  function applySubChatSelections(accountId, modelId) {
+    if (!subChatCatalog) return;
+    if (els.subchatAccount && accountId) {
+      for (var i = 0; i < els.subchatAccount.options.length; i++) {
+        if (els.subchatAccount.options[i].value === accountId) {
+          els.subchatAccount.value = accountId;
+          break;
+        }
+      }
+    }
+    syncSubChatFamilyOptions(modelId || "");
+  }
+
+  function populateSubChatSelectors() {
+    if (!subChatCatalog) return;
+    var accts = Array.isArray(subChatCatalog.accounts) ? subChatCatalog.accounts : [];
+    var noSlot = (subChatCatalog.has_available_slot === false || accts.length === 0);
+    if (els.subchatAccount) {
+      if (noSlot) {
+        els.subchatAccount.innerHTML = '<option value="">로그인된 부계정 없음</option>';
+        els.subchatAccount.disabled = true;
+      } else {
+        els.subchatAccount.disabled = false;
+        els.subchatAccount.innerHTML = accts.map(function (a) {
+          return '<option value="' + escapeHtml(a.id) + '">' + escapeHtml(a.short_label + " · " + a.label) + '</option>';
+        }).join("");
+      }
+    }
+    if (noSlot) {
+      syncSubChatFamilyOptions("");
+      updateSubChatComposerState();
+      return;
+    }
+    var savedAcct = "";
+    var savedModel = "";
+    try {
+      savedAcct = localStorage.getItem("samjil_subchat_account") || "";
+      savedModel = localStorage.getItem("samjil_subchat_model") || "";
+    } catch (e) {}
+    applySubChatSelections(savedAcct || subChatCatalog.default_account || "sub-auto", savedModel || subChatCatalog.default_model || "gemini-4-hydrogen-medium");
+    updateSubChatComposerState();
+  }
+
+  function loadSubChatCatalog() {
+    return fetchJson("/api/sub-chat/catalog").then(function (cat) {
+      subChatCatalog = cat;
+      populateSubChatSelectors();
+      return cat;
+    }).catch(function () {
+      if (subChatCatalog) populateSubChatSelectors();
+      return subChatCatalog;
+    });
+  }
+
+  function subChatListItemHtml(c) {
+    var isSel = (c.id === subChatCurrentId);
+    var isArc = Boolean(c.archived);
+    var acctTag = subChatAccountShort(c.account);
+    var arcAct = isArc ? "unarchive" : "archive";
+    var arcIcon = isArc ? "unarchive" : "archive";
+    var arcTitle = isArc ? "보관 해제" : "보관 (Archive)";
+    return '<div class="subchat-list-item' + (isSel ? ' active' : '') + (isArc ? ' is-archived' : '') + '" data-chat-id="' + escapeHtml(c.id) + '" role="button" tabindex="0">' +
+      '<div class="subchat-list-main">' +
+        '<div class="subchat-list-title" title="' + escapeHtml(c.title) + '">' +
+          (c.active ? '<span class="pending-pulse-dot" title="응답 생성 중"></span>' : '') +
+          '<span>' + escapeHtml(c.title || "새 대화") + '</span>' +
+        '</div>' +
+        '<div class="subchat-list-meta">' +
+          '<span class="subchat-acct-pill">' + escapeHtml(acctTag) + '</span>' +
+          '<span>' + (c.turn_count || 0) + '턴</span>' +
+          '<span>' + escapeHtml(formatQuotaAgoText(c.updated_at)) + '</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="subchat-list-actions">' +
+        '<button type="button" class="subchat-mini-btn" data-act="rename" data-chat-id="' + escapeHtml(c.id) + '" title="이름 변경 (Rename)" aria-label="이름 변경"><svg class="icon"><use href="#i-pencil"/></svg></button>' +
+        '<button type="button" class="subchat-mini-btn" data-act="' + arcAct + '" data-chat-id="' + escapeHtml(c.id) + '" title="' + arcTitle + '" aria-label="' + arcTitle + '"><svg class="icon"><use href="#i-' + arcIcon + '"/></svg></button>' +
+        '<button type="button" class="subchat-mini-btn is-danger" data-act="delete" data-chat-id="' + escapeHtml(c.id) + '" title="삭제 (Delete)" aria-label="삭제"><svg class="icon"><use href="#i-trash"/></svg></button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  var subChatRenamingId = null;
+
+  function renderSubChatList() {
+    if (!els.subchatList) return;
+    if (subChatRenamingId) return;
+    if (!subChatList || subChatList.length === 0) {
+      els.subchatList.innerHTML = '<div class="empty-hint" style="padding:12px 8px">아직 대화가 없습니다.<br>질문을 입력해 시작하세요.</div>';
+      return;
+    }
+    var activeChats = subChatList.filter(function (c) { return c && !c.archived; });
+    var archivedChats = subChatList.filter(function (c) { return c && c.archived; });
+    var prevDetails = els.subchatList.querySelector(".subchat-archive-section");
+    var wasArcOpen = prevDetails ? prevDetails.open : false;
+    var hasSelArchived = archivedChats.some(function (c) { return c.id === subChatCurrentId; });
+
+    var html = activeChats.length > 0
+      ? activeChats.map(subChatListItemHtml).join("")
+      : '<div class="empty-hint" style="padding:10px 8px">진행 중인 대화가 없습니다.</div>';
+
+    if (archivedChats.length > 0) {
+      html += '<details class="subchat-archive-section"' + ((wasArcOpen || hasSelArchived) ? ' open' : '') + '>' +
+        '<summary class="subchat-archive-head"><span>보관함</span><span class="subchat-archive-count">' + archivedChats.length + '</span></summary>' +
+        '<div class="subchat-archive-list">' + archivedChats.map(subChatListItemHtml).join("") + '</div>' +
+      '</details>';
+    }
+    els.subchatList.innerHTML = html;
+  }
+
+  function startInlineSubChatRename(cid) {
+    if (!els.subchatList || !cid) return;
+    if (subChatRenamingId) {
+      subChatRenamingId = null;
+      renderSubChatList();
+    }
+    var cur = subChatList.filter(function (x) { return x.id === cid; })[0];
+    if (!cur) return;
+    var row = null;
+    var rows = els.subchatList.querySelectorAll(".subchat-list-item");
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute("data-chat-id") === cid) { row = rows[i]; break; }
+    }
+    if (!row) return;
+    var titleEl = row.querySelector(".subchat-list-title");
+    if (!titleEl) return;
+
+    subChatRenamingId = cid;
+    row.classList.add("is-renaming");
+    var origTitle = cur.title || "";
+    var input = document.createElement("input");
+    input.type = "text";
+    input.className = "subchat-inline-rename";
+    input.value = origTitle;
+    input.maxLength = 120;
+    input.setAttribute("aria-label", "대화 이름 입력");
+
+    titleEl.innerHTML = "";
+    titleEl.appendChild(input);
+
+    var finished = false;
+    function finish(commit) {
+      if (finished) return;
+      finished = true;
+      var nextTitle = String(input.value || "").trim();
+      subChatRenamingId = null;
+      if (commit && nextTitle && nextTitle !== origTitle) {
+        cur.title = nextTitle;
+        renderSubChatList();
+        if (cid === subChatCurrentId && subChatDetail && subChatDetail.chat) {
+          subChatDetail.chat.title = nextTitle;
+          if (els.subchatTitle) els.subchatTitle.textContent = nextTitle;
+          updateBreadcrumbs();
+        }
+        subChatPostJson("/api/sub-chat/rename", { chat_id: cid, title: nextTitle }).then(function () {
+          loadSubChatList();
+        }).catch(function () {
+          loadSubChatList();
+        });
+      } else {
+        renderSubChatList();
+      }
+    }
+
+    input.addEventListener("click", function (ev) { ev.stopPropagation(); });
+    input.addEventListener("mousedown", function (ev) { ev.stopPropagation(); });
+    input.addEventListener("keydown", function (ev) {
+      ev.stopPropagation();
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(true);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener("blur", function () {
+      finish(true);
+    });
+
+    setTimeout(function () {
+      input.focus();
+      input.select();
+    }, 0);
+  }
+
+  var subChatModalState = null;
+  function closeSubChatModal() {
+    var modal = document.getElementById("subchat-modal");
+    if (modal) modal.hidden = true;
+    subChatModalState = null;
+  }
+  function openSubChatModal(opts) {
+    var modal = document.getElementById("subchat-modal");
+    var titleEl = document.getElementById("subchat-modal-title");
+    var descEl = document.getElementById("subchat-modal-desc");
+    var okBtn = document.getElementById("subchat-modal-confirm");
+    if (!modal || !titleEl || !okBtn) return;
+    subChatModalState = opts || null;
+    titleEl.textContent = (opts && opts.title) ? opts.title : "";
+    if (descEl) {
+      if (opts && opts.desc) {
+        descEl.textContent = opts.desc;
+        descEl.hidden = false;
+      } else {
+        descEl.textContent = "";
+        descEl.hidden = true;
+      }
+    }
+    okBtn.textContent = (opts && opts.confirmText) ? opts.confirmText : "확인";
+    okBtn.className = "subchat-modal-btn " + ((opts && opts.danger) ? "is-danger" : "is-primary");
+    modal.hidden = false;
+    setTimeout(function () {
+      okBtn.focus();
+    }, 0);
+  }
+
+  function loadSubChatList() {
+    return fetchJson("/api/sub-chat/list").then(function (res) {
+      subChatList = (res && Array.isArray(res.chats)) ? res.chats : [];
+      renderSubChatList();
+      return subChatList;
+    }).catch(function () { return []; });
+  }
+
+  function subChatActiveTurn() {
+    if (!subChatDetail || !subChatDetail.chat || !Array.isArray(subChatDetail.chat.turns)) return null;
+    var turns = subChatDetail.chat.turns;
+    for (var i = turns.length - 1; i >= 0; i--) {
+      if (turns[i].status === "PENDING" || turns[i].status === "PROCESSING") return turns[i];
+    }
+    return null;
+  }
+
+  function updateSubChatComposerState() {
+    var activeTurn = subChatActiveTurn();
+    var noSlot = Boolean(subChatCatalog && (subChatCatalog.has_available_slot === false || !Array.isArray(subChatCatalog.accounts) || subChatCatalog.accounts.length === 0));
+    var busy = Boolean(activeTurn || subChatSending || noSlot);
+    if (els.subchatSendBtn) {
+      els.subchatSendBtn.hidden = Boolean(activeTurn);
+      els.subchatSendBtn.disabled = busy;
+    }
+    if (els.subchatStopBtn) {
+      els.subchatStopBtn.hidden = !activeTurn;
+    }
+    if (els.subchatStatusMsg) {
+      if (subChatSending) {
+        els.subchatStatusMsg.textContent = "전송 중…";
+      } else if (activeTurn && subChatDetail && subChatDetail.live) {
+        var lv = subChatDetail.live;
+        var stMap = { queued: "대기 중", thinking: "생각 중", tool: "도구 실행 중", writing: "답변 작성 중", running: "처리 중" };
+        var stTxt = stMap[lv.state] || "처리 중";
+        els.subchatStatusMsg.textContent = subChatAccountShort(lv.account) + " · " + stTxt + " (" + formatDuration(lv.elapsed_sec || 0) + ")";
+      } else if (activeTurn) {
+        els.subchatStatusMsg.textContent = "응답 대기 중…";
+      } else if (noSlot) {
+        els.subchatStatusMsg.textContent = "로그인된 부계정 없음";
+      } else {
+        els.subchatStatusMsg.textContent = "";
+      }
+    }
+  }
+
+  function renderSubChatAttachments() {
+    if (!els.subchatAttStrip) return;
+    if (!subChatPendingAtts.length) {
+      els.subchatAttStrip.hidden = true;
+      els.subchatAttStrip.innerHTML = "";
+      return;
+    }
+    els.subchatAttStrip.hidden = false;
+    els.subchatAttStrip.innerHTML = subChatPendingAtts.map(function (a, idx) {
+      return '<div class="subchat-att-chip">' +
+        '<img src="' + escapeHtml(a.data) + '" alt="' + escapeHtml(a.name) + '">' +
+        '<span class="subchat-att-name" title="' + escapeHtml(a.name) + '">' + escapeHtml(a.name) + '</span>' +
+        '<button type="button" class="subchat-att-rm" data-att-idx="' + idx + '" title="제거">×</button>' +
+      '</div>';
+    }).join("");
+  }
+
+  var subChatExpandedTurns = {};
+  var SUBCHAT_CHEVRON_SVG = '<svg class="subchat-act-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>';
+
+  function formatSubChatCompletedAt(isoStr) {
+    if (!isoStr) return "";
+    try {
+      var d = new Date(isoStr);
+      if (isNaN(d.getTime())) return "";
+      var now = new Date();
+      var hhmmss = pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+      if (d.toDateString() === now.toDateString()) {
+        return hhmmss;
+      }
+      return pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function buildSubChatActivityDetails(opts) {
+    var det = document.createElement("details");
+    det.className = "subchat-activity " + (opts.isRunning ? "is-running" : "is-done");
+    if (opts.taskId && subChatExpandedTurns[opts.taskId]) {
+      det.open = true;
+    }
+    if (opts.taskId) {
+      det.addEventListener("toggle", function () {
+        subChatExpandedTurns[opts.taskId] = det.open;
+      });
+    }
+
+    var sum = document.createElement("summary");
+    sum.className = "subchat-act-summary";
+    if (opts.isRunning) {
+      var headHtml =
+        '<span class="pending-pulse-dot"></span>' +
+        '<strong class="subchat-act-status">' + escapeHtml(opts.statusLabel || "처리 중…") + '</strong>';
+      if (opts.currentAction) {
+        headHtml += '<span class="subchat-act-current" title="' + escapeHtml(opts.currentAction) + '">' + escapeHtml(opts.currentAction) + '</span>';
+      }
+      headHtml += '<span class="subchat-act-meta">' + escapeHtml(opts.metaText || "") + '</span>';
+      headHtml += SUBCHAT_CHEVRON_SVG;
+      sum.innerHTML = headHtml;
+    } else {
+      sum.innerHTML =
+        '<span class="subchat-act-elapsed">' + escapeHtml(opts.elapsedText || "작업 과정") + '</span>' +
+        SUBCHAT_CHEVRON_SVG;
+    }
+    det.appendChild(sum);
+
+    var body = document.createElement("div");
+    body.className = "subchat-act-body";
+    var steps = Array.isArray(opts.steps) ? opts.steps : [];
+    var thinking = opts.thinking ? String(opts.thinking).trim() : "";
+
+    if (steps.length > 0) {
+      var list = document.createElement("div");
+      list.className = "subchat-act-list";
+      steps.forEach(function (st) {
+        if (!st) return;
+        var kind = st.kind || "tool";
+        var item = document.createElement("div");
+        item.className = "subchat-act-item is-" + kind + (st.status === "running" ? " is-active" : "");
+
+        var badgeLabel = kind === "thinking" ? "사고"
+          : (kind === "focus" ? "진행"
+          : (kind === "message" ? "안내"
+          : (kind === "system" ? "알림" : (st.tool || "도구"))));
+
+        var row = document.createElement("div");
+        row.className = "subchat-act-row";
+        var badge = document.createElement("span");
+        badge.className = "subchat-act-badge";
+        badge.textContent = badgeLabel;
+        row.appendChild(badge);
+
+        var txt = document.createElement("span");
+        txt.className = "subchat-act-text";
+        txt.textContent = st.text || st.tool || "";
+        row.appendChild(txt);
+        item.appendChild(row);
+
+        if (st.detail) {
+          var detailEl = document.createElement("div");
+          detailEl.className = "subchat-act-detail";
+          detailEl.textContent = st.detail;
+          item.appendChild(detailEl);
+        }
+        list.appendChild(item);
+      });
+      body.appendChild(list);
+    } else if (thinking) {
+      var pre = document.createElement("pre");
+      pre.className = "subchat-act-thinking-pre";
+      pre.textContent = thinking;
+      body.appendChild(pre);
+    } else {
+      var empty = document.createElement("div");
+      empty.className = "subchat-act-empty";
+      empty.textContent = opts.isRunning
+        ? "부계정에서 작업을 시작하고 있습니다…"
+        : "기록된 세부 작업 과정이 없습니다.";
+      body.appendChild(empty);
+    }
+
+    det.appendChild(body);
+    return det;
+  }
+
+  function renderSubChatView(forceScrollBottom) {
+    if (!els.subchatMessages) return;
+    var chat = subChatDetail && subChatDetail.chat ? subChatDetail.chat : null;
+    var live = subChatDetail && subChatDetail.live ? subChatDetail.live : null;
+
+    if (els.subchatTitle) els.subchatTitle.textContent = chat ? (chat.title || "새 대화") : "새 대화";
+    if (els.subchatMeta) {
+      if (chat) {
+        var mParts = [subChatAccountShort(chat.account), shortAgyModel(chat.model)];
+        if (chat.cwd) mParts.push(chat.cwd);
+        els.subchatMeta.textContent = mParts.join(" · ");
+      } else {
+        els.subchatMeta.textContent = "부계정(Sub1 · Sub2) 단독 실행 · 위임 없음";
+      }
+    }
+    if (els.subchatCopyPath) els.subchatCopyPath.hidden = !Boolean(chat && subChatDetail.md_path);
+    if (els.subchatCopyMd) els.subchatCopyMd.hidden = !Boolean(chat && Array.isArray(chat.turns) && chat.turns.length > 0);
+    updateBreadcrumbs();
+    updateSubChatComposerState();
+
+    if (!chat || !Array.isArray(chat.turns) || chat.turns.length === 0) {
+      subChatLastRenderSig = "empty";
+      els.subchatMessages.innerHTML =
+        '<div class="subchat-welcome">' +
+          '<div class="subchat-welcome-badge">Sub1 · Sub2 Sub-Account Chat</div>' +
+          '<h3>부계정으로 가볍게 질문하세요</h3>' +
+          '<p>주 계정 토큰을 아끼면서 Antigravity Desktop처럼 대화할 수 있습니다.<br>아래에서 <strong>계정(자동/Sub1/Sub2)</strong>과 <strong>모델 × Effort</strong>를 골라 바로 시작하세요.</p>' +
+          '<div class="subchat-welcome-tips">' +
+            '<span>• <code>Ctrl+V</code> 또는 드래그로 이미지 첨부 가능</span>' +
+            '<span>• 대화는 마크다운 파일로 자동 저장되어 Desktop 에이전트에서 <strong>경로 복사</strong>로 바로 참조 가능</span>' +
+            '<span>• 기본은 로컬 파일 수정 없는 순수 질문 모드 (필요 시 폴더 아이콘으로 <code>@cwd</code> 지정)</span>' +
+          '</div>' +
+        '</div>';
+      return;
+    }
+
+    var sig = JSON.stringify({
+      id: chat.id,
+      turns: chat.turns.map(function (t) { return [t.task_id, t.status, (t.answer || "").length, (t.thinking || "").length, (t.steps || []).length, t.model_used, t.account_used, t.completed_at || ""]; }),
+      live: live ? [live.task_id, live.state, Math.floor(live.elapsed_sec || 0), (live.partial_answer || "").length, (live.thinking || "").length, (live.steps || []).length, live.current_action || ""] : null
+    });
+    if (sig === subChatLastRenderSig && !forceScrollBottom) return;
+    subChatLastRenderSig = sig;
+
+    var prevNearBottom = (els.subchatMessages.scrollHeight - els.subchatMessages.scrollTop - els.subchatMessages.clientHeight) < 80;
+    var frag = document.createDocumentFragment();
+
+    chat.turns.forEach(function (t) {
+      // User bubble
+      var userWrap = document.createElement("div");
+      userWrap.className = "subchat-msg is-user";
+      var uBubble = document.createElement("div");
+      uBubble.className = "subchat-user-bubble";
+      if (Array.isArray(t.attachments) && t.attachments.length > 0) {
+        var attBox = document.createElement("div");
+        attBox.className = "subchat-msg-atts";
+        t.attachments.forEach(function (att) {
+          if (!att || !att.file) return;
+          var img = document.createElement("img");
+          img.src = "/api/sub-chat/attachment?chat=" + encodeURIComponent(chat.id) + "&file=" + encodeURIComponent(att.file);
+          img.alt = att.name || att.file;
+          img.title = (att.name || att.file) + " (클릭해서 크게 보기)";
+          img.addEventListener("click", function () {
+            openLightbox(img.src, img.alt);
+          });
+          attBox.appendChild(img);
+        });
+        uBubble.appendChild(attBox);
+      }
+      if (t.prompt) {
+        var pText = document.createElement("div");
+        pText.className = "subchat-user-text";
+        pText.textContent = t.prompt;
+        uBubble.appendChild(pText);
+      }
+      userWrap.appendChild(uBubble);
+      frag.appendChild(userWrap);
+
+      // Assistant block
+      var asstWrap = document.createElement("div");
+      asstWrap.className = "subchat-msg is-assistant";
+      var isRunning = (t.status === "PENDING" || t.status === "PROCESSING");
+      var liveForTurn = (isRunning && live && live.task_id === t.task_id) ? live : null;
+      var thinkText = (liveForTurn && liveForTurn.thinking) ? liveForTurn.thinking : (t.thinking || "");
+      var stepItems = (liveForTurn && Array.isArray(liveForTurn.steps) && liveForTurn.steps.length > 0)
+        ? liveForTurn.steps
+        : (Array.isArray(t.steps) ? t.steps : []);
+
+      if (isRunning) {
+        var stMap = { queued: "부계정 대기 중…", thinking: "생각하는 중…", tool: "도구 실행 중…", writing: "답변 작성 중…", running: "처리 중…" };
+        var stLabel = liveForTurn ? (stMap[liveForTurn.state] || "처리 중…") : "대기 중…";
+        var elStr = liveForTurn ? (" · " + formatDuration(liveForTurn.elapsed_sec || 0)) : "";
+        var acctNow = liveForTurn ? subChatAccountShort(liveForTurn.account) : subChatAccountShort(t.account_requested);
+        var modNow = shortAgyModel((liveForTurn && liveForTurn.model) ? liveForTurn.model : t.model_requested);
+        var actDet = buildSubChatActivityDetails({
+          taskId: t.task_id,
+          isRunning: true,
+          statusLabel: stLabel,
+          currentAction: liveForTurn ? (liveForTurn.current_action || "") : "",
+          metaText: acctNow + " · " + modNow + elStr,
+          steps: stepItems,
+          thinking: thinkText
+        });
+        asstWrap.appendChild(actDet);
+
+        if (liveForTurn && liveForTurn.partial_answer) {
+          var partEl = document.createElement("div");
+          partEl.className = "subchat-asst-body is-streaming";
+          renderBody(partEl, liveForTurn.partial_answer, chat.cwd || "");
+          asstWrap.appendChild(partEl);
+        }
+      } else {
+        var hasElapsed = (t.elapsed_sec != null && !isNaN(Number(t.elapsed_sec)));
+        if (hasElapsed || stepItems.length > 0 || thinkText) {
+          var doneDet = buildSubChatActivityDetails({
+            taskId: t.task_id,
+            isRunning: false,
+            elapsedText: hasElapsed ? formatDuration(Number(t.elapsed_sec)) : "작업 과정",
+            steps: stepItems,
+            thinking: thinkText
+          });
+          asstWrap.appendChild(doneDet);
+        }
+
+        var bodyEl = document.createElement("div");
+        bodyEl.className = "subchat-asst-body" + (t.status === "ERROR" ? " is-error" : (t.status === "CANCELLED" ? " is-cancelled" : ""));
+        renderBody(bodyEl, t.answer || (t.status === "CANCELLED" ? "취소되었습니다." : "(응답 없음)"), chat.cwd || "");
+        asstWrap.appendChild(bodyEl);
+
+        var foot = document.createElement("div");
+        foot.className = "subchat-asst-foot";
+
+        if (t.answer) {
+          var cpBtn = document.createElement("button");
+          cpBtn.type = "button";
+          cpBtn.className = "subchat-copy-turn-icon";
+          cpBtn.title = "답변 복사";
+          cpBtn.setAttribute("aria-label", "답변 복사");
+          cpBtn.innerHTML = COPY_ICON_SVG;
+          cpBtn.addEventListener("click", function () {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(t.answer).then(function () {
+                cpBtn.innerHTML = COPIED_ICON_SVG;
+                cpBtn.classList.add("is-copied");
+                setTimeout(function () {
+                  cpBtn.innerHTML = COPY_ICON_SVG;
+                  cpBtn.classList.remove("is-copied");
+                }, 1400);
+              }).catch(function () {});
+            }
+          });
+          foot.appendChild(cpBtn);
+        }
+
+        var usedAcct = subChatAccountShort(t.account_used || t.account_requested);
+        var usedMod = shortAgyModel(t.model_used || t.model_requested);
+        var metaPieces = [usedAcct, usedMod];
+        var doneTimeStr = formatSubChatCompletedAt(t.completed_at);
+        if (doneTimeStr) metaPieces.push(doneTimeStr);
+        if (t.total_tokens != null && Number(t.total_tokens) > 0) metaPieces.push(tokenShort(t.total_tokens) + " 토큰");
+        if (t.status && t.status !== "OK") metaPieces.push(t.status);
+        var mSpan = document.createElement("span");
+        mSpan.className = "subchat-foot-meta";
+        mSpan.textContent = metaPieces.join(" · ");
+        if (t.completed_at) {
+          try {
+            var dtFull = new Date(t.completed_at);
+            if (!isNaN(dtFull.getTime())) mSpan.title = dtFull.toLocaleString();
+          } catch (e) {}
+        }
+        foot.appendChild(mSpan);
+        asstWrap.appendChild(foot);
+      }
+      frag.appendChild(asstWrap);
+    });
+
+    els.subchatMessages.innerHTML = "";
+    els.subchatMessages.appendChild(frag);
+    if (forceScrollBottom || prevNearBottom) {
+      els.subchatMessages.scrollTop = els.subchatMessages.scrollHeight;
+    }
+  }
+
+  function stopSubChatPolling() {
+    if (subChatPollTimer) {
+      clearInterval(subChatPollTimer);
+      subChatPollTimer = null;
+    }
+  }
+
+  function ensureSubChatPolling() {
+    if (currentNav !== "chat" || !subChatCurrentId) {
+      stopSubChatPolling();
+      return;
+    }
+    var active = subChatActiveTurn();
+    if (!active) {
+      stopSubChatPolling();
+      return;
+    }
+    if (subChatPollTimer) return;
+    subChatPollTimer = setInterval(function () {
+      if (currentNav !== "chat" || !subChatCurrentId) {
+        stopSubChatPolling();
+        return;
+      }
+      fetchJson("/api/sub-chat/get?id=" + encodeURIComponent(subChatCurrentId)).then(function (d) {
+        var hadActive = Boolean(subChatActiveTurn());
+        subChatDetail = d;
+        renderSubChatView(false);
+        var stillActive = Boolean(subChatActiveTurn());
+        if (hadActive && !stillActive) {
+          stopSubChatPolling();
+          loadSubChatList();
+          loadAccountQuotas();
+        }
+      }).catch(function () {});
+    }, 1200);
+  }
+
+  function openSubChat(chatId, skipHash) {
+    if (!chatId) {
+      startNewSubChat(skipHash);
+      return;
+    }
+    subChatCurrentId = chatId;
+    subChatLastRenderSig = "";
+    renderSubChatList();
+    if (!skipHash && currentNav === "chat") updateHash(false);
+    fetchJson("/api/sub-chat/get?id=" + encodeURIComponent(chatId)).then(function (d) {
+      subChatDetail = d;
+      if (d && d.chat) {
+        applySubChatSelections(d.chat.account || "sub-auto", d.chat.model || "gemini-4-hydrogen-medium");
+        if (els.subchatCwdInput) els.subchatCwdInput.value = d.chat.cwd || "";
+        if (els.subchatCwdRow && els.subchatCwdToggle) {
+          var hasCwd = Boolean(d.chat.cwd);
+          els.subchatCwdRow.hidden = !hasCwd;
+          els.subchatCwdToggle.setAttribute("aria-pressed", hasCwd ? "true" : "false");
+        }
+        var nowActive = Boolean(subChatActiveTurn());
+        for (var li = 0; li < subChatList.length; li++) {
+          if (subChatList[li] && subChatList[li].id === d.chat.id) {
+            subChatList[li].active = nowActive;
+            subChatList[li].turn_count = Array.isArray(d.chat.turns) ? d.chat.turns.length : 0;
+            subChatList[li].updated_at = d.chat.updated_at || subChatList[li].updated_at;
+            break;
+          }
+        }
+        renderSubChatList();
+      }
+      renderSubChatView(true);
+      ensureSubChatPolling();
+    }).catch(function () {
+      startNewSubChat(true);
+    });
+  }
+
+  function startNewSubChat(skipHash) {
+    stopSubChatPolling();
+    subChatCurrentId = "";
+    subChatDetail = null;
+    subChatPendingAtts = [];
+    subChatLastRenderSig = "";
+    renderSubChatAttachments();
+    if (els.subchatCwdInput) els.subchatCwdInput.value = "";
+    if (els.subchatCwdRow) els.subchatCwdRow.hidden = true;
+    if (els.subchatCwdToggle) els.subchatCwdToggle.setAttribute("aria-pressed", "false");
+    renderSubChatList();
+    renderSubChatView(true);
+    if (!skipHash && currentNav === "chat") updateHash(false);
+    if (els.subchatInput) els.subchatInput.focus();
+  }
+
+  function addSubChatImages(fileList) {
+    if (!fileList || !fileList.length) return;
+    Array.prototype.slice.call(fileList).forEach(function (f) {
+      if (!f || !/^image\/(png|jpeg|webp|gif)$/i.test(f.type || "")) return;
+      if (f.size > 8 * 1024 * 1024) {
+        showTaskNotice("이미지는 8MB 이하만 첨부할 수 있습니다: " + (f.name || ""));
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        subChatPendingAtts.push({
+          name: f.name || ("paste_" + Date.now() + ".png"),
+          data: String(reader.result || "")
+        });
+        renderSubChatAttachments();
+      };
+      reader.readAsDataURL(f);
+    });
+  }
+
+  function sendSubChatMessage() {
+    if (subChatSending || subChatActiveTurn()) return;
+    var prompt = els.subchatInput ? els.subchatInput.value.trim() : "";
+    if (!prompt && subChatPendingAtts.length === 0) return;
+
+    var account = els.subchatAccount ? (els.subchatAccount.value || "sub-auto") : "sub-auto";
+    var model = subChatSelectedModelId();
+    var cwd = els.subchatCwdInput ? els.subchatCwdInput.value.trim() : "";
+    try {
+      localStorage.setItem("samjil_subchat_account", account);
+      localStorage.setItem("samjil_subchat_model", model);
+    } catch (e) {}
+
+    subChatSending = true;
+    updateSubChatComposerState();
+
+    var payload = {
+      chat_id: subChatCurrentId || "",
+      prompt: prompt,
+      account: account,
+      model: model,
+      cwd: cwd,
+      attachments: subChatPendingAtts.slice()
+    };
+
+    subChatPostJson("/api/sub-chat/send", payload).then(function (res) {
+      subChatSending = false;
+      if (els.subchatInput) {
+        els.subchatInput.value = "";
+        els.subchatInput.style.height = "";
+      }
+      subChatPendingAtts = [];
+      renderSubChatAttachments();
+      subChatCurrentId = res.chat_id || subChatCurrentId;
+      subChatDetail = { chat: res.chat, live: { task_id: res.task_id, state: "queued", account: account, model: model, elapsed_sec: 0, thinking: "", partial_answer: "", steps: [] }, md_path: res.md_path || "" };
+      subChatLastRenderSig = "";
+      updateHash(false);
+      renderSubChatView(true);
+      loadSubChatList();
+      ensureSubChatPolling();
+    }).catch(function (err) {
+      subChatSending = false;
+      updateSubChatComposerState();
+      showTaskNotice("전송 실패: " + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  function stopSubChatMessage() {
+    var active = subChatActiveTurn();
+    if (!active || !subChatCurrentId) return;
+    subChatPostJson("/api/sub-chat/cancel", { chat_id: subChatCurrentId, task_id: active.task_id }).then(function () {
+      showTaskNotice("중단 요청을 보냈습니다.");
+      setTimeout(function () {
+        if (subChatCurrentId) {
+          fetchJson("/api/sub-chat/get?id=" + encodeURIComponent(subChatCurrentId)).then(function (d) {
+            subChatDetail = d;
+            subChatLastRenderSig = "";
+            renderSubChatView(false);
+            loadSubChatList();
+            ensureSubChatPolling();
+          }).catch(function () {});
+        }
+      }, 400);
+    }).catch(function (err) {
+      showTaskNotice("중단 실패: " + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  function copySubChatPath() {
+    var p = (subChatDetail && subChatDetail.md_path) ? subChatDetail.md_path : "";
+    if (!p) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(p).then(function () {
+        var orig = els.subchatCopyPath.textContent;
+        els.subchatCopyPath.textContent = "경로 복사됨 ✓";
+        setTimeout(function () { els.subchatCopyPath.textContent = orig; }, 1600);
+      }).catch(function () {});
+    }
+  }
+
+  function copySubChatMarkdown() {
+    var chat = subChatDetail && subChatDetail.chat ? subChatDetail.chat : null;
+    if (!chat || !Array.isArray(chat.turns)) return;
+    var lines = ["# " + (chat.title || "부계정 대화"), ""];
+    chat.turns.forEach(function (t, i) {
+      lines.push("## Turn " + (i + 1) + " (" + subChatAccountShort(t.account_used || t.account_requested) + " · " + (t.model_used || t.model_requested) + ")");
+      lines.push("");
+      lines.push("### User");
+      lines.push(t.prompt || "");
+      lines.push("");
+      lines.push("### Assistant");
+      lines.push(t.answer || "");
+      lines.push("");
+    });
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(lines.join("\n")).then(function () {
+        var orig = els.subchatCopyMd.textContent;
+        els.subchatCopyMd.textContent = "대화 복사됨 ✓";
+        setTimeout(function () { els.subchatCopyMd.textContent = orig; }, 1600);
+      }).catch(function () {});
+    }
+  }
+
+  function enterOrLeaveSubChat(isEntering) {
+    if (!isEntering) {
+      stopSubChatPolling();
+      return;
+    }
+    loadSubChatCatalog().then(function () {
+      return loadSubChatList();
+    }).then(function () {
+      var parsed = parseHash();
+      var targetId = parsed.nav === "chat" && parsed.chat ? parsed.chat : subChatCurrentId;
+      if (targetId) {
+        openSubChat(targetId, true);
+      } else {
+        renderSubChatView(true);
+      }
+    });
+  }
+
+  // ==========================================================================
   // Event Bindings & Initializers
   // ==========================================================================
 
@@ -9652,8 +8828,162 @@
     // 1차 네비게이션 버튼
     if (els.navBtnDashboard) els.navBtnDashboard.addEventListener("click", function () { switchNav("dashboard"); });
     if (els.navBtnQa) els.navBtnQa.addEventListener("click", function () { switchNav("qa"); });
-    if (els.navBtnHandoff) els.navBtnHandoff.addEventListener("click", function () { switchNav("handoff"); });
+    if (els.navBtnChat) els.navBtnChat.addEventListener("click", function () { switchNav("chat"); });
     if (els.navBtnStats) els.navBtnStats.addEventListener("click", function () { switchNav("stats"); });
+
+    // 부계정 채팅 이벤트
+    if (els.subchatNewBtn) els.subchatNewBtn.addEventListener("click", function () { startNewSubChat(false); });
+    if (els.subchatFamily) els.subchatFamily.addEventListener("change", function () {
+      syncSubChatEffortOptions();
+      try { localStorage.setItem("samjil_subchat_model", subChatSelectedModelId()); } catch (e) {}
+    });
+    if (els.subchatEffort) els.subchatEffort.addEventListener("change", function () {
+      try { localStorage.setItem("samjil_subchat_model", subChatSelectedModelId()); } catch (e) {}
+    });
+    if (els.subchatAccount) els.subchatAccount.addEventListener("change", function () {
+      syncSubChatFamilyOptions();
+      try {
+        localStorage.setItem("samjil_subchat_account", els.subchatAccount.value || "sub-auto");
+        localStorage.setItem("samjil_subchat_model", subChatSelectedModelId());
+      } catch (e) {}
+    });
+    if (els.subchatAttachBtn && els.subchatFileInput) {
+      els.subchatAttachBtn.addEventListener("click", function () { els.subchatFileInput.click(); });
+      els.subchatFileInput.addEventListener("change", function () {
+        addSubChatImages(els.subchatFileInput.files);
+        els.subchatFileInput.value = "";
+      });
+    }
+    if (els.subchatCwdToggle && els.subchatCwdRow) {
+      els.subchatCwdToggle.addEventListener("click", function () {
+        var nextHidden = !els.subchatCwdRow.hidden;
+        els.subchatCwdRow.hidden = nextHidden;
+        els.subchatCwdToggle.setAttribute("aria-pressed", nextHidden ? "false" : "true");
+        if (!nextHidden && els.subchatCwdInput) els.subchatCwdInput.focus();
+      });
+    }
+    if (els.subchatAttStrip) {
+      els.subchatAttStrip.addEventListener("click", function (ev) {
+        var btn = ev.target && ev.target.closest ? ev.target.closest(".subchat-att-rm") : null;
+        if (btn) {
+          var idx = Number(btn.getAttribute("data-att-idx"));
+          if (!isNaN(idx) && idx >= 0 && idx < subChatPendingAtts.length) {
+            subChatPendingAtts.splice(idx, 1);
+            renderSubChatAttachments();
+          }
+          return;
+        }
+        var thumb = ev.target && ev.target.closest ? ev.target.closest(".subchat-att-chip img") : null;
+        if (thumb && thumb.src) {
+          openLightbox(thumb.src, thumb.alt || "첨부 이미지");
+        }
+      });
+    }
+    if (els.subchatInput) {
+      els.subchatInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+          ev.preventDefault();
+          sendSubChatMessage();
+        }
+      });
+      els.subchatInput.addEventListener("input", function () {
+        els.subchatInput.style.height = "auto";
+        els.subchatInput.style.height = Math.min(200, Math.max(46, els.subchatInput.scrollHeight)) + "px";
+      });
+      els.subchatInput.addEventListener("paste", function (ev) {
+        var items = ev.clipboardData && ev.clipboardData.items ? ev.clipboardData.items : null;
+        if (!items) return;
+        var imgs = [];
+        for (var i = 0; i < items.length; i++) {
+          if (items[i].kind === "file" && /^image\//i.test(items[i].type || "")) {
+            var f = items[i].getAsFile();
+            if (f) imgs.push(f);
+          }
+        }
+        if (imgs.length > 0) {
+          ev.preventDefault();
+          addSubChatImages(imgs);
+        }
+      });
+    }
+    if (els.subchatComposer) {
+      els.subchatComposer.addEventListener("dragover", function (ev) {
+        ev.preventDefault();
+        els.subchatComposer.classList.add("is-dragover");
+      });
+      els.subchatComposer.addEventListener("dragleave", function () {
+        els.subchatComposer.classList.remove("is-dragover");
+      });
+      els.subchatComposer.addEventListener("drop", function (ev) {
+        ev.preventDefault();
+        els.subchatComposer.classList.remove("is-dragover");
+        if (ev.dataTransfer && ev.dataTransfer.files) addSubChatImages(ev.dataTransfer.files);
+      });
+    }
+    if (els.subchatSendBtn) els.subchatSendBtn.addEventListener("click", sendSubChatMessage);
+    if (els.subchatStopBtn) els.subchatStopBtn.addEventListener("click", stopSubChatMessage);
+    if (els.subchatCopyPath) els.subchatCopyPath.addEventListener("click", copySubChatPath);
+    if (els.subchatCopyMd) els.subchatCopyMd.addEventListener("click", copySubChatMarkdown);
+    if (els.subchatList) {
+      els.subchatList.addEventListener("click", function (ev) {
+        var actBtn = ev.target && ev.target.closest ? ev.target.closest(".subchat-mini-btn") : null;
+        if (actBtn) {
+          ev.stopPropagation();
+          var act = actBtn.getAttribute("data-act");
+          var cid = actBtn.getAttribute("data-chat-id");
+          if (act === "rename") {
+            startInlineSubChatRename(cid);
+          } else if (act === "archive" || act === "unarchive") {
+            var toArchived = (act === "archive");
+            subChatPostJson("/api/sub-chat/archive", { chat_id: cid, archived: toArchived }).then(function () {
+              loadSubChatList();
+              showTaskNotice(toArchived ? "대화를 보관함으로 옮겼습니다." : "대화를 보관함에서 복원했습니다.");
+            }).catch(function () {});
+          } else if (act === "delete") {
+            var curDel = subChatList.filter(function (x) { return x.id === cid; })[0];
+            var delName = curDel && curDel.title ? ('"' + curDel.title + '"') : "이 대화";
+            openSubChatModal({
+              mode: "confirm",
+              title: "대화 삭제",
+              desc: delName + " 대화와 첨부 이미지를 영구 삭제할까요? 삭제 후에는 복구할 수 없습니다.",
+              confirmText: "삭제",
+              danger: true,
+              onConfirm: function () {
+                subChatPostJson("/api/sub-chat/delete", { chat_id: cid }).then(function () {
+                  if (cid === subChatCurrentId) startNewSubChat(false);
+                  loadSubChatList();
+                }).catch(function () {});
+              }
+            });
+          }
+          return;
+        }
+        var row = ev.target && ev.target.closest ? ev.target.closest(".subchat-list-item") : null;
+        if (row) {
+          openSubChat(row.getAttribute("data-chat-id"), false);
+        }
+      });
+    }
+    var scModal = document.getElementById("subchat-modal");
+    var scModalCancel = document.getElementById("subchat-modal-cancel");
+    var scModalConfirm = document.getElementById("subchat-modal-confirm");
+    function submitSubChatModal() {
+      var st = subChatModalState;
+      closeSubChatModal();
+      if (st && typeof st.onConfirm === "function") st.onConfirm();
+    }
+    if (scModalCancel) scModalCancel.addEventListener("click", closeSubChatModal);
+    if (scModalConfirm) scModalConfirm.addEventListener("click", submitSubChatModal);
+    if (scModal) {
+      scModal.addEventListener("click", function (ev) {
+        if (ev.target === scModal) closeSubChatModal();
+      });
+    }
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && scModal && !scModal.hidden) {
+        closeSubChatModal();
+      }
+    });
     if (els.usageRefresh) els.usageRefresh.addEventListener("click", function () {
       usageRowsVisibleCount = USAGE_PAGE_SIZE;
       loadUsageStats(true);
@@ -9662,24 +8992,11 @@
     });
     if (els.dashQuotasRefresh) els.dashQuotasRefresh.addEventListener("click", triggerAccountQuotasRefresh);
     if (els.statsQuotasRefresh) els.statsQuotasRefresh.addEventListener("click", triggerAccountQuotasRefresh);
-    if (els.sidebarQuotas) {
-      els.sidebarQuotas.addEventListener("click", function (e) {
-        var refreshBtn = e.target && e.target.closest ? e.target.closest("#sidebar-quotas-refresh") : null;
-        if (refreshBtn) {
-          e.stopPropagation();
-          triggerAccountQuotasRefresh();
-          return;
-        }
-        var chip = e.target && e.target.closest ? e.target.closest(".sidebar-quota-chip") : null;
-        if (chip) {
-          switchNav("stats");
-        }
-      });
-    }
     if (els.usageClientFilter) els.usageClientFilter.addEventListener("change", function () {
       usageClientFilter = els.usageClientFilter.value || "";
       usageRowsVisibleCount = USAGE_PAGE_SIZE;
       renderUsageStats();
+      loadUsageStats(false);
     });
     if (els.usageLoadmore50) els.usageLoadmore50.addEventListener("click", function () {
       usageRowsVisibleCount += USAGE_PAGE_SIZE;
@@ -9756,6 +9073,7 @@
         renderUsageStats();
         updateBreadcrumbs();
         loadUsageStats(false);
+        loadUsageDiagnostics();
       });
     });
 
@@ -9827,17 +9145,6 @@
     if (els.qaSearch) els.qaSearch.addEventListener("input", applyQaFilters);
     if (els.loadMoreBtn) els.loadMoreBtn.addEventListener("click", renderMoreQa);
 
-    // Handoff 사이드바 검색 및 필터
-    if (els.handoffProjectSearch) els.handoffProjectSearch.addEventListener("input", renderHandoffTree);
-    if (els.handoffDirFilter) els.handoffDirFilter.addEventListener("change", renderHandoffMessages);
-    if (els.handoffAutoBar) els.handoffAutoBar.addEventListener("click", function (ev) {
-      var btn = ev.target && ev.target.closest ? ev.target.closest("button[data-act]") : null;
-      var row = btn ? btn.closest(".auto-bar") : null;
-      if (btn && row) postHandoffAuto(row.getAttribute("data-channel"), btn.getAttribute("data-act"), row);
-    });
-    if (els.handoffStatusFilter) els.handoffStatusFilter.addEventListener("change", renderHandoffMessages);
-    if (els.handoffSearch) els.handoffSearch.addEventListener("input", renderHandoffMessages);
-
     // 푸터 새로고침 & 자동 갱신
     if (els.refreshBtn) els.refreshBtn.addEventListener("click", function () { refresh(true); });
     if (els.cards) {
@@ -9881,6 +9188,13 @@
       var parsed = parseHash();
       if (parsed.nav !== currentNav) {
         switchNav(parsed.nav, false);
+      }
+      if (parsed.nav === "chat") {
+        if (parsed.chat && parsed.chat !== subChatCurrentId) {
+          openSubChat(parsed.chat, true);
+        } else if (!parsed.chat && subChatCurrentId) {
+          startNewSubChat(true);
+        }
       }
       if (parsed.nav === "qa") {
         if (parsed.task) {

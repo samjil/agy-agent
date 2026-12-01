@@ -218,7 +218,7 @@ function Format-AgyLastStep($Summary) {
     if ($null -eq $Summary) { return "" }
     $hintText = switch ($Summary.Hint) {
         'tool-running'     { "도구가 아직 도는 중일 수 있음" }
-        'model-generating' { "모델 응답을 기다리는 중이거나 agy 가 멈춘 것일 수 있음" }
+        'model-generating' { "모델 응답을 기다리는 중이거나 Agy 가 멈춘 것일 수 있음" }
         'model-finishing'  { "모델이 응답을 마무리하는 중일 수 있음" }
         default            { "" }
     }
@@ -1595,7 +1595,7 @@ function Get-AgyCancelledWorkText([string]$AgyHome, [string]$ConversationId, $Si
     foreach ($b in $bullets) { [void]$out.Add($b) }
     if ($lastText) {
         [void]$out.Add("")
-        [void]$out.Add("### agy 가 마지막으로 남긴 말")
+        [void]$out.Add("### Agy 가 마지막으로 남긴 말")
         [void]$out.Add($lastText)
     }
     return ($out.ToArray() -join "`n")

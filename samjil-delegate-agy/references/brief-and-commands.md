@@ -4,14 +4,14 @@
 
 | Line | Meaning |
 |---|---|
-| `@cwd: <folder>` | Let agy read and write this folder. Repeat the line for several folders. A missing folder fails the task before agy starts. Sticky per `@session`. |
+| `@cwd: <folder>` | Let Agy read and write this folder. Repeat the line for several folders. A missing folder fails the task before Agy starts. Sticky per `@session`. |
 | `@model: <tier or id>` | A tier (`quick`, `build`, `build-hard`, `feature`, `feature-carbon`, `think`, `think-carbon`, `deep`; recommended) uses its model and fallbacks; a model ID uses exactly that model (see `models.md`). Without it the watcher picks `quick` or `build`. |
 | `@cmd: <command>` | Headless execution slash command (`goal`, `swarm`, `run-workflow`, `boost`, `browser`, `plan`; leading `/` optional). Preserved across file-reference delivery (`"/swarm @prompt.txt"`) and `@upgrade`. Quota-heavy commands (`swarm`, `run-workflow`, `boost`) raise the default wait limit to at least 1200 s. Interactive TUI-only commands (`teamwork`, `grill-me`, etc.) are rejected before calling `agy`. |
 | `@mode: <mode>` | Passes `--mode <plan|accept-edits|auto>` to `agy` (note `--mode plan` implies `/plan`, so the watcher avoids duplicating `/plan`). |
-| `@session: <name>` | Continue the same agy conversation across several submissions (feedback after review, multi-step jobs). Use a short, stable name. Independent tasks should not share a session. |
+| `@session: <name>` | Continue the same Agy conversation across several submissions (feedback after review, multi-step jobs). Use a short, stable name. Independent tasks should not share a session. |
 | `@upgrade: true` | With `@session` + a different `@model`: start a new conversation and paste the previous question/answer pairs into it. |
 | `@raw: true` | Do not append the standard rules (translation, data conversion). |
-| `@reason: <one line>` | Why this job is delegated. `submit-task.ps1` stores it for the viewer's statistics page and removes the line before agy sees the instruction. |
+| `@reason: <one line>` | Why this job is delegated. `submit-task.ps1` stores it for the viewer's statistics page and removes the line before Agy sees the instruction. |
 
 For tasks with `@cwd` the watcher appends these rules to the prompt automatically, so do not repeat them: do not commit, run commands in the foreground, touch only needed files, and write the final reply in the configured language (`reply-language.txt`, `auto` by default = the Windows region setting; write a language name such as `English` into it or set `AGY_REPLY_LANGUAGE` to fix it).
 
@@ -29,7 +29,7 @@ submit-task.ps1 -CancelOnTimeout  with -Poll: cancel tasks that are still not do
 submit-task.ps1 -Cancel <ID,...>  cancel tasks now (queued: instruction file removed; running: worker process tree ended)
 ```
 
-Delegation uses one submit and one background wait: `-NoWait`, then `-Poll <ID> -CancelOnTimeout`. When the tier's limit passes, the poll checks activity, keeps waiting while agy is still making progress, and cancels only when there has been no progress for 5 minutes (or after the 2-hour hard cap; `===CANCELLED=== <ID>`, exit 4): do the job yourself.
+Delegation uses one submit and one background wait: `-NoWait`, then `-Poll <ID> -CancelOnTimeout`. When the tier's limit passes, the poll checks activity, keeps waiting while Agy is still making progress, and cancels only when there has been no progress for 5 minutes (or after the 2-hour hard cap; `===CANCELLED=== <ID>`, exit 4): do the job yourself.
 
 | Output | Exit | Meaning |
 |---|---|---|
@@ -55,10 +55,10 @@ Submit each with `-NoWait`, then `-Poll id1,id2`. At most 5 run at once. Tasks w
 ## Good briefs
 
 - Four parts: goal, spec, limits, verify and report. 600 to 1800 characters is typical.
-- Put exact values in the spec (file:line, function names, AS-IS to TO-BE). agy starts empty every time and cannot ask questions.
+- Put exact values in the spec (file:line, function names, AS-IS to TO-BE). Agy starts empty every time and cannot ask questions.
 - Ask for a report file path for long logs and a short final answer: status, changed files, test result, concerns.
-- Do not forbid things agy can do (for example "do not open a browser"). agy can use a browser through its MCP tools to check a local page. Forbid only what is dangerous: commits, edits outside the task.
-- Keep each task inside its tier's wait limit. Split work that would not fit. Long wide jobs: ask agy to create the result file first and append findings as it goes.
+- Do not forbid things Agy can do (for example "do not open a browser"). Agy can use a browser through its MCP tools to check a local page. Forbid only what is dangerous: commits, edits outside the task.
+- Keep each task inside its tier's wait limit. Split work that would not fit. Long wide jobs: ask Agy to create the result file first and append findings as it goes.
 - A task reported as error can still be running (`waiting for background task`). Check `logs/watcher.log` and `git status` twice before touching that repository.
 
 ## Execution slash commands & interactive TUI workflow
@@ -71,9 +71,9 @@ In addition to `@model:` tiers, `watch-agy.ps1` and `submit-task.ps1` support `a
 |---|---|---|
 | `feature` / `feature-carbon` (Orchestrator, no `@cmd`) | Everyday multi-file feature in one linear flow (planning model + Hydrogen executor) | Standard linear cost; Neon or Carbon plans, Hydrogen executes. |
 | `@cmd: goal` | Clear spec that must run autonomously until 100% done (all tests passing) | Strips internal `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` tags cleanly. Safe for Pro/Ultra & free plans. |
-| `@cmd: swarm` | Wide scope splitting cleanly into non-overlapping files/tracks + Verifier cross-check | Watcher injects `workspace:"inherit"` + no-commit rule, raises wait limit >= 1200 s, monitors child transcripts against false stalls. **Uses a lot of agy quota: only when the task shape needs it.** |
-| `@cmd: run-workflow` | Uniform N-file fan-out or strict schema-typed Python `parallel()`/`pipeline()` stages | Watcher injects `workspace:"inherit"` + no-commit rule, raises wait limit >= 1200 s. **Uses a lot of agy quota: only when the task shape needs it.** |
-| `@cmd: boost` | Single hardest bug, race condition, or algorithm needing solve -> challenge -> verify loop | Raises wait limit >= 1200 s and tracks child conversation activity. **Uses a lot of agy quota: only when the task shape needs it.** |
+| `@cmd: swarm` | Wide scope splitting cleanly into non-overlapping files/tracks + Verifier cross-check | Watcher injects `workspace:"inherit"` + no-commit rule, raises wait limit >= 1200 s, monitors child transcripts against false stalls. **Uses a lot of Agy quota: only when the task shape needs it.** |
+| `@cmd: run-workflow` | Uniform N-file fan-out or strict schema-typed Python `parallel()`/`pipeline()` stages | Watcher injects `workspace:"inherit"` + no-commit rule, raises wait limit >= 1200 s. **Uses a lot of Agy quota: only when the task shape needs it.** |
+| `@cmd: boost` | Single hardest bug, race condition, or algorithm needing solve -> challenge -> verify loop | Raises wait limit >= 1200 s and tracks child conversation activity. **Uses a lot of Agy quota: only when the task shape needs it.** |
 | `@cmd: browser` | Local UI visual verification, DOM/console/network inspection via `chrome-devtools-mcp` | Tracks browser subagent child transcript; ask for saved screenshot/report paths in `[4. Verify and report]`. |
 | `@cmd: plan` / `@mode: plan` | Read-only design/plan check without editing files | If using `@mode: plan`, do not also specify `@cmd: plan` (already implied). |
 
@@ -86,4 +86,4 @@ In addition to `@model:` tiers, `watch-agy.ps1` and `submit-task.ps1` support `a
 
 ## Git safety
 
-If `@cwd` is a git repository the watcher compares HEAD, branch and stash count before and after. If agy changed git state, a warning banner is added on top of the answer with recovery commands. It does not undo anything automatically. Uncommitted changes are saved first as `refs/samjil/snapshots/<task id>` (latest 20); restore with `git stash apply <ref>`. Turn off with `AGY_GIT_GUARD=off` (restart the watcher).
+If `@cwd` is a git repository the watcher compares HEAD, branch and stash count before and after. If Agy changed git state, a warning banner is added on top of the answer with recovery commands. It does not undo anything automatically. Uncommitted changes are saved first as `refs/samjil/snapshots/<task id>` (latest 20); restore with `git stash apply <ref>`. Turn off with `AGY_GIT_GUARD=off` (restart the watcher).

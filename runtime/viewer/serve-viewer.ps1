@@ -1,5 +1,5 @@
 ﻿# serve-viewer.ps1
-# samjil AI Agent 통합 웹 뷰어 서버 (Delegate QA 실행 기록 & Handoff 인수인계)
+# samjil AI Agent 통합 웹 뷰어 서버 (Delegate 위임 기록 · 실측 통계 · 계정 한도 · 부계정 채팅)
 #
 # 사용법:
 #   .\serve-viewer.ps1                   # 브라우저 실행 및 http://127.0.0.1:8787 서빙
@@ -21,7 +21,8 @@ param(
     [switch]$NoBrowser  = $false,
     [switch]$NoAgent    = $false,
     [int]$WatcherCheckSeconds = 60,
-    [switch]$WorkerMode = $false  # 같은 프로세스의 일꾼으로 돌 때. 사용자는 쓰지 않는다
+    [switch]$WorkerMode = $false, # 같은 프로세스의 일꾼으로 돌 때. 사용자는 쓰지 않는다
+    [switch]$WarmupMode = $false  # 시작할 때 캐시를 미리 채우는 런스페이스. 사용자는 쓰지 않는다
 )
 
 $OutputEncoding = [System.Text.Encoding]::UTF8
@@ -213,13 +214,50 @@ function Get-Utf8QueryParams([System.Uri]$uri) {
 
 
 function Get-ContentType($path) {
-
     $ext = [System.IO.Path]::GetExtension($path).ToLowerInvariant()
-
     if ($MimeTypes.ContainsKey($ext)) { return $MimeTypes[$ext] }
-
     return "application/octet-stream"
+}
 
+function Send-ViewerText($Response, [string]$Text, [int]$StatusCode = 200, [string]$Allow = "", [switch]$NoCache) {
+    $Response.StatusCode = $StatusCode
+    if ($Allow) { $Response.Headers.Add("Allow", $Allow) }
+    if ($NoCache) { $Response.Headers.Add("Cache-Control", "no-store") }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+    $Response.ContentType = "text/plain; charset=utf-8"
+    $Response.ContentLength64 = $bytes.Length
+    $Response.OutputStream.Write($bytes, 0, $bytes.Length)
+}
+
+function Send-ViewerJson($Response, [string]$Json, [int]$StatusCode = 200) {
+    $Response.StatusCode = $StatusCode
+    $Response.ContentType = "application/json; charset=utf-8"
+    $Response.Headers.Add("Cache-Control", "no-store")
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Json)
+    $Response.ContentLength64 = $bytes.Length
+    $Response.OutputStream.Write($bytes, 0, $bytes.Length)
+}
+
+function Test-ViewerMethodGuard($Request, $Response, [string]$AllowedMethod, [switch]$RequireCsrf) {
+    if ($Request.HttpMethod -ne $AllowedMethod) {
+        Send-ViewerText $Response "Method Not Allowed" 405 $AllowedMethod
+        return $false
+    }
+    if ($RequireCsrf -and $Request.Headers["X-Samjil-Viewer"] -ne "1") {
+        Send-ViewerText $Response "Forbidden" 403
+        return $false
+    }
+    return $true
+}
+
+function Read-ViewerJsonBody($Request, [int]$MaxBytes = 262144) {
+    $raw = ""
+    try {
+        $reader = New-Object System.IO.StreamReader($Request.InputStream, (New-Object System.Text.UTF8Encoding($false)))
+        $raw = $reader.ReadToEnd()
+    } catch { return $null }
+    if ($raw.Length -le 0 -or $raw.Length -gt $MaxBytes) { return $null }
+    try { return (ConvertFrom-Json -InputObject $raw) } catch { return $null }
 }
 
 
@@ -400,7 +438,7 @@ function Get-ProcessTranslationState([string]$ConversationId, [string]$Since = "
     } elseif ($cache.Items.Count -gt 0 -and -not $hasTranscript) {
         $state = "done"      # 대화 기록은 정리됐지만 번역해 둔 것은 남아 있다
     } elseif (-not $hasTranscript) {
-        $state = "unavailable"; $message = "agy 대화 기록이 남아 있지 않아 번역할 수 없습니다"
+        $state = "unavailable"; $message = "Agy 대화 기록이 남아 있지 않아 번역할 수 없습니다"
     } elseif ($cache.Status -eq "unavailable") {
         $state = "none"      # 그때는 없었지만 지금은 있다: 다시 시도할 수 있게 둔다
     } elseif ($cache.Status -eq "done") {
@@ -689,6 +727,8 @@ $usageHistoryLib = Find-DelegateScript "sub\usage-history.ps1"
 if ($usageHistoryLib) { try { . $usageHistoryLib } catch {} }
 $limitsEstimateLib = Join-Path $PSScriptRoot "limits-estimate.ps1"
 if (Test-Path -LiteralPath $limitsEstimateLib) { try { . $limitsEstimateLib } catch {} }
+$subChatLib = Join-Path $PSScriptRoot "sub-chat.ps1"
+if (Test-Path -LiteralPath $subChatLib) { try { . $subChatLib } catch {} }
 $accountQuotasLib = Find-DelegateScript "sub\agy-account-quotas.ps1"
 if ($accountQuotasLib) { try { . $accountQuotasLib } catch {} }
 # 업데이트 확인 헬퍼(update-check.ps1): 캐시만 읽어 새 버전 여부를 알린다(요청 경로에서 네트워크 호출 없음). 못 찾으면 조용히 건너뛴다.
@@ -702,7 +742,7 @@ $SamjilInstallRoot = if ($env:SAMJIL_INSTALL_ROOT) {
     Join-Path $env:USERPROFILE ".samjil"
 }
 
-# 화면 데이터가 바뀌었는지 가늠하는 도장: 위임 기록(updated_seq)의 최댓값과 개수.
+# 화면 데이터가 바뀌었는지 가늠하는 도장: 위임 기록(updated_seq · 개수)과 task_quota(행 수 · 최신 시각).
 # 같은 도장이면 무거운 API(위임 기록 전체)를 다시 만들지 않고 메모리에 둔 응답을 그대로 준다(새 창 · 새로고침이 빨라진다).
 # DB 파일 수정 시각은 워처가 수시로 쓰는 기록 때문에 계속 바뀌어 쓰지 않는다.
 function Get-ViewerDataStamp([string]$DbPath, [string]$DataDir) {
@@ -710,10 +750,189 @@ function Get-ViewerDataStamp([string]$DbPath, [string]$DataDir) {
         if (-not (Test-Path -LiteralPath $DbPath)) { return "" }
         $sdb = Open-AgyDb $DbPath
         try {
-            foreach ($row in @($sdb.Query("SELECT MAX(updated_seq) AS a, COUNT(*) AS b FROM tasks", $null))) { return ("{0}/{1}" -f $row['a'], $row['b']) }
+            foreach ($row in @($sdb.Query("SELECT (SELECT MAX(updated_seq) FROM tasks) AS a, (SELECT COUNT(*) FROM tasks) AS b, (SELECT COUNT(*) FROM task_quota) AS qn, (SELECT MAX(measured_at) FROM task_quota) AS qm", $null))) {
+                $qm = if ($null -ne $row['qm']) { [string]$row['qm'] } else { "" }
+                return ("{0}/{1}|{2}/{3}" -f $row['a'], $row['b'], $row['qn'], $qm)
+            }
         } finally { $sdb.Dispose() }
         return ""
     } catch { return "" }
+}
+
+function Get-ViewerWarmupLogPath {
+    $base = if ($RuntimeDir) { $RuntimeDir } elseif ($DataDir) { Join-Path (Split-Path $DataDir -Parent) "runtime" } else { "" }
+    if (-not $base) { return "" }
+    foreach ($cand in @(
+        (Join-Path $base "logs\viewer.log"),
+        (Join-Path $base "viewer.log")
+    )) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { return $cand }
+    }
+    return (Join-Path $base "viewer-warmup.log")
+}
+
+function Write-ViewerWarmupLog([string]$Message) {
+    if (-not $Message) { return }
+    $line = "[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+    try {
+        $logPath = Get-ViewerWarmupLogPath
+        if ($logPath) {
+            $dir = Split-Path $logPath -Parent
+            if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+                New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            }
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            # 공유 잠금($ViewerShared.SyncRoot)은 요청 처리도 쓰므로 파일 쓰기 동안 쥐지 않는다. 드물게 겹치면 잠깐 뒤 다시 쓴다.
+            for ($try = 0; $try -lt 3; $try++) {
+                try {
+                    [System.IO.File]::AppendAllText($logPath, ($line + [Environment]::NewLine), $utf8NoBom)
+                    break
+                } catch [System.IO.IOException] {
+                    Start-Sleep -Milliseconds 30
+                }
+            }
+        }
+    } catch {}
+}
+
+# 무거운 계산(한도 추정 · 위임 기록 전체 · 실측 통계)의 동시 실행을 1개로 제한하는 관문.
+# 계산이 이미 진행 중이면 지난 캐시(stale)를 즉시 돌려주고, 캐시도 없을 때는 종류별 대기자 1명만 기다리게 하여
+# 정적 파일(index.html · app.js)과 가벼운 API 가 남은 일꾼으로 바로 응답하게 한다.
+function Invoke-ViewerHeavy([scriptblock]$TryCache, [scriptblock]$Compute, $Stale, [string]$Kind = "default") {
+    if ($null -ne $TryCache) {
+        $hit = & $TryCache
+        if ($null -ne $hit) { return @{ Value = $hit; Kind = 'hit' } }
+    }
+
+    $testDelayMs = 0
+    if ($env:SAMJIL_VIEWER_TEST -eq "1" -and $env:SAMJIL_TEST_HEAVY_DELAY_MS -match '^\d+$') {
+        $testDelayMs = [Math]::Min(10000, [Math]::Max(0, [int]$env:SAMJIL_TEST_HEAVY_DELAY_MS))
+    }
+
+    if ($null -eq $ViewerShared -or $null -eq $ViewerShared['HeavyGate']) {
+        if ($testDelayMs -gt 0) { Start-Sleep -Milliseconds $testDelayMs }
+        $val = & $Compute
+        return @{ Value = $val; Kind = 'fresh' }
+    }
+
+    $gate = $ViewerShared['HeavyGate']
+    if ($gate.Wait(0)) {
+        try {
+            if ($null -ne $TryCache) {
+                $hit2 = & $TryCache
+                if ($null -ne $hit2) { return @{ Value = $hit2; Kind = 'hit' } }
+            }
+            if ($testDelayMs -gt 0) { Start-Sleep -Milliseconds $testDelayMs }
+            $val = & $Compute
+            return @{ Value = $val; Kind = 'fresh' }
+        } finally {
+            [void]$gate.Release()
+        }
+    }
+
+    if ($null -ne $Stale) {
+        return @{ Value = $Stale; Kind = 'stale' }
+    }
+
+    $waitKey = if ($Kind) { $Kind } else { "default" }
+    $canWait = $false
+    [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+    try {
+        $waitMap = $ViewerShared['HeavyWaiters']
+        if ($null -eq $waitMap -or -not ($waitMap -is [System.Collections.IDictionary])) {
+            $waitMap = @{}
+            $ViewerShared['HeavyWaiters'] = $waitMap
+        }
+        $curWaiters = if ($waitMap.Contains($waitKey)) { [int]$waitMap[$waitKey] } else { 0 }
+        if ($curWaiters -lt 1) {
+            $waitMap[$waitKey] = $curWaiters + 1
+            $canWait = $true
+        }
+    } finally {
+        [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+    }
+
+    if (-not $canWait) {
+        return @{ Value = $null; Kind = 'busy' }
+    }
+
+    $acquired = $false
+    try {
+        $acquired = $gate.Wait(120000)
+    } finally {
+        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+        try {
+            $waitMap = $ViewerShared['HeavyWaiters']
+            if ($null -ne $waitMap -and ($waitMap -is [System.Collections.IDictionary])) {
+                $curWaiters = if ($waitMap.Contains($waitKey)) { [int]$waitMap[$waitKey] } else { 0 }
+                $waitMap[$waitKey] = [Math]::Max(0, $curWaiters - 1)
+            }
+        } finally {
+            [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+        }
+    }
+
+    if (-not $acquired) {
+        return @{ Value = $null; Kind = 'busy' }
+    }
+    try {
+        if ($null -ne $TryCache) {
+            $hit3 = & $TryCache
+            if ($null -ne $hit3) { return @{ Value = $hit3; Kind = 'hit' } }
+        }
+        if ($testDelayMs -gt 0) { Start-Sleep -Milliseconds $testDelayMs }
+        $val = & $Compute
+        return @{ Value = $val; Kind = 'fresh' }
+    } finally {
+        [void]$gate.Release()
+    }
+}
+
+function Add-ViewerLimitsTail([string]$Json, [string]$LimitsJson) {
+    if (-not $Json -or -not $LimitsJson) { return $Json }
+    $trimmed = $Json.TrimEnd()
+    if ($trimmed.EndsWith('}')) {
+        return ($trimmed.Substring(0, $trimmed.Length - 1) + ',"limits":' + $LimitsJson + '}')
+    }
+    return $Json
+}
+
+function Set-UsageStatsCollectingTrue([string]$Json) {
+    if (-not $Json) { return $Json }
+    $needle = '"collecting":false'
+    $idx = $Json.IndexOf($needle, [System.StringComparison]::Ordinal)
+    if ($idx -ge 0) {
+        return ($Json.Substring(0, $idx) + '"collecting":true' + $Json.Substring($idx + $needle.Length))
+    }
+    return $Json
+}
+
+# 한도 추정 스냅샷(Claude / Gemini)을 지금 계산해 LimitsCache 에 채운다(관문을 이미 잡은 상태에서 호출).
+function Update-ViewerLimitsCacheNow([string]$TargetRuntime, [string]$DbPath, [string]$ProjectsDir, [string]$QuotaStamp = "") {
+    if (-not (Get-Command Get-LimitsEstimateSnapshot -ErrorAction SilentlyContinue)) {
+        return @{ Stamp = ""; Json = ""; QuotaStamp = "" }
+    }
+    if (-not $QuotaStamp -and (Get-Command Get-AgyTaskQuotaStamp -ErrorAction SilentlyContinue)) {
+        $QuotaStamp = Get-AgyTaskQuotaStamp $DbPath
+    }
+    $now = [datetime]::UtcNow
+    $obj = $null
+    try {
+        $obj = Get-LimitsEstimateSnapshot $TargetRuntime $DbPath $ProjectsDir $now
+    } catch {
+        Write-ViewerWarmupLog ("한도 추정 계산 실패: {0}" -f $_.Exception.Message)
+        $obj = $null
+    }
+
+    $histStampAfter = if (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue) { Get-UsageHistoryStamp $TargetRuntime } else { "" }
+    $combinedStampAfter = "{0}|{1}" -f $QuotaStamp, $histStampAfter
+    $json = if ($obj -and @($obj.Keys).Count -gt 0) { ConvertTo-Json -InputObject $obj -Depth 6 -Compress } else { "" }
+    $entry = @{ ComputedAt = $now; QuotaStamp = $combinedStampAfter; Stamp = ("{0}|{1}" -f $json, $combinedStampAfter); Json = $json }
+    if ($null -ne $ViewerShared) {
+        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+        try { $ViewerShared['LimitsCache'] = $entry } finally { [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot) }
+    }
+    return $entry
 }
 
 # 한도 추정 스냅샷(Claude / Gemini)을 60초 간격으로 캐시해 돌려준다.
@@ -722,36 +941,178 @@ function Get-ViewerLimitsCached([string]$TargetRuntime, [string]$DbPath, [string
     $empty = @{ Stamp = ""; Json = ""; QuotaStamp = "" }
     if (-not (Get-Command Get-LimitsEstimateSnapshot -ErrorAction SilentlyContinue)) { return $empty }
 
-    $now = [datetime]::UtcNow
     $quotaStamp = if (Get-Command Get-AgyTaskQuotaStamp -ErrorAction SilentlyContinue) { Get-AgyTaskQuotaStamp $DbPath } else { "" }
     $histStamp = if (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue) { Get-UsageHistoryStamp $TargetRuntime } else { "" }
     $combinedStamp = "{0}|{1}" -f $quotaStamp, $histStamp
+
+    $stale = $null
     if ($null -ne $ViewerShared) {
         [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
         try {
-            $cached = $ViewerShared['LimitsCache']
-            if ($cached -and ($now - $cached.ComputedAt).TotalSeconds -lt 60 -and $cached.QuotaStamp -eq $combinedStamp) {
-                return $cached
-            }
+            $stale = $ViewerShared['LimitsCache']
         } finally {
             [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
         }
     }
 
-    $obj = $null
-    try {
-        $obj = Get-LimitsEstimateSnapshot $TargetRuntime $DbPath $ProjectsDir $now
-    } catch { $obj = $null }
-
-    $histStampAfter = if (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue) { Get-UsageHistoryStamp $TargetRuntime } else { "" }
-    $combinedStampAfter = "{0}|{1}" -f $quotaStamp, $histStampAfter
-    $json = if ($obj -and @($obj.Keys).Count -gt 0) { ConvertTo-Json -InputObject $obj -Depth 6 -Compress } else { "" }
-    $entry = @{ ComputedAt = $now; QuotaStamp = $combinedStampAfter; Stamp = ("{0}|{1}" -f $json, $combinedStampAfter); Json = $json }
-    if ($null -ne $ViewerShared) {
-        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
-        try { $ViewerShared['LimitsCache'] = $entry } finally { [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot) }
+    $tryCache = {
+        if ($null -ne $ViewerShared) {
+            [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+            try {
+                $cached = $ViewerShared['LimitsCache']
+                if ($cached -and ([datetime]::UtcNow - $cached.ComputedAt).TotalSeconds -lt 60 -and $cached.QuotaStamp -eq $combinedStamp) {
+                    return $cached
+                }
+            } finally {
+                [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+            }
+        }
+        return $null
     }
-    return $entry
+
+    $compute = {
+        return (Update-ViewerLimitsCacheNow $TargetRuntime $DbPath $ProjectsDir $quotaStamp)
+    }
+
+    $res = Invoke-ViewerHeavy $tryCache $compute $stale 'limits'
+    if ($null -ne $res -and $null -ne $res.Value) { return $res.Value }
+    if ($null -ne $res -and $res.Kind -eq 'busy') { return @{ Stamp = ""; Json = ""; QuotaStamp = ""; Busy = $true } }
+    return $empty
+}
+
+# 위임 기록 전체 응답(since=0, -NoLimitsTail)을 지금 계산해 QaRecordsCache 에 채운다(관문을 이미 잡은 상태에서 호출).
+function Update-ViewerQaRecordsCacheNow([string]$DbPath, [string]$DataDir, [string]$LimitsJson, [string]$ProjectsDir, [string]$QaStamp = "") {
+    if (-not $QaStamp) { $QaStamp = Get-ViewerDataStamp $DbPath $DataDir }
+    $built = $null
+    $isFallback = $false
+    try {
+        $built = Get-ViewerQaRecordsJson $DbPath $DataDir 0 $LimitsJson $ProjectsDir -NoLimitsTail
+    } catch {
+        Write-ViewerWarmupLog ("위임 기록 생성 실패(폴백 시도): {0}" -f $_.Exception.Message)
+        $isFallback = $true
+        try {
+            $built = Get-QaRecordsJson $DbPath 0
+        } catch {
+            Write-ViewerWarmupLog ("위임 기록 폴백도 실패: {0}" -f $_.Exception.Message)
+            $built = $null
+        }
+    }
+    if (-not $isFallback -and $QaStamp -and $null -ne $built -and $null -ne $ViewerShared) {
+        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+        try { $ViewerShared['QaRecordsCache'] = @{ Stamp = $QaStamp; Json = $built } } finally { [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot) }
+    }
+    return $built
+}
+
+# 실측 통계 캐시 도장을 만든다(요청 처리와 미리 계산이 같은 규칙을 공유).
+function Get-ViewerUsageStatsStamp([int]$Days, [int]$RowLimit, [string]$Client, [string]$TargetRuntime) {
+    if (-not (Test-Path -LiteralPath $AgyDbPath)) { return "" }
+    try {
+        $usQuotaSt = if (Get-Command Get-AgyTaskQuotaStamp -ErrorAction SilentlyContinue) { Get-AgyTaskQuotaStamp $AgyDbPath } else { "" }
+        $usHistSt = if (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue) { Get-UsageHistoryStamp $TargetRuntime } else { "" }
+        $usLimFile = if ($TargetRuntime) { Join-Path $TargetRuntime "claude-limits.json" } else { "" }
+        $usLimSt = if ($usLimFile -and (Test-Path -LiteralPath $usLimFile -PathType Leaf)) {
+            $fiLim = Get-Item -LiteralPath $usLimFile -ErrorAction SilentlyContinue
+            if ($fiLim) { "{0}|{1}" -f [long]$fiLim.Length, [long]$fiLim.LastWriteTimeUtc.Ticks } else { "" }
+        } else { "" }
+        $usRunSt = "0|0"
+        $usRunDir = if ($TargetRuntime) { Join-Path $TargetRuntime "running" } else { "" }
+        if ($usRunDir -and (Test-Path -LiteralPath $usRunDir -PathType Container)) {
+            $runFiles = @(Get-ChildItem -LiteralPath $usRunDir -File -ErrorAction SilentlyContinue)
+            $maxRunTicks = 0L
+            foreach ($rf in $runFiles) {
+                $tk = [long]$rf.LastWriteTimeUtc.Ticks
+                if ($tk -gt $maxRunTicks) { $maxRunTicks = $tk }
+            }
+            $usRunSt = "{0}|{1}" -f $runFiles.Count, $maxRunTicks
+        }
+        $usDb = Open-AgyDb $AgyDbPath
+        try {
+            return ("{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}" -f $Days, $RowLimit, $Client, (Get-AgyMeta $usDb 'usage_updated_at'), (Get-Date).ToString("yyyy-MM-dd HH"), $usQuotaSt, $usHistSt, $usLimSt, $usRunSt)
+        } finally {
+            $usDb.Dispose()
+        }
+    } catch {
+        return ""
+    }
+}
+
+# 뷰어 기동 직후 백그라운드 런스페이스에서 무거운 캐시(한도 추정 · 위임 기록 전체 · 실측 통계 기본값)를 미리 채운다.
+function Invoke-ViewerWarmup {
+    if ($null -eq $ViewerShared -or $null -eq $ViewerShared['HeavyGate']) { return }
+    $gate = $ViewerShared['HeavyGate']
+    $warmupDelayMs = 0
+    if ($env:SAMJIL_VIEWER_TEST -eq "1" -and $env:SAMJIL_TEST_WARMUP_DELAY_MS -match '^\d+$') {
+        $warmupDelayMs = [Math]::Min(30000, [Math]::Max(0, [int]$env:SAMJIL_TEST_WARMUP_DELAY_MS))
+    }
+
+    try {
+        # 1) 한도 추정 + 위임 기록 전체 응답(since=0)을 관문 한 번으로 연달아 계산
+        try {
+            Write-ViewerWarmupLog "미리 계산: 기록 준비 시작"
+            $sw1 = [System.Diagnostics.Stopwatch]::StartNew()
+            $acquired1 = $false
+            try {
+                $gate.Wait()
+                $acquired1 = $true
+                if ($warmupDelayMs -gt 0) { Start-Sleep -Milliseconds $warmupDelayMs }
+                $limEntry = Update-ViewerLimitsCacheNow $RuntimeDir $AgyDbPath $ClaudeProjectsDir
+                $limJson = if ($limEntry -and $limEntry.Json) { [string]$limEntry.Json } else { "" }
+                [void](Update-ViewerQaRecordsCacheNow $AgyDbPath $DataDir $limJson $ClaudeProjectsDir)
+            } finally {
+                if ($acquired1) {
+                    try { [void]$gate.Release() } catch {}
+                }
+            }
+            $sw1.Stop()
+            Write-ViewerWarmupLog ("미리 계산: 기록 준비 끝({0:F1}초)" -f $sw1.Elapsed.TotalSeconds)
+        } catch {
+            Write-ViewerWarmupLog ("미리 계산: 기록 준비 실패 ({0})" -f $_.Exception.Message)
+        }
+
+        # 2) 실측 통계 기본값(days 7, rowLimit 200, client "") 계산 (수집기 미기동, collecting=false)
+        if ($usageStatsLib -and (Get-Command Get-AgyUsageStatsJson -ErrorAction SilentlyContinue)) {
+            try {
+                Write-ViewerWarmupLog "미리 계산: 실측 통계 준비 시작"
+                $sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+                $acquired2 = $false
+                try {
+                    $gate.Wait()
+                    $acquired2 = $true
+                    $usRuntime = if ($RuntimeDir) { $RuntimeDir } else { Join-Path (Split-Path $DataDir -Parent) "runtime" }
+                    $usStamp = Get-ViewerUsageStatsStamp 7 200 "" $usRuntime
+                    $built = $null
+                    try {
+                        $built = Get-AgyUsageStatsJson $AgyDbPath 7 $false 200 $usRuntime ([string]$ClaudeProjectsDir) -Client ""
+                    } catch {
+                        Write-ViewerWarmupLog ("미리 계산: 실측 통계 계산 실패 ({0})" -f $_.Exception.Message)
+                        $built = $null
+                    }
+                    $usCacheMap = $ViewerShared['UsageStatsCache']
+                    if ($null -ne $built -and $null -ne $usCacheMap) {
+                        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                        try {
+                            if (-not $usCacheMap.ContainsKey("7|200|")) {
+                                $usCacheMap["7|200|"] = @{ Stamp = $usStamp; Json = $built }
+                            }
+                        } finally {
+                            [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                        }
+                    }
+                } finally {
+                    if ($acquired2) {
+                        try { [void]$gate.Release() } catch {}
+                    }
+                }
+                $sw2.Stop()
+                Write-ViewerWarmupLog ("미리 계산: 실측 통계 준비 끝({0:F1}초)" -f $sw2.Elapsed.TotalSeconds)
+            } catch {
+                Write-ViewerWarmupLog ("미리 계산: 실측 통계 준비 실패 ({0})" -f $_.Exception.Message)
+            }
+        }
+    } finally {
+        $ViewerShared['WarmupDone'] = $true
+    }
 }
 
 function ConvertTo-TaskLimitsSnapshotJson([string]$LimitsJson) {
@@ -776,6 +1137,12 @@ function ConvertTo-TaskLimitsSnapshotJson([string]$LimitsJson) {
                 try { $estVal = [long]$e.est } catch { continue }
                 if ($estVal -le 0) { continue }
                 $wOut = [ordered]@{ est = $estVal }
+                if ($e.PSObject.Properties['est_nocache'] -and $null -ne $e.est_nocache -and -not ($e.est_nocache -is [bool]) -and -not ($e.est_nocache -is [string])) {
+                    try {
+                        $enc = [long]$e.est_nocache
+                        if ($enc -gt 0) { $wOut["est_nocache"] = $enc }
+                    } catch {}
+                }
                 if ($e.PSObject.Properties['used_pct'] -and $null -ne $e.used_pct -and -not ($e.used_pct -is [bool]) -and -not ($e.used_pct -is [string])) {
                     try { $wOut["used_pct"] = [math]::Round([double]$e.used_pct, 1) } catch {}
                 }
@@ -811,6 +1178,12 @@ function Format-TaskLimitsAtJson([string]$SnapshotJson, [string]$CapturedAt, $Ge
             try { $estVal = [long]$e.est } catch { continue }
             if ($estVal -le 0) { continue }
             $wOut = [ordered]@{ est = $estVal }
+            if ($e.Contains("est_nocache") -and $null -ne $e.est_nocache) {
+                try {
+                    $enc = [long]$e.est_nocache
+                    if ($enc -gt 0) { $wOut["est_nocache"] = $enc }
+                } catch {}
+            }
             if ($e.Contains("est_cost") -and $null -ne $e.est_cost) {
                 try {
                     $ec = [long]$e.est_cost
@@ -1081,8 +1454,8 @@ function Get-PendingClaudeUsageCached([string]$TaskId, $MetaObj, [string]$Projec
 }
 
 # 위임 기록 API 의 본문: Get-QaRecordsJson 이 만든 기록에 Claude 모델(claude-meta 파일), Claude 토큰(claude_usage), 대기 시간(wait_sec), 한도 추정치(limits)를 덧붙인다.
-function Get-ViewerQaRecordsJson([string]$DbPath, [string]$DataDir = "", [long]$Since = 0, [string]$LimitsJson = "", [string]$ProjectsDir = "") {
-    $limTail = if ($LimitsJson) { ',"limits":' + $LimitsJson } else { '' }
+function Get-ViewerQaRecordsJson([string]$DbPath, [string]$DataDir = "", [long]$Since = 0, [string]$LimitsJson = "", [string]$ProjectsDir = "", [switch]$NoLimitsTail) {
+    $limTail = if ($LimitsJson -and -not $NoLimitsTail) { ',"limits":' + $LimitsJson } else { '' }
     if (-not (Test-Path -LiteralPath $DbPath)) { return ('{{"records":[],"seq":{0},"total":0{1}}}' -f $Since, $limTail) }
     if (-not (Get-Command Open-AgyDb -ErrorAction SilentlyContinue)) {
         return (Get-QaRecordsJson $DbPath $Since)
@@ -1090,8 +1463,8 @@ function Get-ViewerQaRecordsJson([string]$DbPath, [string]$DataDir = "", [long]$
 
     $db = Open-AgyDb $DbPath
     try {
-        $total = [int64]($db.Query('SELECT COUNT(*) AS n FROM tasks WHERE answer IS NOT NULL', $null))[0]['n']
-        $rows = $db.Query('SELECT * FROM tasks WHERE answer IS NOT NULL AND updated_seq > ? ORDER BY updated_seq', [object[]]@($Since))
+        $total = [int64]($db.Query("SELECT COUNT(*) AS n FROM tasks WHERE answer IS NOT NULL AND task_id NOT LIKE 'subchat_%'", $null))[0]['n']
+        $rows = $db.Query("SELECT * FROM tasks WHERE answer IS NOT NULL AND task_id NOT LIKE 'subchat_%' AND updated_seq > ? ORDER BY updated_seq", [object[]]@($Since))
         if ($rows.Count -eq 0) {
             return ('{{"records":[],"seq":{0},"total":{1}{2}}}' -f $Since, $total, $limTail)
         }
@@ -1285,9 +1658,17 @@ function Get-ViewerTestDoubleEnv([string]$Name, [double]$DefaultValue) {
     return $DefaultValue
 }
 
-if (-not $WorkerMode) {
+if (-not $WorkerMode -and -not $WarmupMode) {
     $ViewerShared = [hashtable]::Synchronized(@{})
+    $ViewerShared['HeavyGate'] = New-Object System.Threading.SemaphoreSlim(1, 1)
+    $ViewerShared['HeavyWaiters'] = [hashtable]::Synchronized(@{})
+    $ViewerShared['WarmupDone'] = $false
     $ViewerShared['QaRecordsCache'] = $null
+    $ViewerShared['UsageStatsCache'] = [hashtable]::Synchronized(@{})
+    $ViewerShared['ClaudeLimitsEstimatesCache'] = [hashtable]::Synchronized(@{})
+    $ViewerShared['AgyTaskEstimatesCache'] = [hashtable]::Synchronized(@{})
+    $script:ClaudeLimitsEstimatesCache = $ViewerShared['ClaudeLimitsEstimatesCache']
+    $script:AgyTaskEstimatesCache = $ViewerShared['AgyTaskEstimatesCache']
     $ViewerShared['lastClaudeScanLaunchAt'] = $null
     $ViewerShared['lastClaudeScanProc'] = $null
     $ViewerShared['LimitsCache'] = $null
@@ -1334,10 +1715,7 @@ if (-not $WorkerMode) {
             if ($attempt -eq 0) {
                 try {
                     $oldViewers = @(Get-CimInstance Win32_Process -Filter "Name like '%powershell%'" -ErrorAction SilentlyContinue | Where-Object {
-                        $_.ProcessId -ne $PID -and $_.ProcessId -ne $ppid -and (
-                            $_.CommandLine -match "serve-viewer\.ps1" -or
-                            $_.CommandLine -match "serve-handoff\.ps1"
-                        )
+                        $_.ProcessId -ne $PID -and $_.ProcessId -ne $ppid -and $_.CommandLine -match "serve-viewer\.ps1"
                     })
                     if ($oldViewers.Count -gt 0) {
                         Write-Host "[*] 기존에 실행 중이던 이전 뷰어 세션을 정리하고 포트를 재확보합니다..." -ForegroundColor Yellow
@@ -1393,18 +1771,18 @@ if (-not $WorkerMode) {
         $ensureScript = Find-DelegateScript "sub\ensure-agy-running.ps1"
 
         if ($watcherRunning) {
-            Write-Host "  agy agent (워처): 이미 실행 중 (정상)" -ForegroundColor Green
+            Write-Host "  Agy Agent (워처): 이미 실행 중 (정상)" -ForegroundColor Green
         } elseif ($startScript) {
-            Write-Host "  agy agent (워처): 미실행 감지 -> 창 없이 자동 기동..." -ForegroundColor Yellow
+            Write-Host "  Agy Agent (워처): 미실행 감지 -> 창 없이 자동 기동..." -ForegroundColor Yellow
             try {
                 # -Hidden: 콘솔 창 없이 백그라운드로. (옵션 없이 부르면 -NoExit 콘솔 창이 뜬다. 숨김 뷰어가 이 창을 띄우면 닫을 수도 끌 수도 없다)
                 & $startScript -Hidden -RuntimeDir $WatcherRuntimeDir | Out-Null
-                Write-Host "  agy agent (워처): 기동 완료" -ForegroundColor Green
+                Write-Host "  Agy Agent (워처): 기동 완료" -ForegroundColor Green
             } catch {
-                Write-Host "  agy agent (워처): 자동 기동 실패 ($($_.Exception.Message))" -ForegroundColor Red
+                Write-Host "  Agy Agent (워처): 자동 기동 실패 ($($_.Exception.Message))" -ForegroundColor Red
             }
         } else {
-            Write-Host "  agy agent (워처): start-agy.ps1 스크립트를 찾을 수 없음" -ForegroundColor Gray
+            Write-Host "  Agy Agent (워처): start-agy.ps1 스크립트를 찾을 수 없음" -ForegroundColor Gray
         }
 
         if ($ensureScript) {
@@ -1430,10 +1808,9 @@ if (-not $WorkerMode) {
     # 워처 상태(자동 점검 · 켜기 버튼)는 부모가 만든 것 하나를 일꾼도 같이 쓴다(/api/status · /api/watcher/start 가 어느 일꾼에 가도 같게)
     $ViewerShared['WatcherHealth'] = $watcherHealth
     $workers = @()
+    $viewerScriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
+    if (-not $viewerScriptPath) { $viewerScriptPath = Join-Path $PSScriptRoot "serve-viewer.ps1" }
     if ($workerCount -gt 0) {
-        $viewerScriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Path }
-        if (-not $viewerScriptPath) { $viewerScriptPath = Join-Path $PSScriptRoot "serve-viewer.ps1" }
-
         for ($wIdx = 0; $wIdx -lt $workerCount; $wIdx++) {
             $rs = [runspacefactory]::CreateRunspace()
             $rs.Open()
@@ -1458,9 +1835,36 @@ if (-not $WorkerMode) {
             $workers += [pscustomobject]@{ Runspace = $rs; PowerShell = $ps; AsyncResult = $asyncResult }
         }
     }
+
+    # 미리 계산 런스페이스: 요청을 받지 않고(GetContext 미진입) 백그라운드에서 캐시만 채운 뒤 끝난다.
+    if ($env:SAMJIL_VIEWER_WARMUP -ne '0') {
+        $wRs = [runspacefactory]::CreateRunspace()
+        $wRs.Open()
+        $wRs.SessionStateProxy.SetVariable('ViewerSharedListener', $listener)
+        $wRs.SessionStateProxy.SetVariable('ViewerShared', $ViewerShared)
+
+        $wPs = [powershell]::Create()
+        $wPs.Runspace = $wRs
+        [void]$wPs.AddCommand($viewerScriptPath)
+        [void]$wPs.AddParameter('WarmupMode')
+        [void]$wPs.AddParameter('NoBrowser')
+        [void]$wPs.AddParameter('NoAgent')
+        if ($HandoffDir) { [void]$wPs.AddParameter('HandoffDir', $HandoffDir) }
+        if ($DataDir) { [void]$wPs.AddParameter('DataDir', $DataDir) }
+        if ($RuntimeDir) { [void]$wPs.AddParameter('RuntimeDir', $RuntimeDir) }
+        if ($WebDir) { [void]$wPs.AddParameter('WebDir', $WebDir) }
+        if ($ClaudeProjectsDir) { [void]$wPs.AddParameter('ClaudeProjectsDir', $ClaudeProjectsDir) }
+        if ($AgyAppDir) { [void]$wPs.AddParameter('AgyAppDir', $AgyAppDir) }
+        if ($Port) { [void]$wPs.AddParameter('Port', $Port) }
+
+        $wAsync = $wPs.BeginInvoke()
+        $workers += [pscustomobject]@{ Runspace = $wRs; PowerShell = $wPs; AsyncResult = $wAsync; IsWarmup = $true }
+    }
 } else {
     $listener = $ViewerSharedListener
     $watcherHealth = $ViewerShared['WatcherHealth']
+    $script:ClaudeLimitsEstimatesCache = $ViewerShared['ClaudeLimitsEstimatesCache']
+    $script:AgyTaskEstimatesCache = $ViewerShared['AgyTaskEstimatesCache']
     $prefix = "http://127.0.0.1:$Port/"
     $workers = @()
 }
@@ -1489,20 +1893,65 @@ $ViewerHandleRequest = {
                 if ($params["since"]) { [void][long]::TryParse([string]$params["since"], [ref]$qaSince) }
                 $limInfo = if (Get-Command Get-ViewerLimitsCached -ErrorAction SilentlyContinue) { Get-ViewerLimitsCached $RuntimeDir $AgyDbPath $ClaudeProjectsDir } else { @{ Stamp = ""; Json = "" } }
                 $qaJson = $null
-                # 처음 전부 받는 요청(since=0)은 데이터가 그대로면 지난번에 만든 응답을 그대로 준다(만드는 데 수 초 걸린다)
-                $qaStamp = if ($qaSince -eq 0) {
-                    $baseStamp = Get-ViewerDataStamp $AgyDbPath $DataDir
-                    if ($baseStamp) { "{0}|{1}" -f $baseStamp, $limInfo.Stamp } else { "" }
-                } else { "" }
-                if ($qaStamp -and $ViewerShared['QaRecordsCache'] -and $ViewerShared['QaRecordsCache'].Stamp -eq $qaStamp) {
-                    $qaJson = [string]$ViewerShared['QaRecordsCache'].Json
-                    $response.Headers.Add("X-Samjil-Cache", "hit")
+                $qaBusy = $false
+                if ($qaSince -eq 0) {
+                    # 처음 전부 받는 요청(since=0)은 tasks 도장만으로 캐시하고, 한도 JSON 은 응답 직전에 덧붙인다.
+                    $qaStamp = Get-ViewerDataStamp $AgyDbPath $DataDir
+                    $qaStale = $null
+                    if ($null -ne $ViewerShared) {
+                        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                        try {
+                            if ($ViewerShared['QaRecordsCache'] -and $null -ne $ViewerShared['QaRecordsCache'].Json) {
+                                $qaStale = [string]$ViewerShared['QaRecordsCache'].Json
+                            }
+                        } finally {
+                            [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                        }
+                    }
+                    $qaTryCache = {
+                        if ($qaStamp -and $null -ne $ViewerShared) {
+                            [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                            try {
+                                $c = $ViewerShared['QaRecordsCache']
+                                if ($c -and $c.Stamp -eq $qaStamp -and $null -ne $c.Json) {
+                                    return [string]$c.Json
+                                }
+                            } finally {
+                                [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                            }
+                        }
+                        return $null
+                    }
+                    $qaCompute = {
+                        return (Update-ViewerQaRecordsCacheNow $AgyDbPath $DataDir $limInfo.Json $ClaudeProjectsDir $qaStamp)
+                    }
+                    if ($limInfo -and $limInfo['Busy'] -and $null -eq $qaStale -and $null -eq (& $qaTryCache)) {
+                        $qaHeavy = @{ Value = $null; Kind = 'busy' }
+                    } else {
+                        $qaHeavy = Invoke-ViewerHeavy $qaTryCache $qaCompute $qaStale 'qa'
+                    }
+                    if ($qaHeavy.Kind -eq 'busy') {
+                        $qaBusy = $true
+                    } else {
+                        if ($qaHeavy.Kind -eq 'hit' -or $qaHeavy.Kind -eq 'stale') {
+                            $response.Headers.Add("X-Samjil-Cache", $qaHeavy.Kind)
+                        }
+                        $qaJson = $qaHeavy.Value
+                        if ($null -ne $qaJson -and $limInfo.Json) {
+                            $qaJson = Add-ViewerLimitsTail $qaJson $limInfo.Json
+                        }
+                    }
                 } else {
                     try { $qaJson = Get-ViewerQaRecordsJson $AgyDbPath $DataDir $qaSince $limInfo.Json $ClaudeProjectsDir } catch { try { $qaJson = Get-QaRecordsJson $AgyDbPath $qaSince } catch { $qaJson = $null } }
-                    if ($qaStamp -and $null -ne $qaJson) { $ViewerShared['QaRecordsCache'] = @{ Stamp = $qaStamp; Json = $qaJson } }
                 }
-                if ($null -eq $qaJson) {
+                if ($qaBusy) {
                     $response.StatusCode = 503
+                    $response.Headers.Add("Retry-After", "2")
+                    $response.Headers.Add("X-Samjil-Busy", "1")
+                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("다른 계산이 끝나면 다시 시도합니다")
+                    $response.ContentType = "text/plain; charset=utf-8"
+                } elseif ($null -eq $qaJson) {
+                    $response.StatusCode = 500
                     $bytes = [System.Text.Encoding]::UTF8.GetBytes("위임 기록 DB 를 읽지 못했습니다.")
                     $response.ContentType = "text/plain; charset=utf-8"
                 } else {
@@ -1582,31 +2031,110 @@ $ViewerHandleRequest = {
                 $response.Headers.Add("Cache-Control", "no-store")
                 $response.ContentLength64 = $bytes.Length
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
-            } elseif ($urlPath -eq "/api/qa/diagnostics/ack") {
-
-                $ackCode = 200
-                $ackPayload = $null
-                $ackMsg = ""
-                if ($request.HttpMethod -ne "POST") {
-                    $ackCode = 405
-                    $response.Headers.Add("Allow", "POST")
-                    $ackMsg = "Method Not Allowed"
-                } elseif ($request.Headers["X-Samjil-Viewer"] -ne "1") {
-                    $ackCode = 403
-                    $ackMsg = "Forbidden"
-                } else {
-                    $ackBody = ""
-                    try {
-                        $ackReader = New-Object System.IO.StreamReader($request.InputStream, (New-Object System.Text.UTF8Encoding($false)))
-                        $ackBody = $ackReader.ReadToEnd()
-                    } catch { $ackBody = "" }
-                    $ackReq = $null
-                    if ($ackBody.Length -gt 0 -and $ackBody.Length -le 262144) {
-                        try { $ackReq = $ackBody | ConvertFrom-Json } catch { $ackReq = $null }
+            } elseif ($urlPath -eq "/api/sub-chat/catalog") {
+                if (Test-ViewerMethodGuard $request $response "GET") {
+                    if (-not (Get-Command Get-SubChatModelCatalog -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "sub-chat 모듈을 불러오지 못했습니다." 503
+                    } else {
+                        $cat = Get-SubChatModelCatalog ""
+                        Send-ViewerJson $response (ConvertTo-Json -InputObject $cat -Depth 8 -Compress)
                     }
+                }
+            } elseif ($urlPath -eq "/api/sub-chat/list") {
+                if (Test-ViewerMethodGuard $request $response "GET") {
+                    if (-not (Get-Command Get-SubChatList -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "sub-chat 모듈을 불러오지 못했습니다." 503
+                    } else {
+                        $scDir = Get-SubChatDir $DataDir
+                        $scPayload = [ordered]@{
+                            dir    = $scDir
+                            latest = (Join-Path $scDir "latest.md")
+                            chats  = @(Get-SubChatList $DataDir $RuntimeDir $AgyDbPath)
+                        }
+                        Send-ViewerJson $response (ConvertTo-Json -InputObject $scPayload -Depth 6 -Compress)
+                    }
+                }
+            } elseif ($urlPath -eq "/api/sub-chat/get") {
+                if (Test-ViewerMethodGuard $request $response "GET") {
+                    if (-not (Get-Command Get-SubChatDetail -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "sub-chat 모듈을 불러오지 못했습니다." 503
+                    } else {
+                        $params = Get-Utf8QueryParams $request.Url
+                        $scDetail = Get-SubChatDetail $DataDir $RuntimeDir $AgyDbPath ([string]$params["id"])
+                        if ($null -eq $scDetail) {
+                            Send-ViewerText $response "Not Found" 404
+                        } else {
+                            Send-ViewerJson $response (ConvertTo-Json -InputObject $scDetail -Depth 10 -Compress)
+                        }
+                    }
+                }
+            } elseif ($urlPath -eq "/api/sub-chat/attachment") {
+                if (Test-ViewerMethodGuard $request $response "GET") {
+                    $params = Get-Utf8QueryParams $request.Url
+                    $attChat = [string]$params["chat"]
+                    $attFile = [string]$params["file"]
+                    $bRoot = if (Get-Command Resolve-SubChatBridgeRoot -ErrorAction SilentlyContinue) { Resolve-SubChatBridgeRoot } else { "C:\ProgramData\samjil\sub-bridge" }
+                    $attOk = (Get-Command Test-SubChatSafeId -ErrorAction SilentlyContinue) -and (Test-SubChatSafeId $attChat) -and ($attFile -match '^[A-Za-z0-9가-힣_.-]{1,120}$') -and (-not $attFile.Contains(".."))
+                    $attPath = if ($attOk) { Join-Path (Join-Path (Get-SubChatAttachmentRoot $bRoot) $attChat) $attFile } else { "" }
+                    if (-not $attPath -or -not (Test-Path -LiteralPath $attPath -PathType Leaf)) {
+                        Send-ViewerText $response "Not Found" 404
+                    } else {
+                        $response.ContentType = Get-ContentType $attPath
+                        $response.Headers.Add("Cache-Control", "private, max-age=3600")
+                        $bytes = [System.IO.File]::ReadAllBytes($attPath)
+                        $response.ContentLength64 = $bytes.Length
+                        $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                    }
+                }
+            } elseif ($urlPath -in @("/api/sub-chat/send", "/api/sub-chat/cancel", "/api/sub-chat/rename", "/api/sub-chat/archive", "/api/sub-chat/delete")) {
+                if (Test-ViewerMethodGuard $request $response "POST" -RequireCsrf) {
+                    if (-not (Get-Command Start-SubChatTurn -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "sub-chat 모듈을 불러오지 못했습니다." 503 -NoCache
+                    } else {
+                        $scReq = Read-ViewerJsonBody $request 16777216
+                        if ($null -eq $scReq) {
+                            Send-ViewerText $response "Invalid JSON" 400 -NoCache
+                        } else {
+                            try {
+                                $bRoot = Resolve-SubChatBridgeRoot
+                                $scCode = 200; $scOutObj = $null; $scErrMsg = ""
+                                if ($urlPath -eq "/api/sub-chat/send") {
+                                    $pMap = @{}
+                                    foreach ($k in @("chat_id", "prompt", "account", "model", "cwd", "attachments")) {
+                                        if ($scReq.PSObject.Properties[$k]) { $pMap[$k] = $scReq.$k }
+                                    }
+                                    $scOutObj = Start-SubChatTurn -DataDir $DataDir -RuntimeDir $RuntimeDir -ConfigDir "" -BridgeRoot $bRoot -Params $pMap
+                                } elseif ($urlPath -eq "/api/sub-chat/cancel") {
+                                    $cidC = [string](Get-SubChatProp $scReq 'chat_id' '')
+                                    $tidC = [string](Get-SubChatProp $scReq 'task_id' '')
+                                    $scOutObj = @{ ok = [bool](Stop-SubChatTurn $DataDir $RuntimeDir $cidC $tidC) }
+                                } elseif ($urlPath -eq "/api/sub-chat/rename") {
+                                    $okR = Rename-SubChat $DataDir ([string](Get-SubChatProp $scReq 'chat_id' '')) ([string](Get-SubChatProp $scReq 'title' ''))
+                                    if (-not $okR) { $scCode = 400; $scErrMsg = "이름 변경 실패" } else { $scOutObj = @{ ok = $true } }
+                                } elseif ($urlPath -eq "/api/sub-chat/archive") {
+                                    $arcA = [bool](Get-SubChatProp $scReq 'archived' $true)
+                                    $okA = Set-SubChatArchived $DataDir ([string](Get-SubChatProp $scReq 'chat_id' '')) $arcA
+                                    if (-not $okA) { $scCode = 400; $scErrMsg = "보관 상태 변경 실패" } else { $scOutObj = @{ ok = $true; archived = $arcA } }
+                                } elseif ($urlPath -eq "/api/sub-chat/delete") {
+                                    $okD = Remove-SubChat $DataDir ([string](Get-SubChatProp $scReq 'chat_id' '')) $bRoot
+                                    if (-not $okD) { $scCode = 404; $scErrMsg = "대화를 찾을 수 없습니다." } else { $scOutObj = @{ ok = $true } }
+                                }
+                                if ($scCode -eq 200 -and $null -ne $scOutObj) {
+                                    Send-ViewerJson $response (ConvertTo-Json -InputObject $scOutObj -Depth 10 -Compress)
+                                } else {
+                                    Send-ViewerText $response $scErrMsg $scCode -NoCache
+                                }
+                            } catch {
+                                Send-ViewerText $response $_.Exception.Message 400 -NoCache
+                            }
+                        }
+                    }
+                }
+            } elseif ($urlPath -eq "/api/qa/diagnostics/ack") {
+                if (Test-ViewerMethodGuard $request $response "POST" -RequireCsrf) {
+                    $ackReq = Read-ViewerJsonBody $request 262144
                     if ($null -eq $ackReq) {
-                        $ackCode = 400
-                        $ackMsg = "Invalid JSON"
+                        Send-ViewerText $response "Invalid JSON" 400
                     } else {
                         $hasCatProp = ($ackReq.PSObject.Properties['category'] -and $null -ne $ackReq.category)
                         $ackCat = if ($hasCatProp) { [string]$ackReq.category } else { "" }
@@ -1616,16 +2144,13 @@ $ViewerHandleRequest = {
                         } else { @() }
 
                         if ($hasCatProp -and $ackCat -ne "" -and $ackCat -cnotmatch '^[a-z_]{1,40}$') {
-                            $ackCode = 400
-                            $ackMsg = "Invalid category"
+                            Send-ViewerText $response "Invalid category" 400
                         } elseif ((-not $ackCat) -and ($ackTaskIds.Count -eq 0)) {
-                            $ackCode = 400
-                            $ackMsg = "category or task_ids required"
+                            Send-ViewerText $response "category or task_ids required" 400
                         } else {
                             $ackStatusRaw = if ($ackReq.PSObject.Properties['status'] -and $null -ne $ackReq.status) { ([string]$ackReq.status).Trim().ToLowerInvariant() } else { "resolved" }
                             if ($ackStatusRaw -notin @('resolved', 'failed', 'open')) {
-                                $ackCode = 400
-                                $ackMsg = "Invalid status"
+                                Send-ViewerText $response "Invalid status" 400
                             } else {
                                 $ackNote = if ($ackReq.PSObject.Properties['note'] -and $null -ne $ackReq.note) { ([string]$ackReq.note).Trim() } else { "" }
                                 if ([string]::IsNullOrWhiteSpace($ackNote)) {
@@ -1639,22 +2164,11 @@ $ViewerHandleRequest = {
                                     if ($ackTaskIds.Count -gt 0) { $ackParams['TaskId'] = @($ackTaskIds) }
                                     try { $ackChanged = [int](Set-AgyFailureAck @ackParams) } catch { $ackChanged = 0 }
                                 }
-                                $ackPayload = [ordered]@{ changed = $ackChanged; status = $ackStatusRaw }
+                                Send-ViewerJson $response ([ordered]@{ changed = $ackChanged; status = $ackStatusRaw } | ConvertTo-Json -Compress)
                             }
                         }
                     }
                 }
-                $response.StatusCode = $ackCode
-                if ($null -ne $ackPayload) {
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($ackPayload | ConvertTo-Json -Compress))
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.Headers.Add("Cache-Control", "no-store")
-                } else {
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($ackMsg)
-                    $response.ContentType = "text/plain; charset=utf-8"
-                }
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
             } elseif ($urlPath -eq "/api/qa/source") {
 
                 # 길어서 잘린 기록의 원본 파일(질문 = tasks\processed 의 지시파일, 답변 = tasks\outbox 의 응답 파일)을 그대로 내려 준다.
@@ -1710,7 +2224,7 @@ $ViewerHandleRequest = {
                 $pendingList = @()
                 if (Test-Path -LiteralPath $inboxDir -PathType Container) {
                     $inboxFiles = @(Get-ChildItem -LiteralPath $inboxDir -File -ErrorAction SilentlyContinue |
-                        Where-Object { $_.Extension -match '^\.(md|txt)$' } |
+                        Where-Object { $_.Extension -match '^\.(md|txt)$' -and $_.BaseName -notlike 'subchat_*' } |
                         Sort-Object CreationTime)
 
                     foreach ($f in $inboxFiles) {
@@ -1739,6 +2253,9 @@ $ViewerHandleRequest = {
                                 }
                                 if ($trimmed -match '^@model:\s*(.*)$') {
                                     $modelVal = $Matches[1].Trim()
+                                    continue
+                                }
+                                if ($trimmed -match '^@(cmd|mode|raw|upgrade|account|reason):') {
                                     continue
                                 }
                                 $bodyStartIdx = $i
@@ -2032,44 +2549,20 @@ $ViewerHandleRequest = {
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
 
             } elseif ($urlPath -eq "/api/watcher/start") {
-
-                # 워처를 켜는 동작이라 POST + 전용 헤더만 받습니다. 다른 웹 페이지가 이 주소로 보내는
-                # 단순 요청(전용 헤더를 붙일 수 없음)은 거절됩니다.
-                if ($request.HttpMethod -ne "POST") {
-                    $response.StatusCode = 405
-                    $response.Headers.Add("Allow", "POST")
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Method Not Allowed")
-                } elseif ($request.Headers["X-Samjil-Viewer"] -ne "1") {
-                    $response.StatusCode = 403
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Forbidden")
-                } else {
+                # 워처를 켜는 동작이라 POST + 전용 헤더만 받습니다.
+                if (Test-ViewerMethodGuard $request $response "POST" -RequireCsrf) {
                     $startRes = Invoke-WatcherStartRequest $watcherHealth
                     Write-Host ("[{0}] 화면에서 워처 켜기 요청: {1}" -f (Get-Date -Format 'HH:mm:ss'), $startRes.Result) -ForegroundColor Yellow
-                    $json = ([PSCustomObject]@{ result = $startRes.Result; message = $startRes.Message }) | ConvertTo-Json -Depth 3
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.Headers.Add("Cache-Control", "no-store")
+                    Send-ViewerJson $response (([PSCustomObject]@{ result = $startRes.Result; message = $startRes.Message }) | ConvertTo-Json -Depth 3)
                 }
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
             } elseif ($urlPath -eq "/api/update/start") {
-
                 # 업데이트 실행 요청: POST + 전용 헤더만 받습니다(요청 본문·URL 매개변수는 사용하지 않음).
-                if ($request.HttpMethod -ne "POST") {
-                    $response.StatusCode = 405
-                    $response.Headers.Add("Allow", "POST")
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Method Not Allowed")
-                } elseif ($request.Headers["X-Samjil-Viewer"] -ne "1") {
-                    $response.StatusCode = 403
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Forbidden")
-                } else {
+                if (Test-ViewerMethodGuard $request $response "POST" -RequireCsrf) {
                     $uResult = "error"
                     $uMsg = ""
                     $hasNotice = [bool](Get-Command Get-SamjilUpdateNotice -ErrorAction SilentlyContinue)
                     $hasStart  = [bool](Get-Command Start-SamjilUpdate -ErrorAction SilentlyContinue)
                     if (-not $hasNotice -or -not $hasStart) {
-                        $uResult = "error"
                         $uMsg = "업데이트 도우미 함수를 찾을 수 없습니다."
                     } else {
                         $curRun = $null
@@ -2101,24 +2594,17 @@ $ViewerHandleRequest = {
                                         $uResult = "running"
                                         $uMsg = if ($sr -and $sr.Message) { [string]$sr.Message } elseif ($runAfter -and $runAfter.Message) { [string]$runAfter.Message } else { "이미 업데이트가 진행 중입니다." }
                                     } else {
-                                        $uResult = "error"
                                         $uMsg = if ($sr -and $sr.Message) { [string]$sr.Message } else { "업데이트를 시작하지 못했습니다." }
                                     }
                                 }
                             } catch {
-                                $uResult = "error"
                                 $uMsg = "업데이트 시작 오류: " + $_.Exception.Message
                             }
                         }
                     }
                     Write-Host ("[{0}] 화면에서 업데이트 요청: {1}" -f (Get-Date -Format 'HH:mm:ss'), $uResult) -ForegroundColor Yellow
-                    $json = ([PSCustomObject]@{ result = $uResult; message = $uMsg }) | ConvertTo-Json -Depth 3
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.Headers.Add("Cache-Control", "no-store")
+                    Send-ViewerJson $response (([PSCustomObject]@{ result = $uResult; message = $uMsg }) | ConvertTo-Json -Depth 3)
                 }
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
 
             } elseif ($urlPath -eq "/api/delegate/process") {
 
@@ -2596,7 +3082,6 @@ $ViewerHandleRequest = {
                     }
 
                     $taskLinks = if ($linkInfo -and $linkInfo.Tasks) { $linkInfo.Tasks } else { @{} }
-                    $handoffLinks = if ($linkInfo -and $linkInfo.Msgs) { $linkInfo.Msgs } else { @{} }
                     $updated = if ($linkInfo -and $linkInfo.Updated) { [string]$linkInfo.Updated } else { "" }
 
                     $agTree = $null
@@ -2656,6 +3141,7 @@ $ViewerHandleRequest = {
                 $params = Get-Utf8QueryParams $request.Url
                 $usDays = 7
                 if ($params["days"]) { [void][int]::TryParse([string]$params["days"], [ref]$usDays) }
+                if (@(7, 30, 90) -notcontains $usDays) { $usDays = 7 }
                 $usRowLimit = 200
                 if ($params["limit"]) {
                     $parsedLimit = 0
@@ -2663,8 +3149,11 @@ $ViewerHandleRequest = {
                         $usRowLimit = [Math]::Min(1000, [Math]::Max(50, $parsedLimit))
                     }
                 }
+                $usClient = if ($params["client"]) { ([string]$params["client"]).Trim().ToLowerInvariant() } else { "" }
+                if (@("", "claude", "agy", "claude_direct", "agy_direct", "agy_delegate") -notcontains $usClient) { $usClient = "" }
                 $usAgyBrain = if ($AgyAppDir) { Join-Path $AgyAppDir "brain" } else { "" }
                 $usJson = $null
+                $usBusy = $false
                 if ($usageStatsLib -and (Get-Command Get-AgyUsageStatsJson -ErrorAction SilentlyContinue)) {
                     $usCollecting = $false
                     try { $usCollecting = Test-AgyUsageCollecting $AgyDbPath } catch {}
@@ -2698,33 +3187,71 @@ $ViewerHandleRequest = {
                     } catch { } finally {
                         [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
                     }
-                    # 수집이 끝나 있고 갱신 시각·한도 이력이 그대로면 지난번에 만든 응답을 그대로 준다(90일치는 만드는 데 몇 초 걸린다)
+                    # days|rowLimit|client 별 캐시에서 지난 응답을 찾는다.
                     $usRuntime = if ($RuntimeDir) { $RuntimeDir } else { Join-Path (Split-Path $DataDir -Parent) "runtime" }
-                    $usStamp = ""
-                    if (-not $usCollecting -and (Test-Path -LiteralPath $AgyDbPath)) {
+                    $usCacheKey = "{0}|{1}|{2}" -f $usDays, $usRowLimit, $usClient
+                    $usCacheMap = $ViewerShared['UsageStatsCache']
+                    $usPrevEntry = $null
+                    if ($null -ne $usCacheMap) {
+                        [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
                         try {
-                            $usQuotaSt = if (Get-Command Get-AgyTaskQuotaStamp -ErrorAction SilentlyContinue) { Get-AgyTaskQuotaStamp $AgyDbPath } else { "" }
-                            $usHistSt = if (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue) { Get-UsageHistoryStamp $usRuntime } else { "" }
-                            $usLimFile = if ($usRuntime) { Join-Path $usRuntime "claude-limits.json" } else { "" }
-                            $usLimSt = if ($usLimFile -and (Test-Path -LiteralPath $usLimFile -PathType Leaf)) {
-                                $fiLim = Get-Item -LiteralPath $usLimFile -ErrorAction SilentlyContinue
-                                if ($fiLim) { "{0}|{1}" -f [long]$fiLim.Length, [long]$fiLim.LastWriteTimeUtc.Ticks } else { "" }
-                            } else { "" }
-                            $usDb = Open-AgyDb $AgyDbPath
-                            try { $usStamp = "{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f $usDays, $usRowLimit, (Get-AgyMeta $usDb 'usage_updated_at'), (Get-Date).ToString("yyyy-MM-dd HH"), $usQuotaSt, $usHistSt, $usLimSt } finally { $usDb.Dispose() }
-                        } catch { $usStamp = "" }
+                            if ($usCacheMap.ContainsKey($usCacheKey)) { $usPrevEntry = $usCacheMap[$usCacheKey] }
+                        } finally {
+                            [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                        }
                     }
-                    $usCache = $ViewerShared['UsageStatsCache']
-                    if ($usStamp -and $usCache -and $usCache.Stamp -eq $usStamp) {
-                        $usJson = [string]$usCache.Json
-                        $response.Headers.Add("X-Samjil-Cache", "hit")
+                    if ($usCollecting -and $null -ne $usPrevEntry -and $null -ne $usPrevEntry.Json) {
+                        $usJson = Set-UsageStatsCollectingTrue ([string]$usPrevEntry.Json)
+                        $response.Headers.Add("X-Samjil-Cache", "stale")
                     } else {
-                        try { $usJson = Get-AgyUsageStatsJson $AgyDbPath $usDays $usCollecting $usRowLimit $usRuntime ([string]$ClaudeProjectsDir) } catch { $usJson = $null }
-                        if ($usStamp -and $null -ne $usJson) { $ViewerShared['UsageStatsCache'] = @{ Stamp = $usStamp; Json = $usJson } }
+                        # 수집이 끝나 있고 갱신 시각·한도 이력이 그대로면 지난번에 만든 응답을 그대로 준다(90일치는 만드는 데 몇 초 걸린다)
+                        $usStamp = if (-not $usCollecting) { Get-ViewerUsageStatsStamp $usDays $usRowLimit $usClient $usRuntime } else { "" }
+                        $usStale = if ($null -ne $usPrevEntry -and $null -ne $usPrevEntry.Json) { [string]$usPrevEntry.Json } else { $null }
+                        $usTryCache = {
+                            if ($usStamp -and $null -ne $usCacheMap) {
+                                [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                                try {
+                                    if ($usCacheMap.ContainsKey($usCacheKey)) {
+                                        $e = $usCacheMap[$usCacheKey]
+                                        if ($e -and $e.Stamp -eq $usStamp -and $null -ne $e.Json) {
+                                            return [string]$e.Json
+                                        }
+                                    }
+                                } finally {
+                                    [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                                }
+                            }
+                            return $null
+                        }
+                        $usCompute = {
+                            $built = $null
+                            try { $built = Get-AgyUsageStatsJson $AgyDbPath $usDays $usCollecting $usRowLimit $usRuntime ([string]$ClaudeProjectsDir) -Client $usClient } catch { $built = $null }
+                            # 수집 중이라 도장이 비어 있어도 저장해 둔다: 도장이 빈 항목은 hit 은 안 되지만 다음 요청의 stale 응답으로 쓰인다.
+                            if ($null -ne $built -and $null -ne $usCacheMap) {
+                                [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                                try { $usCacheMap[$usCacheKey] = @{ Stamp = $usStamp; Json = $built } } finally { [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot) }
+                            }
+                            return $built
+                        }
+                        $usHeavy = Invoke-ViewerHeavy $usTryCache $usCompute $usStale 'usage'
+                        if ($usHeavy.Kind -eq 'busy') {
+                            $usBusy = $true
+                        } else {
+                            if ($usHeavy.Kind -eq 'hit' -or $usHeavy.Kind -eq 'stale') {
+                                $response.Headers.Add("X-Samjil-Cache", $usHeavy.Kind)
+                            }
+                            $usJson = $usHeavy.Value
+                        }
                     }
                 }
-                if ($null -eq $usJson) {
+                if ($usBusy) {
                     $response.StatusCode = 503
+                    $response.Headers.Add("Retry-After", "2")
+                    $response.Headers.Add("X-Samjil-Busy", "1")
+                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("다른 계산이 끝나면 다시 시도합니다")
+                    $response.ContentType = "text/plain; charset=utf-8"
+                } elseif ($null -eq $usJson) {
+                    $response.StatusCode = 500
                     $bytes = [System.Text.Encoding]::UTF8.GetBytes("실측 통계를 읽지 못했습니다.")
                     $response.ContentType = "text/plain; charset=utf-8"
                 } else {
@@ -2736,168 +3263,93 @@ $ViewerHandleRequest = {
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
 
             } elseif ($urlPath -eq "/api/quotas") {
-
-                if ($request.HttpMethod -ne "GET") {
-                    $response.StatusCode = 405
-                    $response.Headers.Add("Allow", "GET")
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Method Not Allowed")
-                    $response.ContentType = "text/plain; charset=utf-8"
-                } elseif (-not (Get-Command Get-AgyAccountQuotasSnapshot -ErrorAction SilentlyContinue)) {
-                    $response.StatusCode = 503
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("계정 한도 모듈을 불러오지 못했습니다.")
-                    $response.ContentType = "text/plain; charset=utf-8"
-                } else {
-                    if ($env:SAMJIL_DISABLE_QUOTA_REFRESH -ne '1' -and (Get-Command Request-AgyAccountQuotasRefresh -ErrorAction SilentlyContinue)) {
-                        try {
-                            [void](Request-AgyAccountQuotasRefresh -RuntimeDir $RuntimeDir -SharedState $ViewerShared['AccountQuotaState'])
-                        } catch {}
+                if (Test-ViewerMethodGuard $request $response "GET") {
+                    if (-not (Get-Command Get-AgyAccountQuotasSnapshot -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "계정 한도 모듈을 불러오지 못했습니다." 503
+                    } else {
+                        if ($env:SAMJIL_DISABLE_QUOTA_REFRESH -ne '1' -and (Get-Command Request-AgyAccountQuotasRefresh -ErrorAction SilentlyContinue)) {
+                            try { [void](Request-AgyAccountQuotasRefresh -RuntimeDir $RuntimeDir -SharedState $ViewerShared['AccountQuotaState']) } catch {}
+                        }
+                        $qSnap = Get-AgyAccountQuotasSnapshot -RuntimeDir $RuntimeDir -DbPath $AgyDbPath -SharedState $ViewerShared['AccountQuotaState']
+                        Send-ViewerJson $response (ConvertTo-Json -InputObject $qSnap -Depth 8 -Compress)
                     }
-                    $qSnap = Get-AgyAccountQuotasSnapshot -RuntimeDir $RuntimeDir -DbPath $AgyDbPath -SharedState $ViewerShared['AccountQuotaState']
-                    $json = ConvertTo-Json -InputObject $qSnap -Depth 8 -Compress
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.Headers.Add("Cache-Control", "no-store")
                 }
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
             } elseif ($urlPath -eq "/api/quotas/refresh") {
-
-                if ($request.HttpMethod -ne "POST") {
-                    $response.StatusCode = 405
-                    $response.Headers.Add("Allow", "POST")
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Method Not Allowed")
-                    $response.ContentType = "text/plain; charset=utf-8"
-                } elseif ($request.Headers["X-Samjil-Viewer"] -ne "1") {
-                    $response.StatusCode = 403
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("Forbidden")
-                    $response.ContentType = "text/plain; charset=utf-8"
-                } elseif (-not (Get-Command Get-AgyAccountQuotasSnapshot -ErrorAction SilentlyContinue)) {
-                    $response.StatusCode = 503
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes("계정 한도 모듈을 불러오지 못했습니다.")
-                    $response.ContentType = "text/plain; charset=utf-8"
-                } else {
-                    if (Get-Command Request-AgyAccountQuotasRefresh -ErrorAction SilentlyContinue) {
-                        try {
-                            $reqRes = Request-AgyAccountQuotasRefresh -RuntimeDir $RuntimeDir -SharedState $ViewerShared['AccountQuotaState'] -Force
-                        } catch {}
+                if (Test-ViewerMethodGuard $request $response "POST" -RequireCsrf) {
+                    if (-not (Get-Command Get-AgyAccountQuotasSnapshot -ErrorAction SilentlyContinue)) {
+                        Send-ViewerText $response "계정 한도 모듈을 불러오지 못했습니다." 503
+                    } else {
+                        if (Get-Command Request-AgyAccountQuotasRefresh -ErrorAction SilentlyContinue) {
+                            try { [void](Request-AgyAccountQuotasRefresh -RuntimeDir $RuntimeDir -SharedState $ViewerShared['AccountQuotaState'] -Force) } catch {}
+                        }
+                        $qSnap = Get-AgyAccountQuotasSnapshot -RuntimeDir $RuntimeDir -DbPath $AgyDbPath -SharedState $ViewerShared['AccountQuotaState']
+                        Send-ViewerJson $response (ConvertTo-Json -InputObject $qSnap -Depth 8 -Compress)
                     }
-                    $qSnap = Get-AgyAccountQuotasSnapshot -RuntimeDir $RuntimeDir -DbPath $AgyDbPath -SharedState $ViewerShared['AccountQuotaState']
-                    $json = ConvertTo-Json -InputObject $qSnap -Depth 8 -Compress
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.Headers.Add("Cache-Control", "no-store")
                 }
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
+            } elseif ($env:SAMJIL_VIEWER_TEST -eq "1" -and $urlPath -eq "/api/_test/state") {
+                # 시험 전용 상태 조회 (warmup 완료 · 관문 점유 · 종류별 대기자 수)
+                $gateFree = $true
+                $warmupDone = $false
+                $waitCopy = [ordered]@{}
+                if ($null -ne $ViewerShared) {
+                    if ($null -ne $ViewerShared['HeavyGate']) {
+                        $gateFree = ($ViewerShared['HeavyGate'].CurrentCount -gt 0)
+                    }
+                    $warmupDone = [bool]$ViewerShared['WarmupDone']
+                    [System.Threading.Monitor]::Enter($ViewerShared.SyncRoot)
+                    try {
+                        $wm = $ViewerShared['HeavyWaiters']
+                        if ($null -ne $wm -and ($wm -is [System.Collections.IDictionary])) {
+                            foreach ($wk in $wm.Keys) { $waitCopy[[string]$wk] = [int]$wm[$wk] }
+                        }
+                    } finally {
+                        [System.Threading.Monitor]::Exit($ViewerShared.SyncRoot)
+                    }
+                }
+                $stObj = [ordered]@{ warmupDone = $warmupDone; heavyHeld = (-not $gateFree); heavyWaiters = $waitCopy }
+                Send-ViewerJson $response (ConvertTo-Json -InputObject $stObj -Depth 4 -Compress)
             } elseif ($env:SAMJIL_VIEWER_TEST -eq "1" -and $urlPath -eq "/api/_test/sleep") {
-
                 # 시험용 느린 요청 (동시성 시험 전용)
                 $params = Get-Utf8QueryParams $request.Url
                 $sleepMs = 0
                 if ($params["ms"]) { [void][int]::TryParse([string]$params["ms"], [ref]$sleepMs) }
-                if ($sleepMs -lt 0) { $sleepMs = 0 }
-                if ($sleepMs -gt 5000) { $sleepMs = 5000 }
+                $sleepMs = [Math]::Min(5000, [Math]::Max(0, $sleepMs))
                 if ($sleepMs -gt 0) { Start-Sleep -Milliseconds $sleepMs }
-
-                $json = "{`"slept`":$sleepMs}"
-                $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                $response.ContentType = "application/json; charset=utf-8"
-                $response.Headers.Add("Cache-Control", "no-store")
-                $response.ContentLength64 = $bytes.Length
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
+                Send-ViewerJson $response "{`"slept`":$sleepMs}"
             } else {
-
                 $filePath = Resolve-SafePath $urlPath
-
-
-
                 if (-not $filePath -or -not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
-
                     if (-not $urlPath.StartsWith("/data/") -and -not [System.IO.Path]::HasExtension($urlPath)) {
-
                         $filePath = Join-Path $RouteMap["/"] "index.html"
-
                     }
-
                 }
-
-
-
                 if (-not $filePath -or -not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
-
-                    $response.StatusCode = 404
-
-                    $body = [System.Text.Encoding]::UTF8.GetBytes("404 Not Found: $urlPath")
-
-                    $response.ContentType = "text/plain; charset=utf-8"
-
-                    $response.ContentLength64 = $body.Length
-
-                    $response.OutputStream.Write($body, 0, $body.Length)
-
+                    Send-ViewerText $response "404 Not Found: $urlPath" 404
                 } else {
-
                     $bytes = [System.IO.File]::ReadAllBytes($filePath)
-
                     $response.ContentType = Get-ContentType $filePath
-
                     $response.ContentLength64 = $bytes.Length
-
                     $response.Headers.Add("Cache-Control", "no-store")
-
                     $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
                 }
-
             }
-
-
-
         } catch {
-
-            try {
-
-                $response.StatusCode = 500
-
-                $bytes = [System.Text.Encoding]::UTF8.GetBytes("500 Server Error: $($_.Exception.Message)")
-
-                $response.ContentType = "text/plain; charset=utf-8"
-
-                $response.ContentLength64 = $bytes.Length
-
-                $response.OutputStream.Write($bytes, 0, $bytes.Length)
-
-            } catch {}
-
+            try { Send-ViewerText $response "500 Server Error: $($_.Exception.Message)" 500 } catch {}
         } finally {
-
             try { $response.OutputStream.Close() } catch {}
-
         }
-
     }
 
 try {
-
-    if ($WorkerMode) {
-
+    if ($WarmupMode) {
+        Invoke-ViewerWarmup
+    } elseif ($WorkerMode) {
         while ($listener.IsListening) {
             $context = $null
-            try {
-                $context = $listener.GetContext()
-            } catch {
-                break
-            }
-            if ($context) {
-                . $ViewerHandleRequest
-            }
+            try { $context = $listener.GetContext() } catch { break }
+            if ($context) { . $ViewerHandleRequest }
         }
-
     } else {
-
         $pendingContext = $null
         $waitTickMs = 1000
         if ($env:SAMJIL_TEST_WATCHER_CHECK_MS -match '^\d+$' -and [int]$env:SAMJIL_TEST_WATCHER_CHECK_MS -gt 0) {
@@ -2905,65 +3357,52 @@ try {
         }
 
         while ($listener.IsListening) {
-
             # 워처 주기 점검. 점검 시각이 아니면 바로 돌아옵니다(점검 자체가 예외를 내도 서버는 계속 돕니다).
             if ($watcherHealth) {
                 try {
                     $tickResult = Invoke-WatcherHealthTick $watcherHealth
                     if ($tickResult -eq 'restart') {
-                        Write-Host ("[{0}] agy 워처가 꺼져 있어 자동으로 다시 켭니다 (창 없이 실행, 20초 뒤 재확인)." -f (Get-Date -Format 'HH:mm:ss')) -ForegroundColor Yellow
+                        Write-Host ("[{0}] Agy 워처가 꺼져 있어 자동으로 다시 켭니다 (창 없이 실행, 20초 뒤 재확인)." -f (Get-Date -Format 'HH:mm:ss')) -ForegroundColor Yellow
                     } elseif ($tickResult -like 'launch-failed*') {
-                        Write-Host ("[{0}] agy 워처 자동 재시작 실패: {1}" -f (Get-Date -Format 'HH:mm:ss'), $tickResult) -ForegroundColor Red
+                        Write-Host ("[{0}] Agy 워처 자동 재시작 실패: {1}" -f (Get-Date -Format 'HH:mm:ss'), $tickResult) -ForegroundColor Red
                     }
                 } catch {}
             }
 
             $context = $null
-
             try {
-
                 # 요청이 없어도 1초마다 깨어나 위 점검을 챙깁니다(GetContext 는 요청이 올 때까지 막혀서 쓸 수 없음).
                 if ($null -eq $pendingContext) { $pendingContext = $listener.GetContextAsync() }
-
                 if (-not $pendingContext.Wait($waitTickMs)) { continue }
-
                 $context = $pendingContext.GetAwaiter().GetResult()
-
                 $pendingContext = $null
-
             } catch {
-
                 break
-
             }
 
-            if ($context) {
-                . $ViewerHandleRequest
-            }
-
+            if ($context) { . $ViewerHandleRequest }
         }
-
     }
-
 } finally {
-
-    if (-not $WorkerMode) {
-
+    if (-not $WorkerMode -and -not $WarmupMode) {
         if ($listener) {
             try { $listener.Stop() } catch {}
             try { $listener.Close() } catch {}
         }
-
         foreach ($w in $workers) {
-            try { $w.PowerShell.Stop() } catch {}
+            if ($w.PSObject.Properties['IsWarmup'] -and $w.IsWarmup -and $w.AsyncResult -and $w.AsyncResult.IsCompleted) {
+                try { [void]$w.PowerShell.EndInvoke($w.AsyncResult) } catch {}
+            } else {
+                try { $w.PowerShell.Stop() } catch {}
+            }
             try { $w.PowerShell.Dispose() } catch {}
             try { $w.Runspace.Close() } catch {}
             try { $w.Runspace.Dispose() } catch {}
         }
-
+        if ($ViewerShared -and $ViewerShared['HeavyGate']) {
+            try { $ViewerShared['HeavyGate'].Dispose() } catch {}
+        }
         Write-Host "`n웹 뷰어 서버를 종료했습니다."
-
     }
-
 }
 

@@ -91,7 +91,7 @@ function Read-ClaudeLimitsFile([string]$LimitsFile) {
 }
 
 # ~/.claude/projects/**/*.jsonl (subagents\*.jsonl 포함) 에서 assistant 메시지별(message.id 중복 제거) 모델 · 토큰 내역을 증분 수집한다.
-# 캐시 v2 도 경로·이메일·본문 없이 해시 키 · 오프셋 · 메시지 ID · epoch · 모델명 · 토큰 4종만 저장한다.
+# 캐시 v3 도 경로·이메일·본문 없이 해시 키 · 오프셋 · 메시지 ID · epoch · 모델명 · 토큰(i/cc/c1/cr/o)만 저장한다.
 function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, [datetime]$OldestUtc = [datetime]::MinValue, [datetime]$NowUtc = [datetime]::MinValue) {
     $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
     if (-not $ProjectsDir -or -not (Test-Path -LiteralPath $ProjectsDir -PathType Container)) { return @() }
@@ -117,7 +117,7 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
             try { $cRaw = $srC.ReadToEnd().TrimStart([char]0xFEFF) } finally { $srC.Dispose() }
             if ($cRaw.Trim()) {
                 $cObj = $js.DeserializeObject($cRaw)
-                if (($cObj -is [System.Collections.IDictionary]) -and ([int]$cObj["version"] -eq 2) -and ($cObj["files"] -is [System.Collections.IDictionary])) {
+                if (($cObj -is [System.Collections.IDictionary]) -and ([int]$cObj["version"] -eq 3) -and ($cObj["files"] -is [System.Collections.IDictionary])) {
                     foreach ($fk in $cObj["files"].Keys) {
                         $fe = $cObj["files"][$fk]
                         if (-not ($fe -is [System.Collections.IDictionary])) { continue }
@@ -133,6 +133,7 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
                                             m  = [string]$mv["m"]
                                             i  = [long]$mv["i"]
                                             cc = [long]$mv["cc"]
+                                            c1 = [long]$mv["c1"]
                                             cr = [long]$mv["cr"]
                                             o  = [long]$mv["o"]
                                         }
@@ -229,9 +230,13 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
 
                             $inT = & $toLong $usage["input_tokens"]
                             $ccT = & $toLong $usage["cache_creation_input_tokens"]
-                            if ($ccT -eq 0 -and ($usage["cache_creation"] -is [System.Collections.IDictionary])) {
+                            $c1T = 0L
+                            if ($usage["cache_creation"] -is [System.Collections.IDictionary]) {
                                 $ccd = $usage["cache_creation"]
-                                $ccT = (& $toLong $ccd["ephemeral_5m_input_tokens"]) + (& $toLong $ccd["ephemeral_1h_input_tokens"])
+                                $c1T = & $toLong $ccd["ephemeral_1h_input_tokens"]
+                                if ($ccT -eq 0) {
+                                    $ccT = (& $toLong $ccd["ephemeral_5m_input_tokens"]) + $c1T
+                                }
                             }
                             $crT = & $toLong $usage["cache_read_input_tokens"]
                             $outT = & $toLong $usage["output_tokens"]
@@ -242,12 +247,13 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
                                 $prev = $entry.msgs[$mid]
                                 if ($inT -gt $prev.i) { $prev.i = $inT }
                                 if ($ccT -gt $prev.cc) { $prev.cc = $ccT }
+                                if ($c1T -gt $prev.c1) { $prev.c1 = $c1T }
                                 if ($crT -gt $prev.cr) { $prev.cr = $crT }
                                 if ($outT -gt $prev.o) { $prev.o = $outT }
                                 if ($tsEpoch -gt $prev.ts) { $prev.ts = $tsEpoch }
                                 if ($model -and -not $prev.m) { $prev.m = $model }
                             } else {
-                                $entry.msgs[$mid] = @{ ts = $tsEpoch; m = $model; i = $inT; cc = $ccT; cr = $crT; o = $outT }
+                                $entry.msgs[$mid] = @{ ts = $tsEpoch; m = $model; i = $inT; cc = $ccT; c1 = $c1T; cr = $crT; o = $outT }
                             }
                         }
                         $entry.offset = $newOffset
@@ -277,7 +283,7 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
     foreach ($dk in $deadKeys) { $cacheFiles.Remove($dk); $dirty = $true }
 
     if ($dirty -and $CacheFile) {
-        $payload = @{ version = 2; files = $cacheFiles }
+        $payload = @{ version = 3; files = $cacheFiles }
         $json = $js.Serialize($payload)
         Write-AtomicViewerJsonFile $CacheFile $json
     }
@@ -292,67 +298,37 @@ function Get-ClaudeTranscriptMessages([string]$ProjectsDir, [string]$CacheFile, 
                 $gm = $globalMsgs[$mk]
                 if ($mv.i -gt $gm.i) { $gm.i = $mv.i }
                 if ($mv.cc -gt $gm.cc) { $gm.cc = $mv.cc }
+                if ($mv.c1 -gt $gm.c1) { $gm.c1 = $mv.c1 }
                 if ($mv.cr -gt $gm.cr) { $gm.cr = $mv.cr }
                 if ($mv.o -gt $gm.o) { $gm.o = $mv.o }
                 if ($mv.ts -gt $gm.ts) { $gm.ts = $mv.ts }
                 if ($mv.m -and -not $gm.m) { $gm.m = $mv.m }
             } else {
-                $globalMsgs[$mk] = @{ ts = $mv.ts; m = $mv.m; i = $mv.i; cc = $mv.cc; cr = $mv.cr; o = $mv.o }
+                $globalMsgs[$mk] = @{ ts = $mv.ts; m = $mv.m; i = $mv.i; cc = $mv.cc; c1 = $mv.c1; cr = $mv.cr; o = $mv.o }
             }
         }
     }
 
-    $list = New-Object System.Collections.ArrayList
+    $cntCl = $globalMsgs.Count
+    if ($cntCl -eq 0) { return @() }
+    $tsKeys = New-Object long[] $cntCl
+    $msgArr = New-Object object[] $cntCl
+    $wi = 0
     foreach ($gm in $globalMsgs.Values) {
-        [void]$list.Add([pscustomobject]@{
+        $tsKeys[$wi] = [long]$gm.ts
+        $msgArr[$wi] = [pscustomobject]@{
             ts = [long]$gm.ts
             m  = [string]$gm.m
             i  = [long]$gm.i
             cc = [long]$gm.cc
+            c1 = [long]$gm.c1
             cr = [long]$gm.cr
             o  = [long]$gm.o
-        })
-    }
-    return @($list.ToArray() | Sort-Object ts)
-}
-
-# ~/.claude/projects/**/*.jsonl (subagents\*.jsonl 포함) 에서 구간 시작 시각 이후 assistant 토큰 합계를 증분 계산한다.
-# $Windows: @{ five_hour = [datetime]$StartUtc; seven_day = [datetime]$StartUtc }
-function Get-ClaudeWindowTokens([string]$ProjectsDir, [string]$CacheFile, $Windows, [datetime]$NowUtc = [datetime]::MinValue) {
-    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
-    $totals = @{}
-    if (-not $Windows -or $Windows.Count -eq 0) { return $totals }
-    foreach ($wk in $Windows.Keys) { $totals[$wk] = 0L }
-    if (-not $ProjectsDir -or -not (Test-Path -LiteralPath $ProjectsDir -PathType Container)) { return $totals }
-
-    $oldestStart = $now
-    $winStartEpochs = @{}
-    $winEndEpochs = @{}
-    foreach ($wk in $Windows.Keys) {
-        $wSpec = $Windows[$wk]
-        if ($wSpec -is [System.Collections.IDictionary]) {
-            $sDt = ([datetime]$wSpec["start"]).ToUniversalTime()
-            $eDt = if ($wSpec.Contains("end") -and $null -ne $wSpec["end"]) { ([datetime]$wSpec["end"]).ToUniversalTime() } else { $now }
-        } else {
-            $sDt = ([datetime]$wSpec).ToUniversalTime()
-            $eDt = $now
         }
-        if ($sDt -lt $oldestStart) { $oldestStart = $sDt }
-        $winStartEpochs[$wk] = ([DateTimeOffset]$sDt).ToUnixTimeSeconds()
-        $winEndEpochs[$wk] = ([DateTimeOffset]$eDt).ToUnixTimeSeconds()
+        $wi++
     }
-
-    $msgs = @(Get-ClaudeTranscriptMessages $ProjectsDir $CacheFile $oldestStart $now)
-    foreach ($gm in $msgs) {
-        $tot = [long]$gm.i + [long]$gm.cc + [long]$gm.cr + [long]$gm.o
-        foreach ($wk in $winStartEpochs.Keys) {
-            if ($gm.ts -ge $winStartEpochs[$wk] -and $gm.ts -le $winEndEpochs[$wk]) {
-                $totals[$wk] += $tot
-            }
-        }
-    }
-
-    return $totals
+    [System.Array]::Sort([System.Array]$tsKeys, [System.Array]$msgArr)
+    return $msgArr
 }
 
 # task_quota · tasks · task_models · usage-history 에서 위임별 agy 비용 가중 한도 추정치를 결정적으로 계산한다.
@@ -366,11 +342,13 @@ function Get-AgyQuotaCostConfig {
         "hydrogen"          = 0.5
         "neon"              = 1.0
         "carbon"            = (4.0 / 3.0)
+        "argon"             = (4.0 / 3.0)
+        "flash"             = 0.25
         "orchestrator-neon" = 0.75
         "orchestrator"      = 0.85
         "default"           = 1.0
     }
-    $defCache = 0.1
+    $defCache = 0.05
     $defOutput = 5.0
 
     $cfgDir = ""
@@ -476,6 +454,14 @@ function Get-AgyModelCostWeight([string]$ModelName, $CostCfg) {
         if ($wMap.ContainsKey('carbon')) { return [double]$wMap['carbon'] }
         return (4.0 / 3.0)
     }
+    if ($m -match 'argon') {
+        if ($wMap.ContainsKey('argon')) { return [double]$wMap['argon'] }
+        return (4.0 / 3.0)
+    }
+    if ($m -match 'flash') {
+        if ($wMap.ContainsKey('flash')) { return [double]$wMap['flash'] }
+        return 0.25
+    }
     if ($wMap.ContainsKey('default')) { return [double]$wMap['default'] }
     return 1.0
 }
@@ -520,19 +506,23 @@ function Get-AgyTaskCostUnits($TaskInfo, $TaskModels, $CostCfg) {
     return ($modelCost + ($wFb * ($inRem + ($outW * $outRem))))
 }
 
-# Claude 비용 가중 설정(추정 단가 비율, Opus 입력 등가 단위 — models.json / models.local.json 의 quota_cost.claude 로 조정 가능)
+# Claude 비용 가중 설정(공식 API 단가 비율, Opus 입력 등가 단위 — models.json / models.local.json 의 quota_cost.claude 로 조정 가능)
 $script:ClaudeQuotaCostConfigCache = @{ Stamp = ""; Value = $null }
 $script:ClaudeLimitsEstimatesCache = @{}
 
 function Get-ClaudeQuotaCostConfig {
     $defWeights = @{
         "opus"    = 1.0
-        "sonnet"  = 0.6
-        "haiku"   = 0.2
+        "sonnet"  = 0.5
+        "haiku"   = 0.025
         "default" = 1.0
     }
     $defCacheWrite = 1.25
-    $defCacheRead = 0.1
+    $defCacheWrite1h = 2.0
+    $defCacheRead = 0.05
+    $defCacheReadBy = @{
+        "haiku" = 0.1
+    }
     $defOutput = 5.0
 
     $cfgDir = ""
@@ -563,7 +553,10 @@ function Get-ClaudeQuotaCostConfig {
     $weights = @{}
     foreach ($k in $defWeights.Keys) { $weights[$k] = [double]$defWeights[$k] }
     $cw = $defCacheWrite
+    $cw1h = $defCacheWrite1h
     $cr = $defCacheRead
+    $crBy = @{}
+    foreach ($k in $defCacheReadBy.Keys) { $crBy[$k] = [double]$defCacheReadBy[$k] }
     $outW = $defOutput
 
     $toPosDouble = {
@@ -594,7 +587,12 @@ function Get-ClaudeQuotaCostConfig {
                 $pv = & $toPosDouble $prop.Value
                 if ($null -eq $pv) { continue }
                 if ($pname -eq "cache_write") { $cw = [double]$pv }
+                elseif ($pname -eq "cache_write_1h") { $cw1h = [double]$pv }
                 elseif ($pname -eq "cache_read") { $cr = [double]$pv }
+                elseif ($pname -in @("cache_read_opus", "cache_read_sonnet", "cache_read_haiku", "cache_read_default")) {
+                    $fam = $pname.Substring("cache_read_".Length)
+                    $crBy[$fam] = [double]$pv
+                }
                 elseif ($pname -eq "output") { $outW = [double]$pv }
                 elseif ($pname -in @("opus", "sonnet", "haiku", "default")) { $weights[$pname] = [double]$pv }
             }
@@ -602,11 +600,13 @@ function Get-ClaudeQuotaCostConfig {
     }
 
     $cfg = @{
-        Weights    = $weights
-        CacheWrite = $cw
-        CacheRead  = $cr
-        Output     = $outW
-        Stamp      = $stamp
+        Weights      = $weights
+        CacheWrite   = $cw
+        CacheWrite1h = $cw1h
+        CacheRead    = $cr
+        CacheReadBy  = $crBy
+        Output       = $outW
+        Stamp        = $stamp
     }
     $script:ClaudeQuotaCostConfigCache = @{ Stamp = $stamp; Value = $cfg }
     return $cfg
@@ -621,19 +621,42 @@ function Get-ClaudeModelCostWeight([string]$ModelName, $CostCfg) {
     }
     if ($m -match 'sonnet') {
         if ($wMap.ContainsKey('sonnet')) { return [double]$wMap['sonnet'] }
-        return 0.6
+        return 0.5
     }
     if ($m -match 'haiku') {
         if ($wMap.ContainsKey('haiku')) { return [double]$wMap['haiku'] }
-        return 0.2
+        return 0.025
     }
     if ($wMap.ContainsKey('default')) { return [double]$wMap['default'] }
     return 1.0
 }
 
-function Get-ClaudeMessageCostUnits([string]$ModelName, [double]$InTok, [double]$CcTok, [double]$CrTok, [double]$OutTok, $CostCfg) {
+function Get-ClaudeMessageCostUnits([string]$ModelName, [double]$InTok, [double]$CcTok, [double]$CrTok, [double]$OutTok, $CostCfg, [double]$Cc1hTok = 0.0) {
     $w = Get-ClaudeModelCostWeight $ModelName $CostCfg
-    return ($w * ($InTok + ([double]$CostCfg.CacheWrite * $CcTok) + ([double]$CostCfg.CacheRead * $CrTok) + ([double]$CostCfg.Output * $OutTok)))
+    $c1 = [math]::Min([math]::Max($Cc1hTok, 0.0), $CcTok)
+    $c5 = $CcTok - $c1
+    $cw5 = [double]$CostCfg.CacheWrite
+    $cw1 = if ($CostCfg -is [System.Collections.IDictionary] -and $CostCfg.Contains("CacheWrite1h") -and $null -ne $CostCfg["CacheWrite1h"]) {
+        [double]$CostCfg["CacheWrite1h"]
+    } elseif ($CostCfg.PSObject.Properties["CacheWrite1h"] -and $null -ne $CostCfg.CacheWrite1h) {
+        [double]$CostCfg.CacheWrite1h
+    } else {
+        $cw5
+    }
+    $m = ([string]$ModelName).Trim().ToLowerInvariant()
+    $fam = if ($m -match 'opus') { 'opus' } elseif ($m -match 'sonnet') { 'sonnet' } elseif ($m -match 'haiku') { 'haiku' } else { 'default' }
+    $crW = [double]$CostCfg.CacheRead
+    $crBy = if ($CostCfg -is [System.Collections.IDictionary] -and $CostCfg.Contains("CacheReadBy")) {
+        $CostCfg["CacheReadBy"]
+    } elseif ($CostCfg.PSObject.Properties["CacheReadBy"]) {
+        $CostCfg.CacheReadBy
+    } else {
+        $null
+    }
+    if ($crBy -is [System.Collections.IDictionary] -and $crBy.Contains($fam) -and $null -ne $crBy[$fam]) {
+        $crW = [double]$crBy[$fam]
+    }
+    return ($w * ($InTok + ($cw5 * $c5) + ($cw1 * $c1) + ($crW * $CrTok) + ([double]$CostCfg.Output * $OutTok)))
 }
 
 function Get-AgyTaskQuotaStamp([string]$DbPath) {
@@ -660,7 +683,280 @@ function Get-AgyTaskQuotaStamp([string]$DbPath) {
     }
 }
 
-function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue) {
+function Read-AgyQuotaCacheFile([string]$QuotaFile) {
+    if (-not $QuotaFile -or -not (Test-Path -LiteralPath $QuotaFile -PathType Leaf)) { return $null }
+    try {
+        $fs = [System.IO.File]::Open($QuotaFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+        try { $raw = $sr.ReadToEnd().TrimStart([char]0xFEFF) } finally { $sr.Dispose() }
+        if (-not $raw.Trim()) { return $null }
+        $obj = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($null -eq $obj -or -not $obj.PSObject.Properties["checked_at"] -or -not $obj.checked_at) { return $null }
+        $out = [ordered]@{ checked_at = [string]$obj.checked_at }
+        $hasAny = $false
+        if ($obj.PSObject.Properties["gemini_5h"] -and $null -ne $obj.gemini_5h -and $null -ne $obj.gemini_5h.pct) {
+            $rem5 = [double]$obj.gemini_5h.pct
+            $out["five_used"] = [math]::Round([math]::Max(0.0, [math]::Min(100.0, 100.0 - $rem5)), 2)
+            $out["five_reset"] = if ($obj.gemini_5h.PSObject.Properties["reset"] -and $obj.gemini_5h.reset) { [string]$obj.gemini_5h.reset } else { "" }
+            $hasAny = $true
+        }
+        if ($obj.PSObject.Properties["gemini_weekly"] -and $null -ne $obj.gemini_weekly -and $null -ne $obj.gemini_weekly.pct) {
+            $remW = [double]$obj.gemini_weekly.pct
+            $out["week_used"] = [math]::Round([math]::Max(0.0, [math]::Min(100.0, 100.0 - $remW)), 2)
+            $out["week_reset"] = if ($obj.gemini_weekly.PSObject.Properties["reset"] -and $obj.gemini_weekly.reset) { [string]$obj.gemini_weekly.reset } else { "" }
+            $hasAny = $true
+        }
+        if (-not $hasAny) { return $null }
+        return $out
+    } catch {
+        return $null
+    }
+}
+
+# 주 계정 Antigravity brain 폴더 목록(Desktop + CLI)을 결정한다.
+# 단위 테스트 격리: $RuntimeDir 이 임시 폴더 아래이면 명시 인자/환경변수가 없는 한 실제 ~/.gemini 를 읽지 않는다.
+function Resolve-AgyBrainDirs([string]$RuntimeDir = "", $ExplicitDirs = $null) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $addDir = {
+        param([string]$p)
+        if (-not $p) { return }
+        if (-not (Test-Path -LiteralPath $p -PathType Container)) { return }
+        $full = try { [System.IO.Path]::GetFullPath($p).TrimEnd('\') } catch { $p.TrimEnd('\') }
+        $key = $full.ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            [void]$out.Add($full)
+        }
+    }
+
+    if ($null -ne $ExplicitDirs) {
+        foreach ($d in @($ExplicitDirs)) { & $addDir ([string]$d) }
+        return @($out.ToArray())
+    }
+
+    $envDirs = [Environment]::GetEnvironmentVariable("AGY_LIMITS_BRAIN_DIRS")
+    if ($envDirs) {
+        if ($envDirs.Trim().ToLowerInvariant() -eq "none") { return @() }
+        foreach ($d in ($envDirs -split ';')) { & $addDir $d.Trim() }
+        return @($out.ToArray())
+    }
+
+    $envUsageBrain = [Environment]::GetEnvironmentVariable("AGY_USAGE_BRAIN_DIR")
+    if ($envUsageBrain) {
+        & $addDir $envUsageBrain.Trim()
+        $defDesk = Join-Path $env:USERPROFILE ".gemini\antigravity\brain"
+        try {
+            if ([string]::Equals([System.IO.Path]::GetFullPath($envUsageBrain.Trim()).TrimEnd('\'), [System.IO.Path]::GetFullPath($defDesk).TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                & $addDir (Join-Path $env:USERPROFILE ".gemini\antigravity-cli\brain")
+            }
+        } catch {}
+        return @($out.ToArray())
+    }
+
+    if (-not $RuntimeDir) { return @() }
+    try {
+        $rtFull = [System.IO.Path]::GetFullPath($RuntimeDir).TrimEnd('\').ToLowerInvariant()
+        $tmpRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\').ToLowerInvariant()
+        if ($rtFull.StartsWith($tmpRoot)) { return @() }
+    } catch { return @() }
+
+    & $addDir (Join-Path $env:USERPROFILE ".gemini\antigravity\brain")
+    & $addDir (Join-Path $env:USERPROFILE ".gemini\antigravity-cli\brain")
+    return @($out.ToArray())
+}
+
+# 주 계정 Antigravity Desktop / CLI brain 트랜스크립트(서브에이전트 포함)에서 PLANNER_RESPONSE 토큰을 증분 수집한다.
+# 캐시(agy-window-cache.json)에는 경로 해시 · 오프셋 · step_index · epoch · 모델 · 토큰(i/cr/o)만 저장한다(프롬프트·경로 미저장).
+function Get-AgyBrainMessages([string[]]$BrainDirs, [string]$CacheFile = "", [datetime]$OldestUtc = [datetime]::MinValue, [datetime]$NowUtc = [datetime]::MinValue) {
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $dirs = @($BrainDirs | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) })
+    if ($dirs.Count -eq 0) { return @() }
+
+    if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) {
+        Add-Type -AssemblyName System.Web.Extensions
+    }
+    $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $js.MaxJsonLength = [int]::MaxValue
+    $js.RecursionLimit = 256
+
+    $oldestDt = if ($OldestUtc -ne [datetime]::MinValue) { $OldestUtc.ToUniversalTime() } else { $now.AddDays(-15) }
+    $pruneDt = $now.AddDays(-62)
+    if ($oldestDt.AddDays(-1) -lt $pruneDt) { $pruneDt = $oldestDt.AddDays(-1) }
+    $pruneCutoffEpoch = ([DateTimeOffset]$pruneDt).ToUnixTimeSeconds()
+
+    $cacheFiles = @{}
+    $dirty = $false
+    if ($CacheFile -and (Test-Path -LiteralPath $CacheFile -PathType Leaf)) {
+        try {
+            $fsC = [System.IO.File]::Open($CacheFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            $srC = New-Object System.IO.StreamReader($fsC, [System.Text.Encoding]::UTF8)
+            try { $cRaw = $srC.ReadToEnd().TrimStart([char]0xFEFF) } finally { $srC.Dispose() }
+            if ($cRaw.Trim()) {
+                $cObj = $js.DeserializeObject($cRaw)
+                if (($cObj -is [System.Collections.IDictionary]) -and ([int]$cObj["version"] -eq 1) -and ($cObj["files"] -is [System.Collections.IDictionary])) {
+                    foreach ($fk in $cObj["files"].Keys) {
+                        $fe = $cObj["files"][$fk]
+                        if (-not ($fe -is [System.Collections.IDictionary])) { continue }
+                        $msgsMap = @{}
+                        if ($fe["msgs"] -is [System.Collections.IDictionary]) {
+                            foreach ($mk in $fe["msgs"].Keys) {
+                                $mv = $fe["msgs"][$mk]
+                                if ($mv -is [System.Collections.IDictionary]) {
+                                    $tsE = [long]$mv["ts"]
+                                    if ($tsE -ge $pruneCutoffEpoch) {
+                                        $msgsMap[[string]$mk] = @{
+                                            ts = $tsE
+                                            m  = [string]$mv["m"]
+                                            i  = [long]$mv["i"]
+                                            cr = [long]$mv["cr"]
+                                            o  = [long]$mv["o"]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        $cacheFiles[[string]$fk] = @{
+                            offset = [long]$fe["offset"]
+                            size   = [long]$fe["size"]
+                            mtime  = [long]$fe["mtime"]
+                            msgs   = $msgsMap
+                        }
+                    }
+                } else {
+                    $dirty = $true
+                }
+            }
+        } catch {
+            $cacheFiles = @{}
+        }
+    }
+
+    $toLong = {
+        param($val)
+        if ($null -eq $val -or $val -is [bool] -or $val -is [string]) { return 0L }
+        try { return [long]$val } catch { return 0L }
+    }
+    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+
+    $seenKeys = @{}
+    foreach ($bDir in $dirs) {
+        foreach ($convDir in @(Get-ChildItem -LiteralPath $bDir -Directory -ErrorAction SilentlyContinue)) {
+            $tp = Join-Path $convDir.FullName ".system_generated\logs\transcript.jsonl"
+            if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { continue }
+            $f = Get-Item -LiteralPath $tp -ErrorAction SilentlyContinue
+            if ($null -eq $f -or $f.LastWriteTimeUtc -lt $oldestDt) { continue }
+            $key = Get-PathHashKey $f.FullName
+            $seenKeys[$key] = $true
+            $fSize = [long]$f.Length
+            $fMtime = [long]$f.LastWriteTimeUtc.Ticks
+
+            $entry = if ($cacheFiles.ContainsKey($key)) { $cacheFiles[$key] } else { $null }
+            if ($entry -and $entry.size -eq $fSize -and $entry.mtime -eq $fMtime) { continue }
+
+            if (-not $entry -or $fSize -lt $entry.offset) {
+                $entry = @{ offset = 0L; size = $fSize; mtime = $fMtime; msgs = @{} }
+                $cacheFiles[$key] = $entry
+            }
+
+            $fs = $null
+            try {
+                $fs = [System.IO.File]::Open($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                $actualLen = [long]$fs.Length
+                if ($actualLen -lt $entry.offset) {
+                    $entry.offset = 0L
+                    $entry.msgs = @{}
+                }
+                $rem = $actualLen - $entry.offset
+                if ($rem -gt 0) {
+                    [void]$fs.Seek($entry.offset, [System.IO.SeekOrigin]::Begin)
+                    $buf = New-Object byte[] $rem
+                    $readTotal = 0
+                    while ($readTotal -lt $rem) {
+                        $r = $fs.Read($buf, $readTotal, [int]($rem - $readTotal))
+                        if ($r -le 0) { break }
+                        $readTotal += $r
+                    }
+                    if ($readTotal -gt 0) {
+                        $lastNl = -1
+                        for ($bi = $readTotal - 1; $bi -ge 0; $bi--) {
+                            if ($buf[$bi] -eq 10) { $lastNl = $bi; break }
+                        }
+                        if ($lastNl -ge 0) {
+                            $chunkText = [System.Text.Encoding]::UTF8.GetString($buf, 0, $lastNl + 1)
+                            $newOffset = $entry.offset + [long]($lastNl + 1)
+                            $lineSeq = 0
+                            foreach ($ln in ($chunkText -split "\r?\n")) {
+                                $lineSeq++
+                                if (-not $ln -or $ln.IndexOf('PLANNER_RESPONSE', [System.StringComparison]::Ordinal) -lt 0) { continue }
+                                $obj = $null
+                                try { $obj = $js.DeserializeObject($ln) } catch { continue }
+                                if (-not ($obj -is [System.Collections.IDictionary]) -or $obj["type"] -ne "PLANNER_RESPONSE") { continue }
+                                $model = [string]$obj["model"]
+                                if ($model -match '(?i)claude') { continue }
+                                $inT = & $toLong $obj["input_tokens"]
+                                $crT = & $toLong $obj["cache_read_tokens"]
+                                $outT = & $toLong $obj["output_tokens"]
+                                if (($inT + $crT + $outT) -le 0L) { continue }
+                                $tsStr = if ($obj["created_at"]) { [string]$obj["created_at"] } elseif ($obj["timestamp"]) { [string]$obj["timestamp"] } else { "" }
+                                if (-not $tsStr) { continue }
+                                $tsDt = [datetime]::MinValue
+                                if (-not [datetime]::TryParse($tsStr, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$tsDt)) { continue }
+                                $tsEpoch = ([DateTimeOffset]$tsDt.ToUniversalTime()).ToUnixTimeSeconds()
+                                if ($tsEpoch -lt $pruneCutoffEpoch) { continue }
+                                $stepKey = if ($null -ne $obj["step_index"]) { [string]$obj["step_index"] } else { ("{0}_{1}" -f $tsEpoch, $lineSeq) }
+                                $entry.msgs[$stepKey] = @{ ts = $tsEpoch; m = $model; i = $inT; cr = $crT; o = $outT }
+                            }
+                            $entry.offset = $newOffset
+                        }
+                    }
+                }
+                $entry.size = $actualLen
+                $entry.mtime = $fMtime
+                $dirty = $true
+            } catch {
+            } finally {
+                if ($fs) { $fs.Dispose() }
+            }
+        }
+    }
+
+    $deadKeys = @()
+    foreach ($fk in $cacheFiles.Keys) {
+        $msgs = $cacheFiles[$fk].msgs
+        $oldKeys = @()
+        foreach ($mk in $msgs.Keys) {
+            if ($msgs[$mk].ts -lt $pruneCutoffEpoch) { $oldKeys += $mk }
+        }
+        foreach ($ok in $oldKeys) { $msgs.Remove($ok); $dirty = $true }
+        if ($msgs.Count -eq 0 -and (-not $seenKeys.ContainsKey($fk))) { $deadKeys += $fk }
+    }
+    foreach ($dk in $deadKeys) { $cacheFiles.Remove($dk); $dirty = $true }
+
+    if ($dirty -and $CacheFile) {
+        $payload = @{ version = 1; files = $cacheFiles }
+        $json = $js.Serialize($payload)
+        Write-AtomicViewerJsonFile $CacheFile $json
+    }
+
+    $cntAll = 0
+    foreach ($fk in $cacheFiles.Keys) { $cntAll += $cacheFiles[$fk].msgs.Count }
+    if ($cntAll -eq 0) { return @() }
+    $tsKeys = New-Object long[] $cntAll
+    $msgArr = New-Object object[] $cntAll
+    $wi = 0
+    foreach ($fk in $cacheFiles.Keys) {
+        foreach ($mv in $cacheFiles[$fk].msgs.Values) {
+            $tsKeys[$wi] = [long]$mv.ts
+            $msgArr[$wi] = $mv
+            $wi++
+        }
+    }
+    [System.Array]::Sort([System.Array]$tsKeys, [System.Array]$msgArr)
+    return $msgArr
+}
+
+function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue, $AgyBrainDirs = $null) {
     $emptyRes = @{ Estimates = @{}; Latest = [ordered]@{}; Stamp = "" }
     if (-not $DbPath -or -not (Test-Path -LiteralPath $DbPath -PathType Leaf)) { return $emptyRes }
     if (-not (Get-Command Open-AgyDb -ErrorAction SilentlyContinue)) { return $emptyRes }
@@ -719,8 +1015,35 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
     }
     $costCfg = (Get-AgyQuotaCostConfig)
     $histStamp = if ($RuntimeDir -and (Get-Command Get-UsageHistoryStamp -ErrorAction SilentlyContinue)) { Get-UsageHistoryStamp $RuntimeDir } else { "" }
+    $agyQuotaFile = if ($RuntimeDir) { Join-Path $RuntimeDir "agy-quota.json" } else { "" }
+    $agyQuotaStamp = ""
+    if ($agyQuotaFile -and (Test-Path -LiteralPath $agyQuotaFile -PathType Leaf)) {
+        $qfi = Get-Item -LiteralPath $agyQuotaFile -ErrorAction SilentlyContinue
+        if ($null -ne $qfi) { $agyQuotaStamp = "{0}|{1}" -f [long]$qfi.Length, [long]$qfi.LastWriteTimeUtc.Ticks }
+    }
+    $resolvedBrainDirs = @(Resolve-AgyBrainDirs $RuntimeDir $AgyBrainDirs)
+    $brainDirKey = ($resolvedBrainDirs | ForEach-Object { $_.ToLowerInvariant() }) -join ";"
+    $brainStamp = ""
+    if ($resolvedBrainDirs.Count -gt 0) {
+        $latestBrTick = 0L
+        $brCnt = 0
+        $brBaseNow = if ($null -ne $nowUtcVal) { $nowUtcVal } else { [datetime]::UtcNow }
+        $brCutUtc = $brBaseNow.AddDays(-16)
+        foreach ($bd in $resolvedBrainDirs) {
+            foreach ($cd in @(Get-ChildItem -LiteralPath $bd -Directory -ErrorAction SilentlyContinue)) {
+                $tp = Join-Path $cd.FullName ".system_generated\logs\transcript.jsonl"
+                if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { continue }
+                $bfi = Get-Item -LiteralPath $tp -ErrorAction SilentlyContinue
+                if ($null -eq $bfi -or $bfi.LastWriteTimeUtc -lt $brCutUtc) { continue }
+                $brCnt++
+                $tk = [long]$bfi.LastWriteTimeUtc.Ticks
+                if ($tk -gt $latestBrTick) { $latestBrTick = $tk }
+            }
+        }
+        $brainStamp = "{0}|{1}" -f $brCnt, $latestBrTick
+    }
     $dirKey = if ($RuntimeDir) { try { [System.IO.Path]::GetFullPath($RuntimeDir).ToLowerInvariant() } catch { $RuntimeDir.ToLowerInvariant() } } else { "" }
-    $cacheKey = "{0}|{1}" -f ([System.IO.Path]::GetFullPath($DbPath).ToLowerInvariant()), $dirKey
+    $cacheKey = "{0}|{1}|{2}" -f ([System.IO.Path]::GetFullPath($DbPath).ToLowerInvariant()), $dirKey, $brainDirKey
 
     $db = $null
     $qRows = @()
@@ -738,7 +1061,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
         $tMaxTs = if ($sRows.Count -gt 0 -and $null -ne $sRows[0]["tm"]) { [string]$sRows[0]["tm"] } else { "" }
         $mCnt = if ($sRows.Count -gt 0) { [int64]$sRows[0]["mn"] } else { 0L }
         $nowKey = if ($null -ne $nowUtcVal) { $nowUtcVal.ToString("yyyy-MM-ddTHH:mm") } else { "" }
-        $stamp = "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}" -f $cnt, $maxAt, $tCnt, $tMaxTs, $mCnt, $histStamp, $costCfg.Stamp, $nowKey
+        $stamp = "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}" -f $cnt, $maxAt, $tCnt, $tMaxTs, $mCnt, $histStamp, $agyQuotaStamp, $brainStamp, $costCfg.Stamp, $nowKey
 
         if ($script:AgyTaskEstimatesCache.ContainsKey($cacheKey)) {
             $cached = $script:AgyTaskEstimatesCache.Item($cacheKey)
@@ -747,16 +1070,18 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             }
         }
 
-        if ($cnt -eq 0) {
-            $res0 = @{ Estimates = @{}; Latest = [ordered]@{}; Stamp = $stamp }
+        if ($cnt -eq 0 -and $resolvedBrainDirs.Count -eq 0) {
+            $res0 = @{ Estimates = @{}; Latest = [ordered]@{}; Timeline = @(); WeekGroups = @(); Basis = @{ five_points = 0; week_points = 0; sessions_five_points = 0 }; Stamp = $stamp }
             $script:AgyTaskEstimatesCache[$cacheKey] = $res0
             return $res0
         }
 
-        $qRows = @($db.Query(
-            "SELECT task_id, measured_at, five_used, five_reset, week_used, week_reset, concurrent FROM task_quota ORDER BY measured_at ASC, rowid ASC",
-            $null
-        ))
+        if ($cnt -gt 0) {
+            $qRows = @($db.Query(
+                "SELECT task_id, measured_at, five_used, five_reset, week_used, week_reset, concurrent FROM task_quota ORDER BY measured_at ASC, rowid ASC",
+                $null
+            ))
+        }
 
         $earliestUtc = $null
         foreach ($r in $qRows) {
@@ -851,6 +1176,13 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
 
         $basis = if ($null -ne $tr["usage_basis"]) { ([string]$tr["usage_basis"]).Trim().ToLowerInvariant() } else { "" }
         $tModels = if ($modelsByTid.ContainsKey($tid)) { @($modelsByTid[$tid]) } else { @() }
+        $cacheSum = 0.0
+        foreach ($tm in $tModels) {
+            if ($null -eq $tm) { continue }
+            $caRes = & $tryDbl $tm.cache
+            if ($caRes.Ok -and $caRes.Val -gt 0.0) { $cacheSum += $caRes.Val }
+        }
+        $rawTok = $totTok + $cacheSum
 
         $tInfo = @{
             TaskId       = $tid
@@ -864,6 +1196,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             OutputTokens = $outTok
             HasInOut     = $hasInOut
             TotalTokens  = $totTok
+            RawTokens    = $rawTok
         }
         $costUnits = if ($totTok -gt 0.0) { Get-AgyTaskCostUnits $tInfo $tModels $costCfg } else { 0.0 }
         $isCleanTask = ($status -ieq 'OK') -and ($totTok -gt 0.0) -and ($costUnits -gt 0.0) -and ($basis -notin @('cumulative', 'delta*'))
@@ -876,6 +1209,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             FinUtc      = $finUtc
             StartUtc    = $startUtc
             TotalTokens = $totTok
+            RawTokens   = $rawTok
             CostUnits   = $costUnits
             IsCleanTask = $isCleanTask
         }
@@ -919,23 +1253,18 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
         })
     }
 
-    if ($quotaList.Count -eq 0) {
-        $res0 = @{ Estimates = @{}; Latest = [ordered]@{}; Stamp = $stamp }
-        $script:AgyTaskEstimatesCache[$cacheKey] = $res0
-        return $res0
-    }
-
-    # task_quota 행과 usage-history.jsonl 의 agy 이력을 병합(시간순 정렬 · 중복 서명 제거)하여 모든 기존 체크포인트가 유지되게 한다.
-    $rawHistEntries = New-Object System.Collections.ArrayList
+    # task_quota · usage-history.jsonl · agy-quota.json 에서 Agy 사용률 체크포인트를 통합 수집하고 유령 0% 스파이크를 걸러낸다.
+    $rawReadList = New-Object System.Collections.ArrayList
     foreach ($q in $quotaList) {
-        if ($null -eq $q.FiveUsed -or $null -eq $q.FiveResetUtc -or $null -eq $q.WeekUsed -or $null -eq $q.WeekResetUtc) { continue }
-        [void]$rawHistEntries.Add([pscustomobject]@{
-            AtUtc  = $q.MatUtc
-            AtIso  = $q.MatIso
-            Five   = [int][math]::Round($q.FiveUsed, [System.MidpointRounding]::AwayFromZero)
-            FrIso  = $q.FiveResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
-            Week   = [int][math]::Round($q.WeekUsed, [System.MidpointRounding]::AwayFromZero)
-            WrIso  = $q.WeekResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        if ($null -eq $q.FiveUsed -and $null -eq $q.WeekUsed) { continue }
+        [void]$rawReadList.Add([pscustomobject]@{
+            AtUtc        = $q.MatUtc
+            AtIso        = $q.MatIso
+            FiveUsed     = $q.FiveUsed
+            FiveResetUtc = $q.FiveResetUtc
+            WeekUsed     = $q.WeekUsed
+            WeekResetUtc = $q.WeekResetUtc
+            Priority     = 1
         })
     }
     if ($RuntimeDir -and (Get-Command Read-UsageHistory -ErrorAction SilentlyContinue)) {
@@ -944,30 +1273,107 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             $hFr = & $parseUtcIso ([string]$h.five_reset)
             $hWr = & $parseUtcIso ([string]$h.week_reset)
             if ($null -eq $hAt -or $null -eq $hFr -or $null -eq $hWr) { continue }
-            [void]$rawHistEntries.Add([pscustomobject]@{
-                AtUtc = $hAt
-                AtIso = $hAt.ToString("yyyy-MM-ddTHH:mm:ssZ")
-                Five  = [int]$h.five
-                FrIso = $hFr.ToString("yyyy-MM-ddTHH:mm:ssZ")
-                Week  = [int]$h.week
-                WrIso = $hWr.ToString("yyyy-MM-ddTHH:mm:ssZ")
+            [void]$rawReadList.Add([pscustomobject]@{
+                AtUtc        = $hAt
+                AtIso        = $hAt.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                FiveUsed     = [double]$h.five
+                FiveResetUtc = $hFr
+                WeekUsed     = [double]$h.week
+                WeekResetUtc = $hWr
+                Priority     = 0
             })
         }
     }
+    $aqSnap = Read-AgyQuotaCacheFile $agyQuotaFile
+    if ($null -ne $aqSnap -and $aqSnap.Contains("checked_at")) {
+        $aqAt = & $parseUtcIso ([string]$aqSnap.checked_at)
+        if ($null -ne $aqAt) {
+            $aqF = if ($aqSnap.Contains("five_used")) { [double]$aqSnap.five_used } else { $null }
+            $aqFr = if ($aqSnap.Contains("five_reset") -and $aqSnap.five_reset) { & $parseUtcIso ([string]$aqSnap.five_reset) } else { $null }
+            $aqW = if ($aqSnap.Contains("week_used")) { [double]$aqSnap.week_used } else { $null }
+            $aqWr = if ($aqSnap.Contains("week_reset") -and $aqSnap.week_reset) { & $parseUtcIso ([string]$aqSnap.week_reset) } else { $null }
+            if ($null -ne $aqF -or $null -ne $aqW) {
+                [void]$rawReadList.Add([pscustomobject]@{
+                    AtUtc        = $aqAt
+                    AtIso        = $aqAt.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    FiveUsed     = $aqF
+                    FiveResetUtc = $aqFr
+                    WeekUsed     = $aqW
+                    WeekResetUtc = $aqWr
+                    Priority     = 2
+                })
+            }
+        }
+    }
+
+    if ($quotaList.Count -eq 0 -and $rawReadList.Count -lt 2) {
+        $res0 = @{ Estimates = @{}; Latest = [ordered]@{}; Timeline = @(); WeekGroups = @(); Basis = @{ five_points = 0; week_points = 0; sessions_five_points = 0 }; Stamp = $stamp }
+        $script:AgyTaskEstimatesCache[$cacheKey] = $res0
+        return $res0
+    }
+
+    # 시간순 정렬 · 근접 중복(2초 이내 동일 값) 제거 · 활성 창 중간 유령 0% 필터링
+    $sortedRawReads = @($rawReadList.ToArray() | Sort-Object AtUtc, Priority)
+    $dedupReads = New-Object System.Collections.ArrayList
+    foreach ($rd in $sortedRawReads) {
+        $mergedDup = $false
+        if ($dedupReads.Count -gt 0) {
+            $prevRd = $dedupReads[$dedupReads.Count - 1]
+            if ([math]::Abs(($rd.AtUtc - $prevRd.AtUtc).TotalSeconds) -le 2.0) {
+                $fSame = ($null -eq $rd.FiveUsed -and $null -eq $prevRd.FiveUsed) -or ($null -ne $rd.FiveUsed -and $null -ne $prevRd.FiveUsed -and [math]::Round($rd.FiveUsed, [System.MidpointRounding]::AwayFromZero) -eq [math]::Round($prevRd.FiveUsed, [System.MidpointRounding]::AwayFromZero))
+                $wSame = ($null -eq $rd.WeekUsed -and $null -eq $prevRd.WeekUsed) -or ($null -ne $rd.WeekUsed -and $null -ne $prevRd.WeekUsed -and [math]::Round($rd.WeekUsed, [System.MidpointRounding]::AwayFromZero) -eq [math]::Round($prevRd.WeekUsed, [System.MidpointRounding]::AwayFromZero))
+                if ($fSame -and $wSame) {
+                    if ($rd.Priority -gt $prevRd.Priority) { $dedupReads[$dedupReads.Count - 1] = $rd }
+                    $mergedDup = $true
+                }
+            }
+        }
+        if (-not $mergedDup) { [void]$dedupReads.Add($rd) }
+    }
+
+    $allReadings = @($dedupReads.ToArray())
+    if ($allReadings.Count -ge 2 -and (Get-Command Remove-UsageHistoryPhantomZeros -ErrorAction SilentlyContinue)) {
+        $wrapForFilter = New-Object System.Collections.ArrayList
+        foreach ($rd in $allReadings) {
+            if ($null -eq $rd.FiveUsed -or $null -eq $rd.FiveResetUtc -or $null -eq $rd.WeekUsed -or $null -eq $rd.WeekResetUtc) {
+                [void]$wrapForFilter.Add([pscustomobject]@{
+                    AtUtc = $rd.AtUtc; FiveResetUtc = [datetime]::MinValue; WeekResetUtc = [datetime]::MinValue
+                    Item = @{ five = -1; week = -1; raw = $rd }
+                })
+            } else {
+                [void]$wrapForFilter.Add([pscustomobject]@{
+                    AtUtc = $rd.AtUtc; FiveResetUtc = $rd.FiveResetUtc; WeekResetUtc = $rd.WeekResetUtc
+                    Item = @{
+                        five = [int][math]::Round($rd.FiveUsed, [System.MidpointRounding]::AwayFromZero)
+                        week = [int][math]::Round($rd.WeekUsed, [System.MidpointRounding]::AwayFromZero)
+                        raw  = $rd
+                    }
+                })
+            }
+        }
+        $allReadings = @(Remove-UsageHistoryPhantomZeros $wrapForFilter | ForEach-Object { $_.Item.raw })
+    }
+
+    # Get-SessionsRatio 용 이력 표본 생성 (중복 서명 제거, 사전 파싱·정렬 상태 유지)
     $mergedHistList = New-Object System.Collections.ArrayList
     $prevSig = ""
-    foreach ($item in @($rawHistEntries.ToArray() | Sort-Object AtUtc)) {
-        $sig = "{0}|{1}|{2}|{3}" -f $item.Five, $item.FrIso, $item.Week, $item.WrIso
+    $mhIdx = 0
+    foreach ($rd in $allReadings) {
+        if ($null -eq $rd.FiveUsed -or $null -eq $rd.FiveResetUtc -or $null -eq $rd.WeekUsed -or $null -eq $rd.WeekResetUtc) { continue }
+        $fInt = [int][math]::Round($rd.FiveUsed, [System.MidpointRounding]::AwayFromZero)
+        $wInt = [int][math]::Round($rd.WeekUsed, [System.MidpointRounding]::AwayFromZero)
+        $sig = "{0}|{1}|{2}|{3}" -f $fInt, $rd.FiveResetUtc.Ticks, $wInt, $rd.WeekResetUtc.Ticks
         if ($sig -eq $prevSig) { continue }
         $prevSig = $sig
-        [void]$mergedHistList.Add([ordered]@{
-            src        = "agy"
-            at         = $item.AtIso
-            five       = $item.Five
-            five_reset = $item.FrIso
-            week       = $item.Week
-            week_reset = $item.WrIso
+        [void]$mergedHistList.Add([pscustomobject]@{
+            Idx          = $mhIdx
+            AtUtc        = $rd.AtUtc
+            Five         = $fInt
+            FiveResetUtc = $rd.FiveResetUtc
+            Week         = $wInt
+            WeekResetUtc = $rd.WeekResetUtc
         })
+        $mhIdx++
     }
     $histSamples = @($mergedHistList.ToArray())
 
@@ -1010,6 +1416,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
 
         $allClean = $true
         $segN = 0.0
+        $segNNc = 0.0
         $segC = 0.0
         $minStartUtc = $null
         $aStartBound = $a.FinUtc.AddSeconds(-5)
@@ -1018,7 +1425,8 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
                 $allClean = $false
                 break
             }
-            $segN += $st.TotalTokens
+            $segN += $st.RawTokens
+            $segNNc += $st.TotalTokens
             $segC += $st.CostUnits
             if ($null -eq $minStartUtc -or $st.StartUtc -lt $minStartUtc) {
                 $minStartUtc = $st.StartUtc
@@ -1108,6 +1516,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             EndTaskId    = $b.TaskId
             EndMatUtc    = $b.MatUtc
             SegN         = $segN
+            SegNNc       = $segNNc
             SegC         = $segC
             IdleMin      = $idleMin
             IsSingleTask = $isSingle
@@ -1125,6 +1534,160 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
         $segByEndIdx[$b.Idx] = $segObj
     }
 
+    # 1.2.6 주 계정 Antigravity brain(Desktop + 서브에이전트 + CLI) 전수 토큰 스트림과 usage-history 체크포인트를 결합해
+    # 위임(task_quota)이 없는 직접 세션에서도 5시간/주간 한도 분모가 실시간 보정되게 한다.
+    $brainMsgArr = New-Object System.Collections.ArrayList
+    $brainSegs = New-Object System.Collections.ArrayList
+    if ($resolvedBrainDirs.Count -gt 0 -and $allReadings.Count -ge 2) {
+        $effNowBr = if ($null -ne $nowUtcVal) { $nowUtcVal } else { [datetime]::UtcNow }
+        $oldestBrStart = $allReadings[0].AtUtc
+        foreach ($rd in $allReadings) {
+            if ($null -ne $rd.FiveResetUtc) {
+                $wsBr = $rd.FiveResetUtc.AddHours(-5)
+                if ($wsBr -lt $oldestBrStart) { $oldestBrStart = $wsBr }
+            }
+        }
+        $minBoundBr = $effNowBr.AddDays(-16)
+        if ($oldestBrStart -lt $minBoundBr) { $oldestBrStart = $minBoundBr }
+        $agyCacheFile = if ($RuntimeDir) { Join-Path $RuntimeDir "agy-window-cache.json" } else { "" }
+        $rawBrMsgs = @(Get-AgyBrainMessages $resolvedBrainDirs $agyCacheFile $oldestBrStart $effNowBr)
+        $brCacheW = [double]$costCfg.Cache
+        $brOutW = [double]$costCfg.Output
+        foreach ($gm in $rawBrMsgs) {
+            $iV = [double][long]$gm.i
+            $crV = [double][long]$gm.cr
+            $oV = [double][long]$gm.o
+            $nVal = $iV + $crV + $oV
+            if ($nVal -le 0.0) { continue }
+            $wM = Get-AgyModelCostWeight ([string]$gm.m) $costCfg
+            $cVal = $wM * ($iV + ($brCacheW * $crV) + ($brOutW * $oV))
+            if ($cVal -le 0.0) { continue }
+            [void]$brainMsgArr.Add([pscustomobject]@{
+                ts  = [long]$gm.ts
+                n   = $nVal
+                nNc = ($iV + $oV)
+                c   = $cVal
+            })
+        }
+    }
+
+    if ($brainMsgArr.Count -gt 0 -and $allReadings.Count -ge 2) {
+        $bmCount = $brainMsgArr.Count
+        $bmStartHint = 0
+        for ($ri = 1; $ri -lt $allReadings.Count; $ri++) {
+            $a = $allReadings[$ri - 1]
+            $b = $allReadings[$ri]
+            if ($b.AtUtc -le $a.AtUtc) { continue }
+
+            $aEpoch = ([DateTimeOffset]$a.AtUtc).ToUnixTimeSeconds()
+            $bEpoch = ([DateTimeOffset]$b.AtUtc).ToUnixTimeSeconds()
+            while ($bmStartHint -lt $bmCount -and $brainMsgArr[$bmStartHint].ts -le $aEpoch) { $bmStartHint++ }
+
+            $hasWeek = $false
+            $deltaW = 0.0
+            if ($null -ne $a.WeekUsed -and $null -ne $a.WeekResetUtc -and $null -ne $b.WeekUsed -and $null -ne $b.WeekResetUtc) {
+                if ($a.WeekUsed -lt 100.0 -and $b.WeekUsed -lt 100.0 -and [math]::Abs(($b.WeekResetUtc - $a.WeekResetUtc).TotalSeconds) -le 120.0) {
+                    $dw = $b.WeekUsed - $a.WeekUsed
+                    if ($dw -ge 0.0) {
+                        $hasWeek = $true
+                        $deltaW = $dw
+                    }
+                }
+            }
+
+            $hasFive = $false
+            $delta5 = 0.0
+            $segWinStartEpoch = $aEpoch
+            if ($null -ne $a.FiveUsed -and $null -ne $a.FiveResetUtc -and $null -ne $b.FiveUsed -and $null -ne $b.FiveResetUtc -and $b.FiveUsed -lt 100.0) {
+                $frDiff = ($b.FiveResetUtc - $a.FiveResetUtc).TotalSeconds
+                if ([math]::Abs($frDiff) -le 120.0) {
+                    if ($a.FiveUsed -lt 100.0) {
+                        $d5 = $b.FiveUsed - $a.FiveUsed
+                        if ($d5 -ge 0.0) {
+                            $hasFive = $true
+                            $delta5 = $d5
+                        }
+                    }
+                } elseif ($frDiff -ge 17880.0 -and $b.FiveUsed -ge 0.0) {
+                    $t0 = $b.FiveResetUtc.AddHours(-5)
+                    if ($t0 -ge $a.AtUtc.AddSeconds(-120)) {
+                        $t0Epoch = ([DateTimeOffset]$t0).ToUnixTimeSeconds()
+                        $hasPreMsg = $false
+                        for ($mi = $bmStartHint; $mi -lt $bmCount; $mi++) {
+                            $mts = $brainMsgArr[$mi].ts
+                            if ($mts -gt $bEpoch -or $mts -gt $t0Epoch) { break }
+                            if ($mts -gt $aEpoch -and $mts -le $t0Epoch) { $hasPreMsg = $true; break }
+                        }
+                        if (-not $hasPreMsg) {
+                            $nearReset = ((($t0 - $a.AtUtc).TotalMinutes -le 15.0) -and (($a.AtUtc - $t0).TotalSeconds -le 120.0))
+                            $weekAligned = $false
+                            if (-not $nearReset -and $hasWeek) {
+                                $r0 = 4.0
+                                if ($hasSessCmd) {
+                                    $rPre = (Get-SessionsRatio -Samples $histSamples -UntilUtc $b.AtUtc -MinWeekPoints 3 -MinFivePoints 1)
+                                    if ($null -ne $rPre -and $rPre.ratio -gt 0) { $r0 = [double]$rPre.ratio }
+                                }
+                                if ([math]::Abs(($deltaW * $r0) - $b.FiveUsed) -le 1.5) { $weekAligned = $true }
+                            }
+                            if ($nearReset -or $weekAligned) {
+                                $hasFive = $true
+                                $delta5 = $b.FiveUsed
+                                if ($t0Epoch -gt $segWinStartEpoch) { $segWinStartEpoch = $t0Epoch }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (-not $hasFive -and -not $hasWeek) { continue }
+
+            $segN = 0.0; $segNNc = 0.0; $segC = 0.0; $minMsgEpoch = 0L
+            for ($mi = $bmStartHint; $mi -lt $bmCount; $mi++) {
+                $mItem = $brainMsgArr[$mi]
+                if ($mItem.ts -gt $bEpoch) { break }
+                if ($mItem.ts -le $segWinStartEpoch) { continue }
+                $segN += $mItem.n
+                $segNNc += $mItem.nNc
+                $segC += $mItem.c
+                if ($minMsgEpoch -eq 0L -or $mItem.ts -lt $minMsgEpoch) { $minMsgEpoch = $mItem.ts }
+            }
+            if ($segN -le 0.0 -or $segC -le 0.0 -or $minMsgEpoch -le 0L) { continue }
+
+            $minMsgUtc = [DateTimeOffset]::FromUnixTimeSeconds($minMsgEpoch).UtcDateTime
+            $idleMin = ($minMsgUtc - $a.AtUtc).TotalMinutes
+            [void]$brainSegs.Add([pscustomobject]@{
+                EndQuotaIdx  = -1
+                EndTaskId    = ""
+                EndMatUtc    = $b.AtUtc
+                SegN         = $segN
+                SegNNc       = $segNNc
+                SegC         = $segC
+                IdleMin      = $idleMin
+                IsSingleTask = $false
+                HasFive      = $hasFive
+                Delta5       = $delta5
+                FiveFrom     = $a.FiveUsed
+                FiveTo       = $b.FiveUsed
+                IsSyn5       = $false
+                HasWeek      = $hasWeek
+                DeltaW       = $deltaW
+                WeekFrom     = $a.WeekUsed
+                WeekTo       = $b.WeekUsed
+            })
+        }
+    }
+
+    if ($brainSegs.Count -gt 0) {
+        $earliestBrainUtc = [DateTimeOffset]::FromUnixTimeSeconds($brainMsgArr[0].ts).UtcDateTime
+        $combinedSegs = New-Object System.Collections.ArrayList
+        foreach ($tsg in $candidateSegs) {
+            if ($tsg.EndMatUtc -lt $earliestBrainUtc) { [void]$combinedSegs.Add($tsg) }
+        }
+        foreach ($bsg in $brainSegs) { [void]$combinedSegs.Add($bsg) }
+        $candidateSegs = New-Object System.Collections.ArrayList
+        foreach ($cs in @($combinedSegs.ToArray() | Sort-Object EndMatUtc)) { [void]$candidateSegs.Add($cs) }
+    }
+
     # 1.3 ~ 1.4, 4.1 ~ 4.3 각 작업 시점(measured_at)까지의 데이터만 사용해 결정적 추정치를 계산한다
     $evalAgyAtCutoff = {
         param([int]$MaxIdx, [datetime]$CutoffUtc)
@@ -1133,7 +1696,8 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
         $cand5 = New-Object System.Collections.ArrayList
         $l0Samples = New-Object System.Collections.ArrayList
         foreach ($s in $candidateSegs) {
-            if ($MaxIdx -ge 0 -and $s.EndQuotaIdx -gt $MaxIdx) { break }
+            if ($s.EndMatUtc -gt $CutoffUtc) { break }
+            if ($MaxIdx -ge 0 -and $s.EndQuotaIdx -ge 0 -and $s.EndQuotaIdx -gt $MaxIdx) { continue }
             if ($s.EndMatUtc -lt $winStart14 -or -not $s.HasFive) { continue }
             [void]$cand5.Add($s)
             if ($s.Delta5 -ge 2.0) {
@@ -1171,7 +1735,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             $expD5 = 100.0 * $s.SegC / $l0
             $isOutlier = ((($s.Delta5 - 1.0) -gt [math]::Max((2.0 * $expD5), ($expD5 + 2.0))) -or ($s.IdleMin -gt 30.0 -and ($s.Delta5 - $expD5) -gt 1.5))
             if ($isOutlier) {
-                $rejectedEndIdx[$s.EndQuotaIdx] = $true
+                if ($s.EndQuotaIdx -ge 0) { $rejectedEndIdx[$s.EndQuotaIdx] = $true }
                 continue
             }
             [void]$clean5.Add($s)
@@ -1180,22 +1744,26 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
 
         $l5c = 0.0
         $l5raw = 0.0
+        $l5rawNc = 0.0
         $fiveInitial = $false
         $fivePtsInt = [int][math]::Round($sumDelta5, [System.MidpointRounding]::AwayFromZero)
         if ($sumDelta5 -ge 10.0) {
             $sumWC = 0.0
             $sumWN = 0.0
+            $sumWNNc = 0.0
             $sumWD5 = 0.0
             foreach ($s in $clean5) {
                 $ageDays = [math]::Max(0.0, ($CutoffUtc - $s.EndMatUtc).TotalDays)
                 $g = [math]::Pow(2.0, -($ageDays / 7.0))
                 $sumWC += ($g * $s.SegC)
                 $sumWN += ($g * $s.SegN)
+                $sumWNNc += ($g * $(if ($null -ne $s.SegNNc) { [double]$s.SegNNc } else { 0.0 }))
                 $sumWD5 += ($g * $s.Delta5)
             }
             if ($sumWD5 -gt 0.0 -and $sumWC -gt 0.0 -and $sumWN -gt 0.0) {
                 $l5c = 100.0 * $sumWC / $sumWD5
                 $l5raw = 100.0 * $sumWN / $sumWD5
+                $l5rawNc = if ($sumWNNc -gt 0.0) { 100.0 * $sumWNNc / $sumWD5 } else { 0.0 }
                 $fiveInitial = ($sumDelta5 -lt 20.0)
             }
         }
@@ -1207,21 +1775,25 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
 
         $lwc = 0.0
         $lwraw = 0.0
-        if ($l5c -gt 0.0 -and $sumDelta5 -ge 20.0 -and $null -ne $sess -and $sess.week_points -gt 0) {
+        $lwrawNc = 0.0
+        if ($l5c -gt 0.0 -and $null -ne $sess -and $sess.week_points -gt 0) {
             $rExact = [double]$sess.five_points / [double]$sess.week_points
             if ($rExact -gt 0.0) {
                 $lwc = $rExact * $l5c
                 $lwraw = $rExact * $l5raw
+                $lwrawNc = $rExact * $l5rawNc
             }
         }
 
         return @{
             L5C            = $l5c
             L5Raw          = $l5raw
+            L5RawNc        = $l5rawNc
             FivePoints     = $fivePtsInt
             FiveInitial    = $fiveInitial
             LWC            = $lwc
             LWRaw          = $lwraw
+            LWRawNc        = $lwrawNc
             Sessions       = $sess
             RejectedEndIdx = $rejectedEndIdx
         }
@@ -1234,10 +1806,12 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
         $rejectedEndIdx = $ev.RejectedEndIdx
         $l5c = $ev.L5C
         $l5raw = $ev.L5Raw
+        $l5rawNc = if ($null -ne $ev.L5RawNc) { [double]$ev.L5RawNc } else { 0.0 }
         $fivePtsInt = $ev.FivePoints
         $fiveInitial = $ev.FiveInitial
         $lwc = $ev.LWC
         $lwraw = $ev.LWRaw
+        $lwrawNc = if ($null -ne $ev.LWRawNc) { [double]$ev.LWRawNc } else { 0.0 }
         $sess = $ev.Sessions
 
         $measured = $null
@@ -1266,13 +1840,47 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             WeekResetUtc = $q.WeekResetUtc
             L5C         = $l5c
             L5Raw       = $l5raw
+            L5RawNc     = $l5rawNc
             FivePoints  = $fivePtsInt
             FiveInitial = $fiveInitial
             LWC         = $lwc
             LWRaw       = $lwraw
+            LWRawNc     = $lwrawNc
             Sessions    = $sess
             Measured    = $measured
         })
+    }
+
+    # 마지막 task_quota 이후의 클린 세그먼트 끝점(및 최신 체크포인트)만 타임라인에 추가해 직접 세션 턴이 최신 분모를 쓰도록 한다.
+    if ($brainSegs.Count -gt 0 -and $allReadings.Count -gt 0) {
+        $lastQMat = if ($quotaList.Count -gt 0) { $quotaList[$quotaList.Count - 1].MatUtc } else { [datetime]::MinValue }
+        $segEndSet = @{}
+        foreach ($bs in $brainSegs) {
+            if ($bs.HasFive -or $bs.HasWeek) { $segEndSet[$bs.EndMatUtc.Ticks] = $true }
+        }
+        $lastRdAt = $allReadings[$allReadings.Count - 1].AtUtc
+        foreach ($rd in $allReadings) {
+            if ($rd.AtUtc -le $lastQMat) { continue }
+            if ($null -ne $nowUtcVal -and $rd.AtUtc -gt $nowUtcVal) { break }
+            if (-not $segEndSet.ContainsKey($rd.AtUtc.Ticks) -and $rd.AtUtc -ne $lastRdAt) { continue }
+            $evRd = & $evalAgyAtCutoff -1 $rd.AtUtc
+            [void]$rowResults.Add([pscustomobject]@{
+                Quota        = $null
+                AtUtc        = $rd.AtUtc
+                AtIso        = $rd.AtIso
+                WeekResetUtc = $rd.WeekResetUtc
+                L5C          = $evRd.L5C
+                L5Raw        = $evRd.L5Raw
+                L5RawNc      = $(if ($null -ne $evRd.L5RawNc) { [double]$evRd.L5RawNc } else { 0.0 })
+                FivePoints   = $evRd.FivePoints
+                FiveInitial  = $evRd.FiveInitial
+                LWC          = $evRd.LWC
+                LWRaw        = $evRd.LWRaw
+                LWRawNc      = $(if ($null -ne $evRd.LWRawNc) { [double]$evRd.LWRawNc } else { 0.0 })
+                Sessions     = $evRd.Sessions
+                Measured     = $null
+            })
+        }
     }
 
     # 3.7 같은 주간 창 안에서 임계치 미달 초기 카드를 해당 주간 창의 첫 수렴 추정치로 백필한다
@@ -1280,7 +1888,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
     $curWg = $null
     $curWgReset = [datetime]::MinValue
     foreach ($rr in $rowResults) {
-        $wr = $rr.Quota.WeekResetUtc
+        $wr = $rr.WeekResetUtc
         if ($null -eq $wr) {
             [void]$weekGroups.Add(@($rr))
             $curWg = $null
@@ -1299,13 +1907,16 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
     foreach ($wg in $weekGroups) {
         $first5 = $null
         $firstW = $null
+        $firstS = $null
         foreach ($rr in $wg) {
             if ($null -eq $first5 -and $rr.L5C -gt 0.0) { $first5 = $rr }
             if ($null -eq $firstW -and $rr.LWC -gt 0.0) { $firstW = $rr }
+            if ($null -eq $firstS -and $null -ne $rr.Sessions) { $firstS = $rr }
         }
 
         foreach ($rr in $wg) {
             $q = $rr.Quota
+            if ($null -eq $q) { continue }
             $tid = $q.TaskId
             $cardEnt = [ordered]@{
                 measured_at = $q.MatIso
@@ -1315,6 +1926,7 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             if ($rr.L5C -gt 0.0) {
                 $fh = [ordered]@{
                     est         = (Round-LimitEstimate $rr.L5Raw 3)
+                    est_nocache = (Round-LimitEstimate ([double]$rr.L5RawNc) 3)
                     est_cost    = [long][math]::Round($rr.L5C, [System.MidpointRounding]::AwayFromZero)
                     five_points = [int]$rr.FivePoints
                 }
@@ -1325,11 +1937,12 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             } elseif ($null -ne $first5) {
                 $fh = [ordered]@{
                     est          = (Round-LimitEstimate $first5.L5Raw 3)
+                    est_nocache  = (Round-LimitEstimate ([double]$first5.L5RawNc) 3)
                     est_cost     = [long][math]::Round($first5.L5C, [System.MidpointRounding]::AwayFromZero)
                     five_points  = [int]$first5.FivePoints
                     stale        = $true
                     backfill     = $true
-                    estimated_at = $first5.Quota.MatIso
+                    estimated_at = $first5.AtIso
                 }
                 if ($null -ne $q.FiveUsed) { $fh["used_pct"] = [math]::Round($q.FiveUsed, 1) }
                 if ($q.TaskCost -gt 0.0) { $fh["share_pct"] = [math]::Round((100.0 * $q.TaskCost / $first5.L5C), 2) }
@@ -1340,27 +1953,35 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
             $effSess = $null
             if ($rr.LWC -gt 0.0) {
                 $wk = [ordered]@{
-                    est      = (Round-LimitEstimate $rr.LWRaw 3)
-                    est_cost = [long][math]::Round($rr.LWC, [System.MidpointRounding]::AwayFromZero)
+                    est         = (Round-LimitEstimate $rr.LWRaw 3)
+                    est_nocache = (Round-LimitEstimate ([double]$rr.LWRawNc) 3)
+                    est_cost    = [long][math]::Round($rr.LWC, [System.MidpointRounding]::AwayFromZero)
                 }
                 if ($null -ne $q.WeekUsed) { $wk["used_pct"] = [math]::Round($q.WeekUsed, 1) }
                 if ($q.TaskCost -gt 0.0) { $wk["share_pct"] = [math]::Round((100.0 * $q.TaskCost / $rr.LWC), 2) }
+                if ($rr.FiveInitial) { $wk["initial"] = $true }
                 $cardEnt["weekly"] = $wk
                 $effSess = $rr.Sessions
             } elseif ($null -ne $firstW) {
                 $wk = [ordered]@{
                     est          = (Round-LimitEstimate $firstW.LWRaw 3)
+                    est_nocache  = (Round-LimitEstimate ([double]$firstW.LWRawNc) 3)
                     est_cost     = [long][math]::Round($firstW.LWC, [System.MidpointRounding]::AwayFromZero)
                     stale        = $true
                     backfill     = $true
-                    estimated_at = $firstW.Quota.MatIso
+                    estimated_at = $firstW.AtIso
                 }
                 if ($null -ne $q.WeekUsed) { $wk["used_pct"] = [math]::Round($q.WeekUsed, 1) }
                 if ($q.TaskCost -gt 0.0) { $wk["share_pct"] = [math]::Round((100.0 * $q.TaskCost / $firstW.LWC), 2) }
+                if ($firstW.FiveInitial) { $wk["initial"] = $true }
                 $cardEnt["weekly"] = $wk
                 $effSess = $firstW.Sessions
             }
 
+            if ($null -eq $effSess) {
+                if ($null -ne $rr.Sessions) { $effSess = $rr.Sessions }
+                elseif ($null -ne $firstS) { $effSess = $firstS.Sessions }
+            }
             if ($null -ne $effSess) { $cardEnt["sessions"] = $effSess }
             if ($null -ne $rr.Measured) { $cardEnt["measured"] = $rr.Measured }
 
@@ -1371,11 +1992,23 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
     # 실시간 최신 한도 추정치는 마지막 행의 비-백필(현재 시점 임계치 충족) 값만 사용한다 ($NowUtc 전달 시 14일 만료·리셋 시각을 함께 적용)
     $latest = [ordered]@{}
     $latestBasis = @{ five_points = 0; week_points = 0; sessions_five_points = 0 }
-    if ($rowResults.Count -gt 0) {
-        $lastRr = $rowResults[$rowResults.Count - 1]
-        $lq = $lastRr.Quota
-        $liveCutoff = if ($null -ne $nowUtcVal -and $nowUtcVal -ge $lq.MatUtc) { $nowUtcVal } else { $lq.MatUtc }
-        $liveView = if ($null -ne $nowUtcVal) { & $evalAgyAtCutoff -1 $liveCutoff } else { $lastRr }
+    $latestRd = $null
+    if ($allReadings.Count -gt 0) {
+        for ($ri = $allReadings.Count - 1; $ri -ge 0; $ri--) {
+            if ($null -eq $nowUtcVal -or $allReadings[$ri].AtUtc -le $nowUtcVal) {
+                $latestRd = $allReadings[$ri]
+                break
+            }
+        }
+    }
+    if ($null -eq $latestRd -and $rowResults.Count -gt 0 -and $null -ne $rowResults[$rowResults.Count - 1].Quota) {
+        $lq0 = $rowResults[$rowResults.Count - 1].Quota
+        $latestRd = [pscustomobject]@{ AtUtc = $lq0.MatUtc; AtIso = $lq0.MatIso; FiveUsed = $lq0.FiveUsed; FiveResetUtc = $lq0.FiveResetUtc; WeekUsed = $lq0.WeekUsed; WeekResetUtc = $lq0.WeekResetUtc }
+    }
+    if ($null -ne $latestRd) {
+        $lastRr = if ($rowResults.Count -gt 0) { $rowResults[$rowResults.Count - 1] } else { $null }
+        $liveCutoff = if ($null -ne $nowUtcVal -and $nowUtcVal -ge $latestRd.AtUtc) { $nowUtcVal } else { $latestRd.AtUtc }
+        $liveView = if ($null -ne $nowUtcVal -or $null -eq $lastRr -or $liveCutoff -gt $lastRr.AtUtc) { & $evalAgyAtCutoff -1 $liveCutoff } else { $lastRr }
         $latestBasis.five_points = [int]$liveView.FivePoints
         if ($liveView.Sessions) {
             $latestBasis.week_points = [int]$liveView.Sessions.week_points
@@ -1387,26 +2020,76 @@ function Get-AgyTaskEstimatesInternal([string]$DbPath, [string]$RuntimeDir = "",
                 $latestBasis.sessions_five_points = [int]$unSess.five_points
             }
         }
-        $fiveNotExpired = ($null -eq $nowUtcVal) -or ($null -ne $lq.FiveResetUtc -and $lq.FiveResetUtc -gt $nowUtcVal)
-        $weekNotExpired = ($null -eq $nowUtcVal) -or ($null -ne $lq.WeekResetUtc -and $lq.WeekResetUtc -gt $nowUtcVal)
+        $fiveNotExpired = ($null -eq $nowUtcVal) -or ($null -ne $latestRd.FiveResetUtc -and $latestRd.FiveResetUtc -gt $nowUtcVal)
+        $weekNotExpired = ($null -eq $nowUtcVal) -or ($null -ne $latestRd.WeekResetUtc -and $latestRd.WeekResetUtc -gt $nowUtcVal)
         if ($liveView.L5C -gt 0.0) {
             $lfh = [ordered]@{
                 est         = (Round-LimitEstimate $liveView.L5Raw 3)
+                est_nocache = (Round-LimitEstimate ([double]$liveView.L5RawNc) 3)
                 est_cost    = [long][math]::Round($liveView.L5C, [System.MidpointRounding]::AwayFromZero)
                 five_points = [int]$liveView.FivePoints
             }
-            if ($null -ne $lq.FiveUsed -and $fiveNotExpired) { $lfh["used_pct"] = [math]::Round($lq.FiveUsed, 1) }
+            if ($null -ne $latestRd.FiveUsed -and $fiveNotExpired) {
+                $lfh["used_pct"] = [math]::Round($latestRd.FiveUsed, 1)
+                if ($null -ne $latestRd.FiveResetUtc) { $lfh["resets_at"] = $latestRd.FiveResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") }
+            }
+            if ($brainMsgArr.Count -gt 0 -and $fiveNotExpired -and $null -ne $latestRd.FiveResetUtc) {
+                $winStartEp = ([DateTimeOffset]$latestRd.FiveResetUtc.AddHours(-5)).ToUnixTimeSeconds()
+                $winEndEp = ([DateTimeOffset]$liveCutoff).ToUnixTimeSeconds()
+                $winCost = 0.0
+                foreach ($bm in $brainMsgArr) {
+                    if ($bm.ts -gt $winEndEp) { break }
+                    if ($bm.ts -ge $winStartEp) { $winCost += $bm.c }
+                }
+                if ($winCost -gt 0.0) {
+                    $trPct = [math]::Round((100.0 * $winCost / $liveView.L5C), 1)
+                    $lfh["window_tracked_pct"] = $trPct
+                    if ($null -ne $latestRd.FiveUsed -and $latestRd.FiveUsed -ge 1.0) {
+                        $lfh["window_coverage_pct"] = [math]::Round((100.0 * $trPct / $latestRd.FiveUsed), 1)
+                    }
+                }
+            }
             if ($liveView.FiveInitial) { $lfh["initial"] = $true }
             $latest["five_hour"] = $lfh
         }
         if ($liveView.LWC -gt 0.0) {
             $lwk = [ordered]@{
-                est      = (Round-LimitEstimate $liveView.LWRaw 3)
-                est_cost = [long][math]::Round($liveView.LWC, [System.MidpointRounding]::AwayFromZero)
+                est         = (Round-LimitEstimate $liveView.LWRaw 3)
+                est_nocache = (Round-LimitEstimate ([double]$liveView.LWRawNc) 3)
+                est_cost    = [long][math]::Round($liveView.LWC, [System.MidpointRounding]::AwayFromZero)
             }
-            if ($null -ne $lq.WeekUsed -and $weekNotExpired) { $lwk["used_pct"] = [math]::Round($lq.WeekUsed, 1) }
+            if ($null -ne $latestRd.WeekUsed -and $weekNotExpired) {
+                $lwk["used_pct"] = [math]::Round($latestRd.WeekUsed, 1)
+                if ($null -ne $latestRd.WeekResetUtc) { $lwk["resets_at"] = $latestRd.WeekResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") }
+            }
+            if ($liveView.FiveInitial) { $lwk["initial"] = $true }
             $latest["weekly"] = $lwk
-            if ($null -ne $liveView.Sessions) { $latest["sessions"] = $liveView.Sessions }
+        }
+        if ($null -ne $liveView.Sessions) { $latest["sessions"] = $liveView.Sessions }
+
+        # 마지막 타임라인 노드 이후 usage-history.jsonl 에 새 측정이 쌓여 같은 주간 창 안에서 주간·세션 추정치가 생겼으면 타임라인에도 반영한다
+        $lastNodeAt = if ($null -ne $lastRr) { $lastRr.AtUtc } else { [datetime]::MinValue }
+        if ($liveCutoff -gt $lastNodeAt -and $weekNotExpired -and ($liveView.LWC -gt 0.0 -or $null -ne $liveView.Sessions)) {
+            $liveNode = [pscustomobject]@{
+                Quota        = $(if ($null -ne $lastRr) { $lastRr.Quota } else { $null })
+                AtUtc        = $liveCutoff
+                AtIso        = $liveCutoff.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                WeekResetUtc = $latestRd.WeekResetUtc
+                L5C          = $liveView.L5C
+                L5Raw        = $liveView.L5Raw
+                L5RawNc      = $(if ($null -ne $liveView.L5RawNc) { [double]$liveView.L5RawNc } else { 0.0 })
+                FivePoints   = $liveView.FivePoints
+                FiveInitial  = $liveView.FiveInitial
+                LWC          = $liveView.LWC
+                LWRaw        = $liveView.LWRaw
+                LWRawNc      = $(if ($null -ne $liveView.LWRawNc) { [double]$liveView.LWRawNc } else { 0.0 })
+                Sessions     = $liveView.Sessions
+                Measured     = $null
+            }
+            [void]$rowResults.Add($liveNode)
+            if ($weekGroups.Count -gt 0 -and $weekGroups[$weekGroups.Count - 1] -is [System.Collections.ArrayList]) {
+                [void]$weekGroups[$weekGroups.Count - 1].Add($liveNode)
+            }
         }
     }
 
@@ -1464,16 +2147,19 @@ function Get-LimitsEstimateAtTime($Timeline, $WeekGroups, [datetime]$RefUtc) {
 
     $first5 = $null
     $firstW = $null
+    $firstS = $null
     if ($null -ne $matchWg) {
         foreach ($x in $matchWg) {
             if ($null -eq $first5 -and $x.L5C -gt 0.0) { $first5 = $x }
             if ($null -eq $firstW -and $x.LWC -gt 0.0) { $firstW = $x }
+            if ($null -eq $firstS -and $null -ne $x.Sessions) { $firstS = $x }
         }
     }
 
     if ($null -ne $rr -and $rr.L5C -gt 0.0) {
         $fh = [ordered]@{
             est         = (Round-LimitEstimate $rr.L5Raw 3)
+            est_nocache = (Round-LimitEstimate ([double]$rr.L5RawNc) 3)
             est_cost    = [long][math]::Round($rr.L5C, [System.MidpointRounding]::AwayFromZero)
             five_points = [int]$rr.FivePoints
         }
@@ -1482,6 +2168,7 @@ function Get-LimitsEstimateAtTime($Timeline, $WeekGroups, [datetime]$RefUtc) {
     } elseif ($null -ne $first5) {
         $fh = [ordered]@{
             est          = (Round-LimitEstimate $first5.L5Raw 3)
+            est_nocache  = (Round-LimitEstimate ([double]$first5.L5RawNc) 3)
             est_cost     = [long][math]::Round($first5.L5C, [System.MidpointRounding]::AwayFromZero)
             five_points  = [int]$first5.FivePoints
             backfill     = $true
@@ -1492,23 +2179,41 @@ function Get-LimitsEstimateAtTime($Timeline, $WeekGroups, [datetime]$RefUtc) {
     }
 
     if ($null -ne $rr -and $rr.LWC -gt 0.0) {
-        $res.weekly = [ordered]@{
-            est      = (Round-LimitEstimate $rr.LWRaw 3)
-            est_cost = [long][math]::Round($rr.LWC, [System.MidpointRounding]::AwayFromZero)
+        $wk = [ordered]@{
+            est         = (Round-LimitEstimate $rr.LWRaw 3)
+            est_nocache = (Round-LimitEstimate ([double]$rr.LWRawNc) 3)
+            est_cost    = [long][math]::Round($rr.LWC, [System.MidpointRounding]::AwayFromZero)
         }
+        if ($rr.FiveInitial) { $wk["initial"] = $true }
+        $res.weekly = $wk
         $res.sessions = $rr.Sessions
     } elseif ($null -ne $firstW) {
-        $res.weekly = [ordered]@{
+        $wk = [ordered]@{
             est          = (Round-LimitEstimate $firstW.LWRaw 3)
+            est_nocache  = (Round-LimitEstimate ([double]$firstW.LWRawNc) 3)
             est_cost     = [long][math]::Round($firstW.LWC, [System.MidpointRounding]::AwayFromZero)
             backfill     = $true
             estimated_at = $firstW.AtIso
         }
+        if ($firstW.FiveInitial) { $wk["initial"] = $true }
+        $res.weekly = $wk
         if ($null -ne $firstW.Sessions) {
             $sCopy = [ordered]@{}
             foreach ($sk in $firstW.Sessions.Keys) { $sCopy[$sk] = $firstW.Sessions[$sk] }
             $sCopy["backfill"] = $true
             $sCopy["estimated_at"] = $firstW.AtIso
+            $res.sessions = $sCopy
+        }
+    }
+
+    if ($null -eq $res.sessions) {
+        if ($null -ne $rr -and $null -ne $rr.Sessions) {
+            $res.sessions = $rr.Sessions
+        } elseif ($null -ne $firstS -and $null -ne $firstS.Sessions) {
+            $sCopy = [ordered]@{}
+            foreach ($sk in $firstS.Sessions.Keys) { $sCopy[$sk] = $firstS.Sessions[$sk] }
+            $sCopy["backfill"] = $true
+            $sCopy["estimated_at"] = $firstS.AtIso
             $res.sessions = $sCopy
         }
     }
@@ -1674,12 +2379,14 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
     foreach ($gm in $rawMsgs) {
         $nVal = [double]([long]$gm.i + [long]$gm.cc + [long]$gm.cr + [long]$gm.o)
         if ($nVal -le 0.0) { continue }
-        $cVal = Get-ClaudeMessageCostUnits $gm.m ([double]$gm.i) ([double]$gm.cc) ([double]$gm.cr) ([double]$gm.o) $costCfg
+        $nNcVal = [double]([long]$gm.i + [long]$gm.cc + [long]$gm.o)
+        $cVal = Get-ClaudeMessageCostUnits $gm.m ([double]$gm.i) ([double]$gm.cc) ([double]$gm.cr) ([double]$gm.o) $costCfg ([double]$gm.c1)
         if ($cVal -le 0.0) { continue }
         [void]$msgArr.Add([pscustomobject]@{
-            ts = [long]$gm.ts
-            n  = $nVal
-            c  = $cVal
+            ts  = [long]$gm.ts
+            n   = $nVal
+            nNc = $nNcVal
+            c   = $cVal
         })
     }
 
@@ -1763,6 +2470,7 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
         if (-not $hasFive -and -not $hasWeek) { continue }
 
         $segN = 0.0
+        $segNNc = 0.0
         $segC = 0.0
         $minMsgEpoch = 0L
         for ($mi = $mStartHint; $mi -lt $mCount; $mi++) {
@@ -1770,6 +2478,7 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
             if ($mItem.ts -gt $bEpoch) { break }
             if ($mItem.ts -le $segWinStartEpoch) { continue }
             $segN += $mItem.n
+            $segNNc += $mItem.nNc
             $segC += $mItem.c
             if ($minMsgEpoch -eq 0L -or $mItem.ts -lt $minMsgEpoch) { $minMsgEpoch = $mItem.ts }
         }
@@ -1778,16 +2487,26 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
         $minMsgUtc = [DateTimeOffset]::FromUnixTimeSeconds($minMsgEpoch).UtcDateTime
         $idleMin = ($minMsgUtc - $a.AtUtc).TotalMinutes
 
+        $nextSameFiveWin = $false
+        if (($ri + 1) -lt $readingList.Count) {
+            $nxt = $readingList[$ri + 1]
+            if ($null -ne $b.FiveResetUtc -and $null -ne $nxt.FiveResetUtc -and [math]::Abs(($nxt.FiveResetUtc - $b.FiveResetUtc).TotalSeconds) -le 120.0) {
+                $nextSameFiveWin = $true
+            }
+        }
+
         [void]$candidateSegs.Add([pscustomobject]@{
-            EndIdx    = $ri
-            EndAtUtc  = $b.AtUtc
-            SegN      = $segN
-            SegC      = $segC
-            IdleMin   = $idleMin
-            HasFive   = $hasFive
-            Delta5    = $delta5
-            HasWeek   = $hasWeek
-            DeltaW    = $deltaW
+            EndIdx          = $ri
+            EndAtUtc        = $b.AtUtc
+            SegN            = $segN
+            SegNNc          = $segNNc
+            SegC            = $segC
+            IdleMin         = $idleMin
+            HasFive         = $hasFive
+            Delta5          = $delta5
+            HasWeek         = $hasWeek
+            DeltaW          = $deltaW
+            NextSameFiveWin = $nextSameFiveWin
         })
     }
 
@@ -1832,7 +2551,9 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
         $sumDelta5 = 0.0
         foreach ($s in $cand5) {
             $expD5 = 100.0 * $s.SegC / $l0
-            $isOutlier = ((($s.Delta5 - 1.0) -gt [math]::Max((2.0 * $expD5), ($expD5 + 2.0))) -or ($s.IdleMin -gt 30.0 -and ($s.Delta5 - $expD5) -gt 1.5))
+            $isOutlier = ((($s.Delta5 - 1.0) -gt [math]::Max((2.0 * $expD5), ($expD5 + 2.0))) -or
+                ($s.IdleMin -gt 30.0 -and ($s.Delta5 - $expD5) -gt 1.5) -or
+                ($s.Delta5 -eq 0.0 -and (-not $s.NextSameFiveWin -or $expD5 -gt 1.5)))
             if ($isOutlier) { continue }
             [void]$clean5.Add($s)
             $sumDelta5 += $s.Delta5
@@ -1840,22 +2561,26 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
 
         $l5c = 0.0
         $l5raw = 0.0
+        $l5rawNc = 0.0
         $fiveInitial = $false
         $fivePtsInt = [int][math]::Round($sumDelta5, [System.MidpointRounding]::AwayFromZero)
         if ($sumDelta5 -ge 10.0) {
             $sumWC = 0.0
             $sumWN = 0.0
+            $sumWNNc = 0.0
             $sumWD5 = 0.0
             foreach ($s in $clean5) {
                 $ageDays = [math]::Max(0.0, ($CutoffUtc - $s.EndAtUtc).TotalDays)
                 $g = [math]::Pow(2.0, -($ageDays / 7.0))
                 $sumWC += ($g * $s.SegC)
                 $sumWN += ($g * $s.SegN)
+                $sumWNNc += ($g * $(if ($null -ne $s.SegNNc) { [double]$s.SegNNc } else { 0.0 }))
                 $sumWD5 += ($g * $s.Delta5)
             }
             if ($sumWD5 -gt 0.0 -and $sumWC -gt 0.0 -and $sumWN -gt 0.0) {
                 $l5c = 100.0 * $sumWC / $sumWD5
                 $l5raw = 100.0 * $sumWN / $sumWD5
+                $l5rawNc = if ($sumWNNc -gt 0.0) { 100.0 * $sumWNNc / $sumWD5 } else { 0.0 }
                 $fiveInitial = ($sumDelta5 -lt 20.0)
             }
         }
@@ -1871,11 +2596,13 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
 
         $lwc = 0.0
         $lwraw = 0.0
-        if ($l5c -gt 0.0 -and $sumDelta5 -ge 20.0 -and $null -ne $sess -and $sess.week_points -gt 0) {
+        $lwrawNc = 0.0
+        if ($l5c -gt 0.0 -and $null -ne $sess -and $sess.week_points -gt 0) {
             $rExact = [double]$sess.five_points / [double]$sess.week_points
             if ($rExact -gt 0.0) {
                 $lwc = $rExact * $l5c
                 $lwraw = $rExact * $l5raw
+                $lwrawNc = $rExact * $l5rawNc
             }
         }
 
@@ -1885,10 +2612,12 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
             WeekResetUtc = $WeekResetVal
             L5C          = $l5c
             L5Raw        = $l5raw
+            L5RawNc      = $l5rawNc
             FivePoints   = $fivePtsInt
             FiveInitial  = $fiveInitial
             LWC          = $lwc
             LWRaw        = $lwraw
+            LWRawNc      = $lwrawNc
             Sessions     = $sess
             UnSess       = $unSess
         }
@@ -1940,6 +2669,7 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
     if ($liveRr.L5C -gt 0.0) {
         $lfh = [ordered]@{
             est         = (Round-LimitEstimate $liveRr.L5Raw 3)
+            est_nocache = (Round-LimitEstimate ([double]$liveRr.L5RawNc) 3)
             est_cost    = [long][math]::Round($liveRr.L5C, [System.MidpointRounding]::AwayFromZero)
             five_points = [int]$liveRr.FivePoints
         }
@@ -1948,20 +2678,38 @@ function Get-ClaudeLimitsEstimatesInternal([string]$RuntimeDir, [string]$Project
             $lfh["used_pct"] = [math]::Round($lastReading.FiveUsed, 1)
             $lfh["resets_at"] = $lastReading.FiveResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
+        if ($msgArr.Count -gt 0 -and $null -ne $lastReading.FiveResetUtc -and $lastReading.FiveResetUtc -gt $now) {
+            $winStartEp = ([DateTimeOffset]$lastReading.FiveResetUtc.AddHours(-5)).ToUnixTimeSeconds()
+            $winEndEp = ([DateTimeOffset]$liveCutoff).ToUnixTimeSeconds()
+            $winCost = 0.0
+            foreach ($cm in $msgArr) {
+                if ($cm.ts -gt $winEndEp) { break }
+                if ($cm.ts -ge $winStartEp) { $winCost += $cm.c }
+            }
+            if ($winCost -gt 0.0) {
+                $trPct = [math]::Round((100.0 * $winCost / $liveRr.L5C), 1)
+                $lfh["window_tracked_pct"] = $trPct
+                if ($null -ne $lastReading.FiveUsed -and $lastReading.FiveUsed -ge 1.0) {
+                    $lfh["window_coverage_pct"] = [math]::Round((100.0 * $trPct / $lastReading.FiveUsed), 1)
+                }
+            }
+        }
         $latest["five_hour"] = $lfh
     }
     if ($liveRr.LWC -gt 0.0) {
         $lwk = [ordered]@{
-            est      = (Round-LimitEstimate $liveRr.LWRaw 3)
-            est_cost = [long][math]::Round($liveRr.LWC, [System.MidpointRounding]::AwayFromZero)
+            est         = (Round-LimitEstimate $liveRr.LWRaw 3)
+            est_nocache = (Round-LimitEstimate ([double]$liveRr.LWRawNc) 3)
+            est_cost    = [long][math]::Round($liveRr.LWC, [System.MidpointRounding]::AwayFromZero)
         }
+        if ($liveRr.FiveInitial) { $lwk["initial"] = $true }
         if ($null -ne $lastReading.WeekUsed -and $null -ne $lastReading.WeekResetUtc -and $lastReading.WeekResetUtc -gt $now) {
             $lwk["used_pct"] = [math]::Round($lastReading.WeekUsed, 1)
             $lwk["resets_at"] = $lastReading.WeekResetUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
         $latest["seven_day"] = $lwk
-        if ($null -ne $liveRr.Sessions) { $latest["sessions"] = $liveRr.Sessions }
     }
+    if ($null -ne $liveRr.Sessions) { $latest["sessions"] = $liveRr.Sessions }
 
     $res = @{
         Timeline   = @($rowResults.ToArray())
@@ -1979,102 +2727,18 @@ function Get-LatestClaudeLimitsEstimate([string]$RuntimeDir, [string]$ProjectsDi
     return $res.Latest
 }
 
-function Get-AgyTaskEstimates([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue) {
-    $res = (Get-AgyTaskEstimatesInternal $DbPath $RuntimeDir $NowUtc)
+function Get-AgyTaskEstimates([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue, $AgyBrainDirs = $null) {
+    $res = (Get-AgyTaskEstimatesInternal $DbPath $RuntimeDir $NowUtc $AgyBrainDirs)
     return $res.Estimates
 }
 
-function Get-LatestAgyLimitsEstimate([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue) {
-    $res = (Get-AgyTaskEstimatesInternal $DbPath $RuntimeDir $NowUtc)
+function Get-LatestAgyLimitsEstimate([string]$DbPath, [string]$RuntimeDir = "", [datetime]$NowUtc = [datetime]::MinValue, $AgyBrainDirs = $null) {
+    $res = (Get-AgyTaskEstimatesInternal $DbPath $RuntimeDir $NowUtc $AgyBrainDirs)
     return $res.Latest
 }
 
-# 마지막 유효 한도 추정치 파일(limits-last.json)을 읽는다. 숫자와 ISO 시각만 허용한다.
-function Read-LimitsLastFile([string]$LastFile) {
-    $res = [ordered]@{}
-    if (-not $LastFile -or -not (Test-Path -LiteralPath $LastFile -PathType Leaf)) { return $res }
-    try {
-        $fs = [System.IO.File]::Open($LastFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
-        try {
-            $raw = $sr.ReadToEnd().TrimStart([char]0xFEFF)
-        } finally {
-            $sr.Dispose()
-        }
-        if (-not $raw.Trim()) { return $res }
-        $obj = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-        if ($null -eq $obj) { return $res }
-        $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
-        $schema = [ordered]@{
-            claude = @("five_hour", "seven_day")
-        }
-        foreach ($src in $schema.Keys) {
-            if (-not $obj.PSObject.Properties[$src] -or $null -eq $obj.$src) { continue }
-            $srcObj = $obj.$src
-            $srcOut = [ordered]@{}
-            foreach ($wk in $schema[$src]) {
-                if (-not $srcObj.PSObject.Properties[$wk] -or $null -eq $srcObj.$wk) { continue }
-                $e = $srcObj.$wk
-                $estVal = 0L
-                if ($null -eq $e.est -or ($e.est -is [bool]) -or ($e.est -is [string])) { continue }
-                try { $estVal = [long]$e.est } catch { continue }
-                if ($estVal -le 0) { continue }
-                $atStr = [string]$e.estimated_at
-                if (-not $atStr) { continue }
-                $dt = [datetime]::MinValue
-                if (-not [datetime]::TryParse($atStr, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) { continue }
-                $srcOut[$wk] = [ordered]@{
-                    est          = $estVal
-                    estimated_at = $dt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-                }
-            }
-            if ($srcOut.Count -gt 0) { $res[$src] = $srcOut }
-        }
-    } catch {
-        return [ordered]@{}
-    }
-    return $res
-}
-
-# 마지막 유효 한도 추정치 파일(limits-last.json)을 원자적으로 저장한다. 숫자와 ISO 시각만 기록한다.
-function Write-LimitsLastFile([string]$LastFile, $Data) {
-    if (-not $LastFile -or -not $Data) { return }
-    $styles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
-    $schema = [ordered]@{
-        claude = @("five_hour", "seven_day")
-    }
-    $clean = [ordered]@{}
-    foreach ($src in $schema.Keys) {
-        if (-not $Data.Contains($src)) { continue }
-        $srcMap = $Data.Item($src)
-        if (-not $srcMap) { continue }
-        $srcClean = [ordered]@{}
-        foreach ($wk in $schema[$src]) {
-            if (-not $srcMap.Contains($wk)) { continue }
-            $e = $srcMap.Item($wk)
-            if (-not $e) { continue }
-            $estVal = 0L
-            try { $estVal = [long]$e.est } catch { continue }
-            if ($estVal -le 0) { continue }
-            $dt = [datetime]::MinValue
-            if (-not [datetime]::TryParse([string]$e.estimated_at, [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$dt)) { continue }
-            $srcClean[$wk] = [ordered]@{
-                est          = $estVal
-                estimated_at = $dt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            }
-        }
-        if ($srcClean.Count -gt 0) { $clean[$src] = $srcClean }
-    }
-    if ($clean.Count -eq 0) { return }
-
-    $json = ConvertTo-Json -InputObject $clean -Depth 4 -Compress
-    Write-AtomicViewerJsonFile $LastFile $json
-}
-
-# 한도 추정 스냅샷을 계산한다.
 # Claude · agy 의 5시간 / 주간 추정 한도 스냅샷을 계산한다.
 # 반환: @{ claude = @{ five_hour = @{ est; used_pct; resets_at }; seven_day = @{...} }; gemini = @{ five_hour = ...; weekly = ... } }
-# 새 계산이 비어 있는 창은 <runtime dir>\limits-last.json 의 마지막 유효 추정치를 stale=true 로 돌려준다.
 if ($null -eq $script:UsageHistorySeedAttempted) { $script:UsageHistorySeedAttempted = @{} }
 
 function Ensure-UsageHistoryLoadedAndSeeded([string]$RuntimeDir, [string]$DbPath) {

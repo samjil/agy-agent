@@ -934,7 +934,7 @@ function Get-AntigravitySessionTree([string]$AppDir = '') {
         $wkRaw = if ($null -ne $r['workspace_uris'] -and $r['workspace_uris'] -isnot [DBNull]) { ([string]$r['workspace_uris']).Trim() } else { '' }
         if ($wkRaw) {
             try {
-                $wkArr = @(ConvertFrom-Json -InputObject $wkRaw)
+                $wkArr = @((ConvertFrom-Json -InputObject $wkRaw) | ForEach-Object { $_ })
                 if ($wkArr.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$wkArr[0])) {
                     $wk = ConvertFrom-AgyWorkspaceUri ([string]$wkArr[0])
                 }

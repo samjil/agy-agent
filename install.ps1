@@ -297,6 +297,20 @@ foreach ($sName in $targetSkills) {
     Write-Host "[+] 공용 스킬 저장소 배치 완료: $sName (SKILL.md)" -ForegroundColor Green
 }
 
+# Antigravity 전역 부계정 자동 위임 플러그인 배치 (~/.gemini/config/plugins/samjil-delegate-sub/)
+$srcAgyPlugin = Join-Path $SkillsSourceDir "runtime\delegate-agy\plugin"
+if (Test-Path -LiteralPath $srcAgyPlugin -PathType Container) {
+    $dstAgyPlugin = Join-Path $env:USERPROFILE ".gemini\config\plugins\samjil-delegate-sub"
+    New-Item -ItemType Directory -Force -Path $dstAgyPlugin | Out-Null
+    Copy-Item -Recurse -Force -Path (Join-Path $srcAgyPlugin "*") -Destination $dstAgyPlugin
+    Write-Host "[+] Antigravity 전역 위임 플러그인 배치 완료: $dstAgyPlugin" -ForegroundColor Green
+}
+$legacyAgyRule = Join-Path $env:USERPROFILE ".gemini\config\rules\samjil-delegate-sub.md"
+if (Test-Path -LiteralPath $legacyAgyRule -PathType Leaf) {
+    Remove-Item -Force -LiteralPath $legacyAgyRule -ErrorAction SilentlyContinue
+    Write-Host "[+] 기존 레거시 Antigravity 위임 규칙 정리: $legacyAgyRule" -ForegroundColor Green
+}
+
 # -----------------------------------------------------------------------------
 # 3. 부속 도구 및 스크립트, 웹 파일 설치 (~/.samjil/)
 # -----------------------------------------------------------------------------

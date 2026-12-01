@@ -357,6 +357,15 @@ function Test-AgySubSlotBlocked([hashtable]$Layout, [datetime]$NowUtc) {
     $nowU = $NowUtc.ToUniversalTime()
     $state = Read-BridgeJson $Layout.StateFile
     if ($null -ne $state) {
+        if ([bool](Get-AgySubObjProp $state "auth_required" $false)) {
+            $recoveredAuth = $false
+            if (Test-Path -LiteralPath $Layout.RefreshSignal -PathType Leaf) {
+                $sigUtc = (Get-Item -LiteralPath $Layout.RefreshSignal).LastWriteTimeUtc
+                $updUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $state "updated_at" ""))
+                if ($null -eq $updUtc -or $sigUtc -ge $updUtc) { $recoveredAuth = $true }
+            }
+            if (-not $recoveredAuth) { return $true }
+        }
         $coolUntil = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $state "cooldown_until" ""))
         if ($null -ne $coolUntil -and $nowU -lt $coolUntil) {
             $recoveredByRefresh = $false

@@ -161,9 +161,10 @@ function Test-AgyFallbackError([string]$ErrorText, [string]$Model) {
 #   @mode:    실행 모드(plan · accept-edits · auto -> --mode 인자)
 #   @raw:     true 면 워처가 표준 규칙(DO NOT COMMIT 등, agy-rules.ps1)을 프롬프트에 자동으로 붙이지 않는다
 #   @upgrade: true 면 @session 으로 이어가는 대화에 다른 @model 을 줘도 오류 대신 "모델 승격"을 한다: 새 대화를 시작하고 이전 질문·답 글을 지시문 위에 붙인다(Resolve-RequestedModel)
-# 반환: @{ Cwd; Session; Model; Cmd; Mode; Raw; Upgrade; Prompt }  (Cwd 는 폴더 배열이고 없으면 빈 배열, Session/Model/Cmd/Mode 는 없으면 $null, Raw/Upgrade 는 $true/$false)
+#   @account: 실행 계정을 명시적으로 지정한다(sub-auto · sub1 · sub2 등). 지정 시 모델 계열 제한 없이 해당 부계정으로만 실행하며 주 계정으로 폴백하지 않는다
+# 반환: @{ Cwd; Session; Model; Cmd; Mode; Raw; Upgrade; Account; Prompt }  (Cwd 는 폴더 배열이고 없으면 빈 배열, Session/Model/Cmd/Mode/Account 는 없으면 $null, Raw/Upgrade 는 $true/$false)
 function ConvertFrom-TaskDirectives([string]$rawText) {
-    $cwdRaw = New-Object System.Collections.ArrayList; $session = $null; $model = $null; $cmd = $null; $mode = $null; $raw = $false; $upgrade = $false
+    $cwdRaw = New-Object System.Collections.ArrayList; $session = $null; $model = $null; $cmd = $null; $mode = $null; $raw = $false; $upgrade = $false; $account = $null
     $prompt = $rawText
     while ($prompt.Length -gt 0) {
         $firstLine = ($prompt -split "`r?`n", 2)[0]
@@ -183,13 +184,15 @@ function ConvertFrom-TaskDirectives([string]$rawText) {
             $raw = ConvertTo-AgyDirectiveFlag $Matches[1]
         } elseif ($firstLine -match '^\ufeff?@upgrade:\s*(.+)$') {
             $upgrade = ConvertTo-AgyDirectiveFlag $Matches[1]
+        } elseif ($firstLine -match '^\ufeff?@account:\s*(.+)$') {
+            $account = $Matches[1].Trim().ToLowerInvariant()
         } else {
             break
         }
         $rest = ($prompt -split "`r?`n", 2)
         $prompt = if ($rest.Length -gt 1) { $rest[1] } else { "" }
     }
-    return @{ Cwd = @(ConvertTo-CwdList $cwdRaw.ToArray()); Session = $session; Model = $model; Cmd = $cmd; Mode = $mode; Raw = $raw; Upgrade = $upgrade; Prompt = $prompt }
+    return @{ Cwd = @(ConvertTo-CwdList $cwdRaw.ToArray()); Session = $session; Model = $model; Cmd = $cmd; Mode = $mode; Raw = $raw; Upgrade = $upgrade; Account = $account; Prompt = $prompt }
 }
 
 # 요청한 @model 을 확인합니다.
@@ -955,7 +958,7 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
             } catch {
                 $proc = $null
                 $useSpawned = $false
-                Log "  창 없는 실행 헬퍼로 agy 를 띄우지 못해 기본 방식으로 대신합니다: $($_.Exception.Message)"
+                Log "  창 없는 실행 헬퍼로 Agy 를 띄우지 못해 기본 방식으로 대신합니다: $($_.Exception.Message)"
             }
         }
         if (-not $useSpawned) {
@@ -979,7 +982,7 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
             try { $proc.StandardInput.Close() } catch {}
         }
     } catch {
-        $startError = "agy 실행 프로세스를 시작하지 못했습니다: $($_.Exception.Message)"
+        $startError = "Agy 실행 프로세스를 시작하지 못했습니다: $($_.Exception.Message)"
         if ($proc) { try { $proc.Dispose() } catch {} }
         return @{ TimedOut = $false; Raw = $null; ExecutionError = $startError; StdErr = $startError }
     }
@@ -1131,7 +1134,7 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
                 }
             } elseif ($found.State -eq 'unavailable') {
                 $stallCheck = $false
-                Log "  멈춤 점검 불가: agy 대화 폴더를 찾을 수 없습니다 ($agyHome). 절대 마감 $AgyTimeoutSeconds 초만 적용합니다."
+                Log "  멈춤 점검 불가: Agy 대화 폴더를 찾을 수 없습니다 ($agyHome). 절대 마감 $AgyTimeoutSeconds 초만 적용합니다."
             } elseif ($found.State -eq 'ambiguous') {
                 if ($marker -and $elapsed -le $AgyConversationWindowSeconds) {
                     # 표식으로 내 대화를 가려내는 중이다(대화 기록이 아직 안 써졌을 수 있다). 다음 점검 때 다시 본다.
@@ -1189,7 +1192,7 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
                         }
                     }
                     if ($elapsed -ge $nextBgLog) {
-                        Log ("  새 단계가 {0}초 넘게 없지만 agy 가 백그라운드로 돌린 도구 {1}건이 아직 끝나지 않아 멈춤으로 보지 않고 기다립니다 ({2}). 절대 마감 {3}초까지." -f $AgyStallSeconds, $bgPending.Count, ($bgPending -join ', '), $AgyTimeoutSeconds)
+                        Log ("  새 단계가 {0}초 넘게 없지만 Agy 가 백그라운드로 돌린 도구 {1}건이 아직 끝나지 않아 멈춤으로 보지 않고 기다립니다 ({2}). 절대 마감 {3}초까지." -f $AgyStallSeconds, $bgPending.Count, ($bgPending -join ', '), $AgyTimeoutSeconds)
                         $nextBgLog = $elapsed + 300
                     }
                 } else {
@@ -1515,8 +1518,8 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
                     $result.Response       = [string]$recovered.Text
                     $result.ModelUsed      = if ($conversationId) { $knownModel } else { $candidate }
                     $result.ConversationId = [string]$call.ConversationId
-                    $result.StdErr         = "agy 프로세스가 끝나지 않아 워처가 끊었지만(사유: $($call.Reason)), 대화 기록(단계 #$($recovered.Index))에 최종 응답이 이미 있어 그 내용을 답으로 회수했습니다. 토큰 사용량은 agy 의 JSON 응답이 없어 기록하지 못했습니다."
-                    Log "  회수: agy 가 끝나지 않아 끊었지만 대화 $($call.ConversationId)의 최종 응답(단계 #$($recovered.Index), $($recovered.Text.Length)자)이 이미 있어 성공으로 처리합니다. (토큰 사용량은 기록하지 못함)"
+                    $result.StdErr         = "Agy 프로세스가 끝나지 않아 워처가 끊었지만(사유: $($call.Reason)), 대화 기록(단계 #$($recovered.Index))에 최종 응답이 이미 있어 그 내용을 답으로 회수했습니다. 토큰 사용량은 Agy 의 JSON 응답이 없어 기록하지 못했습니다."
+                    Log "  회수: Agy 가 끝나지 않아 끊었지만 대화 $($call.ConversationId)의 최종 응답(단계 #$($recovered.Index), $($recovered.Text.Length)자)이 이미 있어 성공으로 처리합니다. (토큰 사용량은 기록하지 못함)"
                     $recoveredDone = $true
                     break
                 }
@@ -1560,11 +1563,11 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
             if ($call.Reason -eq 'stall') {
                 $idleMin = [math]::Round($call.IdleSeconds / 60, 1)
                 $askNote = if ($askCount -gt 0) { " (이어서 물음 ${askCount}/${maxAsks}회 후에도 멈춤)" } else { "" }
-                $result.ErrorMessage = "agy가 $idleMin 분 동안 진행하지 않아 중단했습니다$askNote (멈춤 판정: 마지막 활동 $($call.LastActivity), 대화 ID $($call.ConversationId))"
+                $result.ErrorMessage = "Agy가 $idleMin 분 동안 진행하지 않아 중단했습니다$askNote (멈춤 판정: 마지막 활동 $($call.LastActivity), 대화 ID $($call.ConversationId))"
                 Log "  멈춤: 대화 기록에 새 단계가 $idleMin 분 동안 없어 강제로 중단했습니다$askNote (마지막 활동 $($call.LastActivity), 대화 $($call.ConversationId)). 이 작업은 실패로 기록합니다."
                 if ($call.LastStep) { Log "    $($call.LastStep)"; $result.ErrorMessage += " [$($call.LastStep)]" }
             } else {
-                $capMsg = if ($call.Reason -eq 'hard') { "agy 호출이 최대 대기 시간 $AgyHardTimeoutSeconds 초를 넘겨 중단했습니다 (작업 중이었지만 더 기다리지 않음)" } else { "agy 호출이 $AgyTimeoutSeconds 초를 넘겼고 $($call.CapNote) 멈춘 것으로 보고 중단했습니다 (타임아웃)" }
+                $capMsg = if ($call.Reason -eq 'hard') { "Agy 호출이 최대 대기 시간 $AgyHardTimeoutSeconds 초를 넘겨 중단했습니다 (작업 중이었지만 더 기다리지 않음)" } else { "Agy 호출이 $AgyTimeoutSeconds 초를 넘겼고 $($call.CapNote) 멈춘 것으로 보고 중단했습니다 (타임아웃)" }
                 $result.ErrorMessage = $capMsg
                 Log "  타임아웃: $capMsg 이 작업은 실패로 기록합니다."
             }
@@ -1585,10 +1588,10 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
             # 높으므로 다음 모델로 넘어가지 않고 여기서 중단합니다.
             $result.RawJson = $raw
             if ($call.ExecutionError) {
-                $result.ErrorMessage = "agy 실행 오류: $($call.ExecutionError)"
+                $result.ErrorMessage = "Agy 실행 오류: $($call.ExecutionError)"
                 Log "  오류: $($call.ExecutionError)"
             } else {
-                $result.ErrorMessage = "agy 응답을 JSON으로 해석할 수 없음"
+                $result.ErrorMessage = "Agy 응답을 JSON으로 해석할 수 없음"
             }
 
             break
@@ -1637,7 +1640,7 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
 
                 $result.SessionRenewed = $true
 
-                Log "  참고: 이어가려던 세션이 만료/유실된 것 같아 agy가 새 세션으로 시작했습니다."
+                Log "  참고: 이어가려던 세션이 만료/유실된 것 같아 Agy가 새 세션으로 시작했습니다."
 
             }
 
@@ -2259,7 +2262,7 @@ function Invoke-InboxTask([string]$TaskPath) {
             $exMsg = if ($errRec.Exception) { [string]$errRec.Exception.Message } else { [string]$errRec }
             try { Log (Format-WorkerExceptionLog $errRec) } catch {}
             if (Test-Path -LiteralPath $file.FullName) {
-                $errOutMsg = "agy 실행 중 오류(작업자): $exMsg. 같은 지시를 다시 보내거나 직접 처리하세요."
+                $errOutMsg = "Agy 실행 중 오류(작업자): $exMsg. 같은 지시를 다시 보내거나 직접 처리하세요."
                 Complete-InboxTaskAsError $file $errOutMsg
             }
         }
@@ -2495,7 +2498,7 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
             $finalStatus = "ERROR"
             $lastTried = if (@($agyResult.TriedModels).Count -gt 0) { [string]@($agyResult.TriedModels)[-1] } elseif ($filteredChain.Count -gt 0) { [string]$filteredChain[0] } else { "" }
             $fallbackEligible = Test-AgySubFallbackError ([string]$agyResult.ErrorMessage) $agyStderr ([string]$agyResult.RawJson) $lastTried
-            $errMsgOut = "agy 실행 실패 (시도한 모델: $recTried) - $($agyResult.ErrorMessage)"
+            $errMsgOut = "Agy 실행 실패 (시도한 모델: $recTried) - $($agyResult.ErrorMessage)"
             [System.IO.File]::WriteAllText($outFile, $errMsgOut, (New-Object System.Text.UTF8Encoding($false)))
         }
 
@@ -2637,24 +2640,59 @@ function Invoke-BridgeSubAccountPool {
         [string]$SlashCmd,
         [string]$ExecutionMode,
         $ExistingSession,
-        [bool]$Upgrade
+        [bool]$Upgrade,
+        [string]$RequestedAccount = ""
     )
     $noRoute = @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = ""; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null }
     if ($script:IsSubWatcher -or -not (Get-Command Test-AgySubAccountCandidate -ErrorAction SilentlyContinue)) { return $noRoute }
 
+    $reqAcct = if ([string]::IsNullOrWhiteSpace($RequestedAccount)) { "" } else { $RequestedAccount.Trim().ToLowerInvariant() }
+    $isExplicitSub = ($reqAcct -eq "sub" -or $reqAcct -eq "sub-auto" -or ($reqAcct -match '^sub[a-z0-9_-]+$'))
+    $isPinnedSlot  = ($isExplicitSub -and $reqAcct -ne "sub" -and $reqAcct -ne "sub-auto")
+
     $cfgNow = Get-WatcherModelConfig
     $subCfg = $cfgNow.SubAccounts
-    $firstModel = [string](@($ModelChain) | Select-Object -First 1)
-    $candCheck = Test-AgySubAccountCandidate $subCfg $firstModel $SlashCmd $Cwds $ExistingSession $Upgrade
-    if (-not $candCheck.Eligible) { return $noRoute }
+    if ($isExplicitSub) {
+        if (-not $subCfg -or -not $subCfg.Enabled -or @($subCfg.Slots).Count -eq 0) {
+            return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = $reqAcct; AccountNote = "sub_disabled"; SubSlotsLabel = $reqAcct; Result = $null; TranscriptPath = ""; SlotLayout = $null }
+        }
+        $hChain = @($ModelChain | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($hChain.Count -eq 0) {
+            $hChain = @("gemini-4-hydrogen-medium")
+        }
+    } else {
+        $firstModel = [string](@($ModelChain) | Select-Object -First 1)
+        $candCheck = Test-AgySubAccountCandidate $subCfg $firstModel $SlashCmd $Cwds $ExistingSession $Upgrade
+        if (-not $candCheck.Eligible) { return $noRoute }
+
+        $hChain = @(Get-AgyHydrogenPrefixChain $ModelChain ([string]$subCfg.ModelPattern))
+        if ($hChain.Count -eq 0) { return $noRoute }
+    }
 
     $bridgeRoot = Get-AgySubBridgeRoot $subCfg
-    $hChain = @(Get-AgyHydrogenPrefixChain $ModelChain ([string]$subCfg.ModelPattern))
-    if ($hChain.Count -eq 0) { return $noRoute }
-
     $ackTimeoutSec = if ($subCfg.AckTimeoutSec -gt 0) { [int]$subCfg.AckTimeoutSec } else { 12 }
     $cooldownSec   = if ($subCfg.CooldownSec -ge 0) { [int]$subCfg.CooldownSec } else { 60 }
-    $slotOrder     = @(Select-AgySubSlotOrder $subCfg $bridgeRoot $Cwds $TaskId $ExistingSession)
+
+    $selectForReq = {
+        $allOrdered = @(Select-AgySubSlotOrder $subCfg $bridgeRoot $Cwds $TaskId $ExistingSession)
+        if ($isPinnedSlot) {
+            return @($allOrdered | Where-Object { ([string]$_.Id).Trim().ToLowerInvariant() -eq $reqAcct })
+        }
+        if ($isExplicitSub -and $hChain.Count -gt 0) {
+            $wantModel = [string]$hChain[0]
+            return @($allOrdered | Where-Object {
+                $sLay = Get-AgySubSlotLayout $bridgeRoot ([string]$_.Id)
+                $sSt  = Read-BridgeJson $sLay.StateFile
+                if ($null -ne $sSt -and $sSt.PSObject.Properties['models'] -and @($sSt.models).Count -gt 0) {
+                    $mArr = @($sSt.models | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+                    return ($mArr -contains $wantModel.ToLowerInvariant())
+                }
+                return $true
+            })
+        }
+        return $allOrdered
+    }
+    $slotOrder     = @(& $selectForReq)
     $failedSlots   = New-Object System.Collections.ArrayList
     $primaryCancel = Join-Path $RunningDir ("{0}.cancel" -f $TaskId)
 
@@ -2663,7 +2701,7 @@ function Invoke-BridgeSubAccountPool {
         $busyState = Get-AgySubSlotsBusyState $subCfg $bridgeRoot
         while ($busyState.HasBusyHealthySlot -and (((Get-Date) - $busyWaitStart).TotalSeconds -lt 20) -and -not (Test-Path -LiteralPath $primaryCancel -PathType Leaf)) {
             Start-Sleep -Milliseconds 500
-            $slotOrder = @(Select-AgySubSlotOrder $subCfg $bridgeRoot $Cwds $TaskId $ExistingSession)
+            $slotOrder = @(& $selectForReq)
             if ($slotOrder.Count -gt 0) { break }
             $busyState = Get-AgySubSlotsBusyState $subCfg $bridgeRoot
         }
@@ -2873,13 +2911,15 @@ function Invoke-BridgeSubAccountPool {
         bridge_transcript = ""
         fallback_from     = $allFbStr
     }
+    $effectiveFallback = if ($isExplicitSub) { $false } else { [bool]$subCfg.FallbackToPrimary }
+    $effectiveFbFrom = if ($isExplicitSub -and -not $allFbStr) { $reqAcct } else { $allFbStr }
     return @{
         Handled           = $false
-        FallbackToPrimary = [bool]$subCfg.FallbackToPrimary
+        FallbackToPrimary = $effectiveFallback
         Account           = "primary"
-        FallbackFrom      = $allFbStr
+        FallbackFrom      = $effectiveFbFrom
         AccountNote       = $finalAccountNote
-        SubSlotsLabel     = ($fbSorted -join ', ')
+        SubSlotsLabel     = if ($fbSorted.Count -gt 0) { ($fbSorted -join ', ') } else { $effectiveFbFrom }
         Result            = $null
         TranscriptPath    = ""
         SlotLayout        = $null
@@ -3142,7 +3182,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         [System.IO.File]::WriteAllText($tempPromptFile, $promptForAgy, (New-Object System.Text.UTF8Encoding($false)))
         $safePrompt = $promptForAgy -replace '"', '\"'
 
-        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $modelChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade)
+        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $modelChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account)
         if ($bridgeCall.Handled) {
             $sr = $bridgeCall.Result
             $taskAccount = [string]$bridgeCall.Account
@@ -3277,7 +3317,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                             $pctWk = if ($hasWk -and $null -ne $snap.gemini_weekly -and $null -ne $snap.gemini_weekly.pct) { [int]$snap.gemini_weekly.pct } else { $null }
                             if (($null -ne $pct5h -and $pct5h -le 0) -or ($null -ne $pctWk -and $pctWk -le 0)) {
                                 $untilLocalStr = $untilUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
-                                $fastFailMsg = "Gemini 한도 소진(재설정 $untilLocalStr). agy 를 부르지 않고 바로 실패 처리했습니다. 재설정 뒤 다시 보내거나 직접 처리하세요."
+                                $fastFailMsg = "Gemini 한도 소진(재설정 $untilLocalStr). Agy 를 부르지 않고 바로 실패 처리했습니다. 재설정 뒤 다시 보내거나 직접 처리하세요."
                                 Log "  빠른 실패: $fastFailMsg"
                                 $agyResult = [ordered]@{
                                     Success        = $false
@@ -3324,7 +3364,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         $guardBanner = ""
         try {
             $guardBanner = Get-AgyGitGuardBanner $gitGuard ([math]::Max($guardConcurrent, (Get-OverlappingRunningCount $baseName $targetCwds)))
-            if ($guardBanner) { Log "경고: agy 가 git 상태를 바꾼 것으로 보여 응답 맨 위에 경고를 붙였습니다" }
+            if ($guardBanner) { Log "경고: Agy 가 git 상태를 바꾼 것으로 보여 응답 맨 위에 경고를 붙였습니다" }
         } catch { $guardBanner = "" }
 
         if ($agyResult.RawJson) {
@@ -3377,7 +3417,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             # 이어가는 세션이나 멈춤 확인 후 이어서 물은 실행에서 agy 가 보고하는 duration_seconds 는 누적일 수 있으므로 워처 측정 시간을 쓴다.
             $useAgyDuration = [bool]$agyResult.AgyDuration -and -not $conversationId -and ([int]$agyResult.AskCount -le 0)
             $elapsedForLog = if ($useAgyDuration) { [math]::Round([double]$agyResult.AgyDuration, 1) } else { $agyResult.ElapsedSec }
-            $timeSrc = if ($useAgyDuration) { "agy 자체 보고" } elseif ($conversationId) { "워처 측정(이어가는 세션이라 agy 보고는 누적값)" } else { "워처 측정(폴백 시도 포함 총 시간)" }
+            $timeSrc = if ($useAgyDuration) { "Agy 자체 보고" } elseif ($conversationId) { "워처 측정(이어가는 세션이라 Agy 보고는 누적값)" } else { "워처 측정(폴백 시도 포함 총 시간)" }
             $agyIn = $agyResult.InTok
             $agyOut = $agyResult.OutTok
             $agyThink = $agyResult.ThinkTok
@@ -3533,7 +3573,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             Write-UsageRow $baseName $recModel $recAttempts $recTried $recInTok $recOutTok $recThinkTok $recTotTok $recElapsed "ERROR" $sessionName $effectiveSessionId $cumInTok $cumOutTok $cumThinkTok $cumTotTok $usageBasis $taskAccount $taskFallbackFrom $taskAccountNote
             Set-Content -Path $outFile -Value ($accountFallbackBanner + $guardBanner + $blockedResp) -Encoding UTF8
         } else {
-            $failMsg = "agy 실행 실패 (시도한 모델: $triedStr) - $($agyResult.ErrorMessage)"
+            $failMsg = "Agy 실행 실패 (시도한 모델: $triedStr) - $($agyResult.ErrorMessage)"
             if ($modelCheck.Kind -eq "model" -and -not $conversationId) { $failMsg += " [@model 로 지정한 모델이라 다른 모델로 자동 전환하지 않았습니다]" }
             if ($modelTier -and -not $conversationId) {
                 $nextTier = Get-AgyEscalationTier (Get-WatcherModelConfig) $modelTier
@@ -3554,7 +3594,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         }
 
     } catch {
-        $errMsg = "agy 실행 중 오류: $($_.Exception.Message)"
+        $errMsg = "Agy 실행 중 오류: $($_.Exception.Message)"
         Log $errMsg
         Write-UsageRow $baseName $null $null $null $null $null $null $null $null "ERROR" $sessionName $conversationId $null $null $null $null "" $taskAccount $taskFallbackFrom $taskAccountNote
         Set-Content -Path $outFile -Value $errMsg -Encoding UTF8
@@ -3588,7 +3628,7 @@ if ($WorkerTask) {
         }
         try { Log (Format-WorkerExceptionLog $errRec) } catch {}
         if ($wFile) {
-            $errOutMsg = "agy 실행 중 오류(작업자): $exMsg. 같은 지시를 다시 보내거나 직접 처리하세요."
+            $errOutMsg = "Agy 실행 중 오류(작업자): $exMsg. 같은 지시를 다시 보내거나 직접 처리하세요."
             Complete-InboxTaskAsError $wFile $errOutMsg
         }
     }
@@ -3762,7 +3802,7 @@ try {
     if ($script:IsSubWatcher) { Update-SubSlotStateModels @($avail) }
     if ($avail -and @($avail).Count -gt 0) {
         $missing = Get-AgyMissingTierModels $startCfg @($avail)
-        if ($missing.Count -eq 0) { Log "모델 확인: 설정의 모델이 모두 agy 에 있습니다(agy models $(@($avail).Count)개)." }
+        if ($missing.Count -eq 0) { Log "모델 확인: 설정의 모델이 모두 Agy 에 있습니다(agy models $(@($avail).Count)개)." }
         foreach ($tn in $missing.Keys) { Log "경고: 단계 '$tn' 의 모델 $(@($missing[$tn]) -join ', ') 이(가) agy models 에 없어 건너뜁니다(그 단계의 다음 모델로 대신)." }
     } else {
         Log "모델 확인: agy models 를 읽지 못해 확인 없이 시작합니다(설정 그대로 씀)."
@@ -3997,7 +4037,7 @@ try {
                     if ($taskSession) {
                         if ($activeSessions -contains $taskSession) {
                             # 서로 다른 폴더라 함께 돌리지만, agy 의 대화는 세션 이름 하나에 하나뿐이라 두 작업의 내용이 섞일 수 있다.
-                            Log "주의: 세션 '$taskSession' 이 이미 다른 폴더에서 돌고 있는데 같은 이름으로 $baseName 을 시작합니다. agy 대화가 하나라 두 작업의 맥락이 섞일 수 있으니, 폴더가 다르면 세션 이름도 다르게 쓰세요."
+                            Log "주의: 세션 '$taskSession' 이 이미 다른 폴더에서 돌고 있는데 같은 이름으로 $baseName 을 시작합니다. Agy 대화가 하나라 두 작업의 맥락이 섞일 수 있으니, 폴더가 다르면 세션 이름도 다르게 쓰세요."
                         }
                         [void]$activeSessions.Add($taskSession)
                     }

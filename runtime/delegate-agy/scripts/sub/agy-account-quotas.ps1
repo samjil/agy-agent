@@ -425,14 +425,19 @@ function Get-AgyAccountQuotasSnapshot {
             $dispLbl = if ($sid -match '^sub(\d+)$') { "Agy 부$($Matches[1])" } else { ([string](Get-AgyAccountProp $slot "Label" $sid)).Trim() }
             if (-not $dispLbl) { $dispLbl = $sid }
 
+            $sq = Read-AgyAccountQuotaJson $lay.QuotaFile
+            $sStObj = Read-AgyAccountQuotaJson $lay.StateFile
+            $isAuthReq = ($null -ne $sq -and [bool](Get-AgyAccountProp $sq "auth_required" $false)) -or ($null -ne $sStObj -and [bool](Get-AgyAccountProp $sStObj "auth_required" $false))
+
             $sStatus = "offline"
-            if ((Get-Command Test-AgySubSlotBlocked -ErrorAction SilentlyContinue) -and (Test-AgySubSlotBlocked $lay $now)) {
+            if ($isAuthReq) {
+                $sStatus = "logged_out"
+            } elseif ((Get-Command Test-AgySubSlotBlocked -ErrorAction SilentlyContinue) -and (Test-AgySubSlotBlocked $lay $now)) {
                 $sStatus = "cooldown"
             } elseif (Test-AgySubSlotOnline $lay $now) {
                 $sStatus = "online"
             }
 
-            $sq = Read-AgyAccountQuotaJson $lay.QuotaFile
             if ($null -eq $sq -and -not $dbSubLoaded) {
                 $dbSubLoaded = $true
                 if ($DbPath -and (Test-Path -LiteralPath $DbPath -PathType Leaf) -and (Get-Command Get-LatestSubQuotas -ErrorAction SilentlyContinue)) {
@@ -563,13 +568,17 @@ function Request-AgyAccountQuotasRefresh {
             $st = [string](Get-AgyAccountProp $acc "status" "")
             $isRef = [bool](Get-AgyAccountProp $acc "refreshable" $false)
             if ($aid -eq "claude" -and -not $isRef) { continue }
-            if ($prov -eq "agy-sub" -and $st -ne "online") { continue }
+            if ($prov -eq "agy-sub" -and $st -notin @("online", "logged_out")) { continue }
 
             $f5 = Get-AgyAccountProp $acc "five_hour" $null
             $fw = Get-AgyAccountProp $acc "weekly" $null
             $maxAge = 300
             $mUtc = ConvertTo-AgyAccountUtc ([string](Get-AgyAccountProp $acc "measured_at" ""))
-            $isStale = ($null -eq $f5 -or $null -eq $fw -or -not [bool]$f5.available -or -not [bool]$fw.available -or [bool]$f5.reset_passed -or [bool]$fw.reset_passed -or $null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
+            $isStale = if ($st -eq "logged_out") {
+                ($null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
+            } else {
+                ($null -eq $f5 -or $null -eq $fw -or -not [bool]$f5.available -or -not [bool]$fw.available -or [bool]$f5.reset_passed -or [bool]$fw.reset_passed -or $null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
+            }
             if ($isStale) {
                 if ($aid -eq "claude") { $refreshClaude = $true }
                 elseif ($aid -eq "primary") { $refreshPrimary = $true }

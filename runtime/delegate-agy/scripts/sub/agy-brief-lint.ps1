@@ -61,16 +61,16 @@ function Get-AgyBriefWarnings([string]$Text) {
             [void]$out.Add($(if ($ko) { "@cwd 경로에 PowerShell 변수 문법(`$...)이 그대로 들어 있습니다. 큰따옴표(`"`) 안에서 변수가 깨졌을 수 있으니 실제 폴더 경로 문자열 또는 작은따옴표/heredoc(`@'...'@`)을 사용하세요." } else { "An @cwd path contains an unexpanded or mangled PowerShell variable (`$...`). Pass a literal folder path or use single-quoted heredoc (`@'...'@`)." }))
         }
         if ($compact.Length -lt $script:AgyBriefMinChars) {
-            [void]$out.Add($(if ($ko) { "지시문 본문이 매우 짧습니다(공백 뺀 $($compact.Length)자). agy 는 빈 상태로 시작하니 목표 · 대상 파일 · 검증 방법을 적어야 첫 번에 맞습니다." } else { "The brief body is very short ($($compact.Length) characters without spaces). agy starts with nothing, so state the goal, the target files and how to verify to get it right the first time." }))
+            [void]$out.Add($(if ($ko) { "지시문 본문이 매우 짧습니다(공백 뺀 $($compact.Length)자). Agy 는 빈 상태로 시작하니 목표 · 대상 파일 · 검증 방법을 적어야 첫 번에 맞습니다." } else { "The brief body is very short ($($compact.Length) characters without spaces). Agy starts with nothing, so state the goal, the target files and how to verify to get it right the first time." }))
         }
         if ($body -notmatch '(?i)(검증|테스트|시험|빌드|린트|lint|typecheck|타입\s*체크|test|build|verify|실행해|\[4\.)') {
-            [void]$out.Add($(if ($ko) { "검증 방법이 보이지 않습니다. 돌릴 테스트·빌드 명령과 보고 형식을 적으세요(4단 브리프의 [4]). 없으면 agy 의 자기 보고를 믿을 수밖에 없고 재위임이 늘어납니다." } else { "No way to verify is visible. Name the test or build command to run and the report format (part [4] of the four-part brief). Without it you can only trust agy's own report and re-delegation goes up." }))
+            [void]$out.Add($(if ($ko) { "검증 방법이 보이지 않습니다. 돌릴 테스트·빌드 명령과 보고 형식을 적으세요(4단 브리프의 [4]). 없으면 Agy 의 자기 보고를 믿을 수밖에 없고 재위임이 늘어납니다." } else { "No way to verify is visible. Name the test or build command to run and the report format (part [4] of the four-part brief). Without it you can only trust Agy's own report and re-delegation goes up." }))
         }
         if ($body -notmatch '(?i)(접근\s*금지|건드리지|수정하지|손대지|지적하지|바꾸지|non-?goals?|범위\s*밖|범위\s*제한|\[3\.|하지\s*말|do\s+not\s+(touch|modify|change|edit)|don''t\s+(touch|modify|change|edit)|out\s+of\s+scope|must\s+not)') {
-            [void]$out.Add($(if ($ko) { "범위 제한(건드리면 안 되는 파일·코드, Non-Goals)이 보이지 않습니다(4단 브리프의 [3]). 없으면 agy 가 무관한 코드까지 고치거나 지적합니다." } else { "No scope limit is visible (files or code not to touch, non-goals; part [3] of the four-part brief). Without it agy may change or comment on unrelated code." }))
+            [void]$out.Add($(if ($ko) { "범위 제한(건드리면 안 되는 파일·코드, Non-Goals)이 보이지 않습니다(4단 브리프의 [3]). 없으면 Agy 가 무관한 코드까지 고치거나 지적합니다." } else { "No scope limit is visible (files or code not to touch, non-goals; part [3] of the four-part brief). Without it Agy may change or comment on unrelated code." }))
         }
         if ($body -notmatch '(?i)(?<![\w.])[\w가-힣./\\:-]*[\w가-힣-]\.(?:ps1|psm1|js|mjs|ts|tsx|jsx|java|kt|py|cs|go|rs|css|scss|html|json|ya?ml|xml|md|sql|sh|bat|vue|gradle|properties|txt|csv|ini|toml)\b' -and $body -notmatch '\[2\.') {
-            [void]$out.Add($(if ($ko) { "대상 파일 경로가 보이지 않습니다. 실제 존재를 확인한 파일 경로:줄을 적어 주세요(4단 브리프의 [2]). agy 가 파일을 찾느라 단계와 토큰을 씁니다." } else { "No target file path is visible. Give file paths with line numbers that you have checked exist (part [2] of the four-part brief). Otherwise agy spends steps and tokens searching for files." }))
+            [void]$out.Add($(if ($ko) { "대상 파일 경로가 보이지 않습니다. 실제 존재를 확인한 파일 경로:줄을 적어 주세요(4단 브리프의 [2]). Agy 가 파일을 찾느라 단계와 토큰을 씁니다." } else { "No target file path is visible. Give file paths with line numbers that you have checked exist (part [2] of the four-part brief). Otherwise Agy spends steps and tokens searching for files." }))
         }
     }
 
@@ -84,10 +84,10 @@ function Get-AgyBriefWarnings([string]$Text) {
         if ($n -gt $maxFence) { $maxFence = $n }
     }
     if ($maxFence -gt $script:AgyBriefMaxFenceLines) {
-        [void]$out.Add($(if ($ko) { "코드 블록이 ${maxFence}줄로 깁니다. 파일 본문을 붙이지 말고 파일 경로:줄만 적으세요(agy 가 @cwd 로 직접 읽습니다)." } else { "A code block is ${maxFence} lines long. Do not paste file contents; give path:line only (agy reads the files itself through @cwd)." }))
+        [void]$out.Add($(if ($ko) { "코드 블록이 ${maxFence}줄로 깁니다. 파일 본문을 붙이지 말고 파일 경로:줄만 적으세요(Agy 가 @cwd 로 직접 읽습니다)." } else { "A code block is ${maxFence} lines long. Do not paste file contents; give path:line only (Agy reads the files itself through @cwd)." }))
     }
     if ($body -match '(?i)((브라우저|browser|chrome|크롬)[^.\n]{0,14}(열지|쓰지|사용하지|금지)|do\s+not\s+(open|use)\s+(a\s+)?(web\s+)?browser)') {
-        [void]$out.Add($(if ($ko) { "'브라우저를 열지 마라' 같은 능력을 추측한 금지가 있습니다. agy 는 chrome-devtools-mcp 로 로컬 화면을 열 수 있으니, 금지는 실제로 위험한 것(범위 밖 수정, git 상태 변경)에만 두세요." } else { "The brief forbids something based on a guess about agy's abilities (for example 'do not open a browser'). agy can open local pages through chrome-devtools-mcp, so only forbid what is really risky (edits out of scope, changing git state)." }))
+        [void]$out.Add($(if ($ko) { "'브라우저를 열지 마라' 같은 능력을 추측한 금지가 있습니다. Agy 는 chrome-devtools-mcp 로 로컬 화면을 열 수 있으니, 금지는 실제로 위험한 것(범위 밖 수정, git 상태 변경)에만 두세요." } else { "The brief forbids something based on a guess about Agy's abilities (for example 'do not open a browser'). Agy can open local pages through chrome-devtools-mcp, so only forbid what is really risky (edits out of scope, changing git state)." }))
     }
     $tuiCmd = ""
     if ($dir.ContainsKey("cmd") -and @($dir["cmd"]).Count -gt 0) {
@@ -102,7 +102,7 @@ function Get-AgyBriefWarnings([string]$Text) {
         }
     }
     if ($tuiCmd) {
-        [void]$out.Add($(if ($ko) { "대화형 TUI 전용 명령(/$tuiCmd)은 헤드리스 워처에서 실행할 수 없습니다. 명세를 .md 파일로 저장해 별도 터미널의 agy 세션에서 @파일명 으로 실행하거나, 워처 지원 명령(goal · swarm · run-workflow · boost · browser · plan)을 쓰세요." } else { "Interactive TUI command /$tuiCmd cannot run in the headless watcher. Save the spec to a .md file and run @spec.md in an interactive agy session, or use a watcher-supported command (goal, swarm, run-workflow, boost, browser, plan)." }))
+        [void]$out.Add($(if ($ko) { "대화형 TUI 전용 명령(/$tuiCmd)은 헤드리스 워처에서 실행할 수 없습니다. 명세를 .md 파일로 저장해 별도 터미널의 Agy 세션에서 @파일명 으로 실행하거나, 워처 지원 명령(goal · swarm · run-workflow · boost · browser · plan)을 쓰세요." } else { "Interactive TUI command /$tuiCmd cannot run in the headless watcher. Save the spec to a .md file and run @spec.md in an interactive Agy session, or use a watcher-supported command (goal, swarm, run-workflow, boost, browser, plan)." }))
     }
     if (-not $hasFolder) {
         if ($ko) {
@@ -110,7 +110,7 @@ function Get-AgyBriefWarnings([string]$Text) {
                 [void]$out.Add("한글로 답하라는 문장이 없습니다. @cwd 가 없는 위임은 '최종 답변은 한글로 작성' 문장을 직접 넣어야 합니다(번역처럼 결과 언어가 한국어가 아니면 무시하세요).")
             }
         } elseif ($replyLang -ne "English" -and $body -notmatch ('(?i)\b' + [regex]::Escape($replyLang) + '\b')) {
-            [void]$out.Add("No sentence tells agy to answer in $replyLang. A delegation without @cwd needs a line such as 'Write the final reply in $replyLang' (ignore this for translation or other tasks whose result is in another language).")
+            [void]$out.Add("No sentence tells Agy to answer in $replyLang. A delegation without @cwd needs a line such as 'Write the final reply in $replyLang' (ignore this for translation or other tasks whose result is in another language).")
         }
     }
     return @($out.ToArray())

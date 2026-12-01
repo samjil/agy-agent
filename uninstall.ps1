@@ -132,6 +132,16 @@ foreach ($s in $targetSkills) {
         Remove-SkillTarget $targetPath
     }
 }
+$geminiPluginDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\samjil-delegate-sub"
+if (Test-Path -LiteralPath $geminiPluginDir -PathType Container) {
+    Remove-Item -Recurse -Force -LiteralPath $geminiPluginDir -ErrorAction SilentlyContinue
+    Write-Host "[+] Antigravity 전역 위임 플러그인 삭제 완료: $geminiPluginDir" -ForegroundColor Green
+}
+$geminiRulePath = Join-Path $env:USERPROFILE ".gemini\config\rules\samjil-delegate-sub.md"
+if (Test-Path -LiteralPath $geminiRulePath -PathType Leaf) {
+    Remove-Item -Force -LiteralPath $geminiRulePath -ErrorAction SilentlyContinue
+    Write-Host "[+] Antigravity 전역 위임 규칙 삭제 완료: $geminiRulePath" -ForegroundColor Green
+}
 
 # -----------------------------------------------------------------------------
 # 2-1. 핸드오프 자동 이어가기 Stop 훅 제거 (~/.claude/settings.json 의 hooks.Stop 에서 우리 항목만)

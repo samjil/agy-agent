@@ -71,9 +71,10 @@ function Get-ClaudeTranscriptLastUsage([string]$SessionId = "", [string]$Transcr
                 $mModel = ""
                 if ($ln -match '"model"\s*:\s*"([^"]+)"') { $mModel = $Matches[1] }
                 if ($mModel -and $mModel -ne '<synthetic>') {
-                    $uInp = 0; $uCc = 0; $uCr = 0; $uOut = 0
+                    $uInp = 0; $uCc = 0; $uCc1h = 0; $uCr = 0; $uOut = 0
                     if ($ln -match '"input_tokens"\s*:\s*(\d+)') { $uInp = [long]$Matches[1] }
                     if ($ln -match '"cache_creation_input_tokens"\s*:\s*(\d+)') { $uCc = [long]$Matches[1] }
+                    if ($ln -match '"ephemeral_1h_input_tokens"\s*:\s*(\d+)') { $uCc1h = [long]$Matches[1] }
                     if ($ln -match '"cache_read_input_tokens"\s*:\s*(\d+)') { $uCr = [long]$Matches[1] }
                     if ($ln -match '"output_tokens"\s*:\s*(\d+)') { $uOut = [long]$Matches[1] }
                     $ctx = [long]($uInp + $uCc + $uCr + $uOut)
@@ -93,9 +94,10 @@ function Get-ClaudeTranscriptLastUsage([string]$SessionId = "", [string]$Transcr
                     }
 
                     return @{
-                        model  = $mModel
-                        effort = $effort
-                        ctx    = $ctx
+                        model          = $mModel
+                        effort         = $effort
+                        ctx            = $ctx
+                        cache_write_1h = $uCc1h
                     }
                 }
             }
@@ -292,22 +294,27 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
         if ($null -eq $usage -or -not ($usage -is [System.Collections.IDictionary])) { return $null }
         $msgId = if ($msg["id"]) { [string]$msg["id"] } elseif ($obj["uuid"]) { [string]$obj["uuid"] } else { "line_$lineNum" }
         $cw = (& $toLong $usage["cache_creation_input_tokens"])
-        if ($cw -eq 0L -and ($usage["cache_creation"] -is [System.Collections.IDictionary])) {
+        $cw1h = 0L
+        if ($usage["cache_creation"] -is [System.Collections.IDictionary]) {
             $ccDict = $usage["cache_creation"]
-            $cw = (& $toLong $ccDict["ephemeral_5m_input_tokens"]) + (& $toLong $ccDict["ephemeral_1h_input_tokens"])
+            $cw1h = (& $toLong $ccDict["ephemeral_1h_input_tokens"])
+            if ($cw -eq 0L) {
+                $cw = (& $toLong $ccDict["ephemeral_5m_input_tokens"]) + $cw1h
+            }
         }
         return @{
-            id          = $msgId
-            model       = $model
-            in          = (& $toLong $usage["input_tokens"])
-            cache_write = $cw
-            cache_read  = (& $toLong $usage["cache_read_input_tokens"])
-            out         = (& $toLong $usage["output_tokens"])
-            content     = $msg["content"]
+            id             = $msgId
+            model          = $model
+            in             = (& $toLong $usage["input_tokens"])
+            cache_write    = $cw
+            cache_write_1h = $cw1h
+            cache_read     = (& $toLong $usage["cache_read_input_tokens"])
+            out            = (& $toLong $usage["output_tokens"])
+            content        = $msg["content"]
         }
     }
 
-    $mainIn = 0L; $mainCw = 0L; $mainCr = 0L; $mainOut = 0L; $mainCalls = 0
+    $mainIn = 0L; $mainCw = 0L; $mainCw1h = 0L; $mainCr = 0L; $mainOut = 0L; $mainCalls = 0
     if ($MainTranscriptPath -and (Test-Path -LiteralPath $MainTranscriptPath -PathType Leaf)) {
         $msgUsage = @{}
         $toolUseToMsgId = @{}
@@ -353,10 +360,11 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
                         $prev = $msgUsage[$mid]
                         if ($u.in -gt $prev.in) { $prev.in = $u.in }
                         if ($u.cache_write -gt $prev.cache_write) { $prev.cache_write = $u.cache_write }
+                        if ($u.cache_write_1h -gt $prev.cache_write_1h) { $prev.cache_write_1h = $u.cache_write_1h }
                         if ($u.cache_read -gt $prev.cache_read) { $prev.cache_read = $u.cache_read }
                         if ($u.out -gt $prev.out) { $prev.out = $u.out }
                     } else {
-                        $msgUsage[$mid] = @{ in = $u.in; cache_write = $u.cache_write; cache_read = $u.cache_read; out = $u.out }
+                        $msgUsage[$mid] = @{ in = $u.in; cache_write = $u.cache_write; cache_write_1h = $u.cache_write_1h; cache_read = $u.cache_read; out = $u.out }
                     }
 
                     if ($AgentId) {
@@ -469,6 +477,7 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
                 $mu = $msgUsage[$mid]
                 $mainIn += $mu.in
                 $mainCw += $mu.cache_write
+                $mainCw1h += $mu.cache_write_1h
                 $mainCr += $mu.cache_read
                 $mainOut += $mu.out
                 $mainCalls++
@@ -498,10 +507,11 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
                         $prev2 = $subUsage[$mid2]
                         if ($u2.in -gt $prev2.in) { $prev2.in = $u2.in }
                         if ($u2.cache_write -gt $prev2.cache_write) { $prev2.cache_write = $u2.cache_write }
+                        if ($u2.cache_write_1h -gt $prev2.cache_write_1h) { $prev2.cache_write_1h = $u2.cache_write_1h }
                         if ($u2.cache_read -gt $prev2.cache_read) { $prev2.cache_read = $u2.cache_read }
                         if ($u2.out -gt $prev2.out) { $prev2.out = $u2.out }
                     } else {
-                        $subUsage[$mid2] = @{ in = $u2.in; cache_write = $u2.cache_write; cache_read = $u2.cache_read; out = $u2.out; model = $u2.model }
+                        $subUsage[$mid2] = @{ in = $u2.in; cache_write = $u2.cache_write; cache_write_1h = $u2.cache_write_1h; cache_read = $u2.cache_read; out = $u2.out; model = $u2.model }
                     }
                 }
             } catch {
@@ -510,21 +520,22 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
             }
 
             if ($subUsage.Count -gt 0) {
-                $sIn = 0L; $sCw = 0L; $sCr = 0L; $sOut = 0L; $sCtx = 0L; $sCtxModel = ""
+                $sIn = 0L; $sCw = 0L; $sCw1h = 0L; $sCr = 0L; $sOut = 0L; $sCtx = 0L; $sCtxModel = ""
                 foreach ($v in $subUsage.Values) {
-                    $sIn += $v.in; $sCw += $v.cache_write; $sCr += $v.cache_read; $sOut += $v.out
+                    $sIn += $v.in; $sCw += $v.cache_write; $sCw1h += $v.cache_write_1h; $sCr += $v.cache_read; $sOut += $v.out
                     $vCtx = [long]($v.in + $v.cache_write + $v.cache_read)
                     if ($vCtx -gt $sCtx) { $sCtx = $vCtx; $sCtxModel = [string]$v.model }
                 }
                 $subResult = [ordered]@{
-                    in         = $sIn
-                    cache_write = $sCw
-                    cache_read = $sCr
-                    out        = $sOut
-                    total      = ($sIn + $sCw + $sCr + $sOut)
-                    calls      = $subUsage.Count
-                    ctx        = $sCtx
-                    ctx_model  = $sCtxModel
+                    in             = $sIn
+                    cache_write    = $sCw
+                    cache_write_1h = $sCw1h
+                    cache_read     = $sCr
+                    out            = $sOut
+                    total          = ($sIn + $sCw + $sCr + $sOut)
+                    calls          = $subUsage.Count
+                    ctx            = $sCtx
+                    ctx_model      = $sCtxModel
                 }
             }
         }
@@ -536,12 +547,13 @@ function Get-ClaudeDelegationUsage([string]$MainTranscriptPath = "", [string]$Ta
 
     return [ordered]@{
         main = [ordered]@{
-            in          = $mainIn
-            cache_write = $mainCw
-            cache_read  = $mainCr
-            out         = $mainOut
-            total       = ($mainIn + $mainCw + $mainCr + $mainOut)
-            calls       = $mainCalls
+            in             = $mainIn
+            cache_write    = $mainCw
+            cache_write_1h = $mainCw1h
+            cache_read     = $mainCr
+            out            = $mainOut
+            total          = ($mainIn + $mainCw + $mainCr + $mainOut)
+            calls          = $mainCalls
         }
         sub          = $subResult
         review_found = $hasReview

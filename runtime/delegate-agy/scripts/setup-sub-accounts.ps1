@@ -731,7 +731,7 @@ try {
             }
             if ($resolvedAgyBinDir -and $resolvedAgyBinDir.StartsWith($PrimaryHome, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $agyGrantRoot = if ((Split-Path -Leaf $resolvedAgyBinDir) -ieq "bin") { Split-Path $resolvedAgyBinDir -Parent } else { $resolvedAgyBinDir }
-                Write-Host "[i] agy CLI 가 본계정 폴더 아래에 있습니다($agyGrantRoot). 부계정 실행을 위해 Traverse/읽기-실행 ACL 을 부여합니다." -ForegroundColor Yellow
+                Write-Host "[i] Agy CLI 가 본계정 폴더 아래에 있습니다($agyGrantRoot). 부계정 실행을 위해 Traverse/읽기-실행 ACL 을 부여합니다." -ForegroundColor Yellow
                 Grant-SubAncestorTraverseAndRead -PrimaryHome $PrimaryHome -TargetPath $agyGrantRoot -Principal "$env:COMPUTERNAME\$winUser"
             }
         }

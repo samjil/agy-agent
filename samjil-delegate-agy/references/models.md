@@ -8,7 +8,7 @@ Write `@model: <tier>` in the directive lines. The tiers, their models, fallback
 | `build` | boilerplate, unit tests, simple UI, clearly specified repeated edits (50%+ less quota than Carbon) | hydrogen-medium -> hydrogen-high -> neon-low | 8 min |
 | `build-high` | higher-reasoning Hydrogen implementation & same-level `agy-sub` delegation from a `high` session | hydrogen-high -> hydrogen-medium -> neon-medium | 10 min |
 | `build-hard` | multi-file edits, refactors, debugging, many edge cases, or failed `build` (~30% less quota than Carbon) | neon-medium -> neon-high -> hydrogen-xhigh -> carbon-medium | 12 min |
-| `feature` | multi-file feature where agy also plans the split and the steps (Neon plans/reviews + Hydrogen executes) | orchestrator-neon -> neon-high -> orchestrator-carbon -> hydrogen-high | 20 min |
+| `feature` | multi-file feature where Agy also plans the split and the steps (Neon plans/reviews + Hydrogen executes) | orchestrator-neon -> neon-high -> orchestrator-carbon -> hydrogen-high | 20 min |
 | `feature-carbon` | hard architecture/initial design across multiple files (Carbon reads/designs read-only + Hydrogen executes; ~24% less quota and ~19% faster than Carbon alone) | orchestrator-carbon -> carbon-high -> orchestrator-neon -> neon-high | 20 min |
 | `think` | design review, root cause of a hard bug, consultation (Neon) | neon-high -> neon-medium -> carbon-high -> hydrogen-high | 20 min |
 | `think-carbon` | architecture/initial design, unexplained multi-service bug, hard legacy logic, final review before big changes — problems Neon could not solve (heaviest quota) | carbon-high -> carbon-medium -> neon-high -> neon-xhigh | 20 min |
@@ -23,7 +23,7 @@ Full model IDs: `gemini-4-hydrogen-low|medium|high|xhigh`, `gemini-4-neon-low|me
   - **Orchestrators**: `gemini-pro-orchestrator-neon` (Neon plans/reviews + Hydrogen executes) and `gemini-pro-orchestrator` (Carbon reads dependencies and designs read-only + Hydrogen implements; ~24% less quota and ~19% faster than Carbon alone). The executor is always Hydrogen.
 - Without `@model`: the watcher picks `quick` (short, read-only) or `build` (changes files, analysis, long). `AGY_AUTO_MODEL=off` turns this off (`build`).
 - A model name instead of a tier (`@model: gemini-4-neon-high`) uses exactly that model with no fallback; when it is blocked the task fails. Old aliases still work: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
-- A value that is neither a tier nor an allowed model fails before agy is called; fix it and resend.
+- A value that is neither a tier nor an allowed model fails before Agy is called; fix it and resend.
 - The watcher runs `agy models` once at start (20 s limit). Models missing from the account are skipped (the tier continues with its next model) and logged in `watcher.log`.
 - Escalate a failed task once, one step: `build` -> `build-hard` -> `deep`. A failed `deep` is fixed by Claude.
 - A running `@session` keeps its starting model; asking for another model without `@upgrade` returns an error and keeps the conversation safe. For a tier, any model in the tier's chain counts as the same.

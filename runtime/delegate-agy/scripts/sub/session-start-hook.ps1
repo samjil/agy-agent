@@ -72,7 +72,7 @@ function Write-ContextLine([string]$TranscriptPath) {
         $threshold = 200000
         if ($env:AGY_CTX_SUBAGENT_THRESHOLD -match '^\d+$') { $threshold = [int]$env:AGY_CTX_SUBAGENT_THRESHOLD }
         if ([long]$u.ctx -le $threshold) { return }
-        Write-Output ("[컨텍스트 {0}k] 기준 {1}k 를 넘었다: 이번 작업을 위임하면 samjil-delegate-agy 로 agy 에 제출한다. 제출 · 대기 · diff 검토 · 시험은 서브에이전트 하나(저렴한 모델)가 대신 맡고, 본 세션은 5줄 보고(통과 여부 · 바뀐 파일 · 걱정)만 받는다. agy 로 못 하는 일(DB · VPN · 브라우저 · 메일)만 서브에이전트가 직접 하고, 대화 맥락이 필요한 판단은 본 세션이 한다." -f [int][math]::Round([long]$u.ctx / 1000.0), [int]($threshold / 1000))
+        Write-Output ("[컨텍스트 {0}k] 기준 {1}k 를 넘었다: 이번 작업을 위임하면 samjil-delegate-agy 로 Agy 에 제출한다. 제출 · 대기 · diff 검토 · 시험은 서브에이전트 하나(저렴한 모델)가 대신 맡고, 본 세션은 5줄 보고(통과 여부 · 바뀐 파일 · 걱정)만 받는다. Agy 로 못 하는 일(DB · VPN · 브라우저 · 메일)만 서브에이전트가 직접 하고, 대화 맥락이 필요한 판단은 본 세션이 한다." -f [int][math]::Round([long]$u.ctx / 1000.0), [int]($threshold / 1000))
     } catch {}
 }
 
@@ -109,8 +109,8 @@ function Invoke-PreToolUseGate([string]$InputFilePath) {
         $passRe = '(?i)submit-task|samjil-delegate-agy|\bagy\b'
         if (($prompt -match $passRe) -or ($desc -match $passRe)) { return }
 
-        $denyMsg = "[samjil-delegate-agy] Agent 도구 관문(세션마다 처음 한 번): 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 samjil-delegate-agy 규칙상 agy 위임이 먼저다. agy 대상이면 samjil-delegate-agy 스킬을 불러와 submit-task 로 제출한다(컨텍스트가 크면 서브에이전트에게 agy 제출 · 대기 · 검토를 맡긴다). agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 agy 가 실패 · 시간 초과했으면 같은 Agent 호출을 다시 하면 통과한다."
-        $noteMsg = "[samjil-delegate-agy] 참고: 파일을 고치거나 만드는 일은 Agent 도구보다 agy 위임(samjil-delegate-agy)이 먼저다. Agent 도구는 agy 로 못 하는 일이거나 agy 가 실패 · 시간 초과했을 때만 쓴다."
+        $denyMsg = "[samjil-delegate-agy] Agent 도구 관문(세션마다 처음 한 번): 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 samjil-delegate-agy 규칙상 Agy 위임이 먼저다. Agy 대상이면 samjil-delegate-agy 스킬을 불러와 submit-task 로 제출한다(컨텍스트가 크면 서브에이전트에게 Agy 제출 · 대기 · 검토를 맡긴다). Agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 Agy 가 실패 · 시간 초과했으면 같은 Agent 호출을 다시 하면 통과한다."
+        $noteMsg = "[samjil-delegate-agy] 참고: 파일을 고치거나 만드는 일은 Agent 도구보다 Agy 위임(samjil-delegate-agy)이 먼저다. Agent 도구는 Agy 로 못 하는 일이거나 Agy 가 실패 · 시간 초과했을 때만 쓴다."
 
         $outObj = $null
         if ($mode -eq "note") {
@@ -179,13 +179,13 @@ try {
     }
 
     $watcherLine = switch ($state) {
-        "ALIVE"       { "agy 워처: 켜져 있음." }
-        "DEAD"        { "agy 워처: 꺼져 있음. 위임하면 submit-task 가 자동으로 켜고, 켜지지 않으면 작업자를 직접 실행한다." }
-        "MANUAL_STOP" { "agy 워처: 꺼져 있음. 위임하면 submit-task 가 자동으로 켜고, 켜지지 않으면 작업자를 직접 실행한다." }
-        default       { "agy 워처: 상태를 확인하지 못했다(런타임이 설치돼 있지 않을 수 있다). 위임 없이 직접 처리하고 install.ps1 실행을 안내한다." }
+        "ALIVE"       { "Agy 워처: 켜져 있음." }
+        "DEAD"        { "Agy 워처: 꺼져 있음. 위임하면 submit-task 가 자동으로 켜고, 켜지지 않으면 작업자를 직접 실행한다." }
+        "MANUAL_STOP" { "Agy 워처: 꺼져 있음. 위임하면 submit-task 가 자동으로 켜고, 켜지지 않으면 작업자를 직접 실행한다." }
+        default       { "Agy 워처: 상태를 확인하지 못했다(런타임이 설치돼 있지 않을 수 있다). 위임 없이 직접 처리하고 install.ps1 실행을 안내한다." }
     }
 
-    Write-Output "[samjil-delegate-agy] 명세를 정할 수 있는 구현 · 수정 · 시험과 양 많은 단순 작업은 Hydrogen/Neon/Carbon 단계(@model: quick · build · build-hard · feature · feature-carbon · deep, 필요 시 @cmd: goal · swarm · run-workflow · boost · browser · plan)로 위임하고, 맥락이 필요한 일 · 한두 줄 수정은 직접 처리. 매우 복잡한 결정은 Neon(think) 또는 Carbon(think-carbon)과 상의한다(스킬 참고). 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 사용자가 위임이라고 말하지 않아도, 직접 시작하거나 Agent 도구로 넘기기 전에 samjil-delegate-agy 스킬을 먼저 불러온다. Agent 도구(Claude 서브에이전트)는 agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 agy 가 실패 · 시간 초과했을 때만 쓴다."
+    Write-Output "[samjil-delegate-agy] 명세를 정할 수 있는 구현 · 수정 · 시험과 양 많은 단순 작업은 Hydrogen/Neon/Carbon 단계(@model: quick · build · build-hard · feature · feature-carbon · deep, 필요 시 @cmd: goal · swarm · run-workflow · boost · browser · plan)로 위임하고, 맥락이 필요한 일 · 한두 줄 수정은 직접 처리. 매우 복잡한 결정은 Neon(think) 또는 Carbon(think-carbon)과 상의한다(스킬 참고). 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 사용자가 위임이라고 말하지 않아도, 직접 시작하거나 Agent 도구로 넘기기 전에 samjil-delegate-agy 스킬을 먼저 불러온다. Agent 도구(Claude 서브에이전트)는 Agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 Agy 가 실패 · 시간 초과했을 때만 쓴다."
     Write-Output $watcherLine
 
     # 처리 안 한 위임 실패 · 취소 원인 요약 (DB 가 있을 때만, 1.5초 이내 응답을 위해 BusyMs=1000)
@@ -217,7 +217,7 @@ try {
                 $inbox = Get-AgyFailureInbox -DbPath $hookDbPath -Days 30 -BusyMs 1000
                 if ($inbox -and [int]$inbox.total -ge 1) {
                     $catSummary = (@($inbox.categories | Select-Object -First 4 | ForEach-Object { "{0} {1}" -f $_.label, $_.count })) -join ", "
-                    Write-Output ("agy 위임 실패 · 취소 중 처리 안 한 원인 {0}건({1}). 사용자 작업과 별개로 한 줄로 알리고, 원하면 samjil-delegate-agy 스킬의 '실패 원인 개선' 절차(diagnose-failures.ps1 로 분석 → 수정 제안 → -Ack 처리 표시)를 따른다." -f [int]$inbox.total, $catSummary)
+                    Write-Output ("Agy 위임 실패 · 취소 중 처리 안 한 원인 {0}건({1}). 사용자 작업과 별개로 한 줄로 알리고, 원하면 samjil-delegate-agy 스킬의 '실패 원인 개선' 절차(diagnose-failures.ps1 로 분석 → 수정 제안 → -Ack 처리 표시)를 따른다." -f [int]$inbox.total, $catSummary)
                 }
             }
         }

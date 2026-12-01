@@ -159,7 +159,7 @@ function Get-AgyFailureCategoryMeta {
                 label          = '일시 오류'
                 severity       = 'low'
                 root_cause     = '에이전트 백엔드 연결 끊김, 스트림 중단 또는 일시적 인증 지연이 발생했습니다.'
-                recommendation = '잠시 뒤 같은 작업을 재시도하고, 반복되면 agy 로그인 및 네트워크 상태를 확인하세요.'
+                recommendation = '잠시 뒤 같은 작업을 재시도하고, 반복되면 Agy 로그인 및 네트워크 상태를 확인하세요.'
             }
         }
         'watcher_problem' {
@@ -291,6 +291,7 @@ SELECT t.task_id, t.timestamp, t.status, t.question, t.answer, t.account_note, t
 FROM tasks t
 LEFT JOIN task_failures tf ON tf.task_id = t.task_id
 WHERE UPPER(COALESCE(t.status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED')
+  AND t.task_id NOT LIKE 'subchat_%'
   AND (tf.task_id IS NULL OR (tf.acked_at IS NULL AND COALESCE(tf.rule_version, 0) < ?))
 "@
             $rows = @($db.Query($sql, [object[]]@([int]$script:AgyFailureRuleVersion)))
@@ -356,7 +357,7 @@ function Build-AgyFailureInboxFromDb {
     if ($hasTable.Count -eq 0) {
         return [pscustomobject]@{ total = 0; categories = @() }
     }
-    $rows = @($Db.Query("SELECT task_id, category, label, failed_at FROM task_failures WHERE acked_at IS NULL ORDER BY failed_at DESC, task_id DESC", $null))
+    $rows = @($Db.Query("SELECT task_id, category, label, failed_at FROM task_failures WHERE acked_at IS NULL AND task_id NOT LIKE 'subchat_%' ORDER BY failed_at DESC, task_id DESC", $null))
     $cutoffLocal = (Get-Date).AddDays(-$Days)
     $groups = @{}
     $total = 0
@@ -511,38 +512,6 @@ function Set-AgyFailureAck {
     } finally {
         $db.Dispose()
     }
-}
-
-function Get-AgyFailureDiagnosticsMap {
-    param([object[]]$Records)
-    $map = @{}
-    if ($null -eq $Records) { return $map }
-    foreach ($rec in @($Records)) {
-        if ($null -eq $rec) { continue }
-        $id = [string](Get-AgyDoctorProp $rec @('task_id', 'id') '')
-        if (-not $id) { continue }
-        $existingCat = [string](Get-AgyDoctorProp $rec @('category') '')
-        if ($existingCat) {
-            $map[$id] = @{
-                category       = $existingCat
-                label          = [string](Get-AgyDoctorProp $rec @('label') '')
-                root_cause     = [string](Get-AgyDoctorProp $rec @('root_cause') '')
-                recommendation = [string](Get-AgyDoctorProp $rec @('recommendation') '')
-                detail         = [string](Get-AgyDoctorProp $rec @('detail') '')
-            }
-            continue
-        }
-        $diag = Get-AgyFailureCategory $rec
-        if ($null -eq $diag) { continue }
-        $map[$id] = @{
-            category       = $diag.category
-            label          = $diag.label
-            root_cause     = $diag.root_cause
-            recommendation = $diag.recommendation
-            detail         = $diag.detail
-        }
-    }
-    return $map
 }
 
 function Get-AgySuspectedFilesForCategory {
@@ -728,7 +697,7 @@ function Invoke-AgyFailureDiagnostics {
     $ackMap = @{}
     $inbox = [pscustomobject]@{ total = 0; categories = @() }
     try {
-        $sql = "SELECT task_id, timestamp, model, tried_models, attempts, elapsed_sec, status, question, answer, process, account, fallback_from, account_note, updated_seq FROM tasks WHERE UPPER(COALESCE(status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED') ORDER BY timestamp DESC, updated_seq DESC"
+        $sql = "SELECT task_id, timestamp, model, tried_models, attempts, elapsed_sec, status, question, answer, process, account, fallback_from, account_note, updated_seq FROM tasks WHERE UPPER(COALESCE(status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED') AND task_id NOT LIKE 'subchat_%' ORDER BY timestamp DESC, updated_seq DESC"
         $rows = @($db.Query($sql, $null))
 
         $hasFailuresTable = @($db.Query("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='task_failures' LIMIT 1", $null))

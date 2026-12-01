@@ -85,7 +85,7 @@ function Resolve-AgySlashCommand([string]$Value) {
             Name       = $name
             Command    = ""
             QuotaHeavy = $false
-            Error      = "지정한 @cmd 는 대화형 TUI 전용이라 헤드리스 워처에서 쓸 수 없습니다: /$name (명세를 파일로 저장한 뒤 별도 터미널의 agy 세션에서 @파일명 과 함께 실행하세요. 워처 지원 명령: $($script:AgyAllowedSlashCommands -join ', '))"
+            Error      = "지정한 @cmd 는 대화형 TUI 전용이라 헤드리스 워처에서 쓸 수 없습니다: /$name (명세를 파일로 저장한 뒤 별도 터미널의 Agy 세션에서 @파일명 과 함께 실행하세요. 워처 지원 명령: $($script:AgyAllowedSlashCommands -join ', '))"
         }
     }
     return @{

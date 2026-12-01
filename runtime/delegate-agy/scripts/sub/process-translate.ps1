@@ -227,7 +227,7 @@ function Invoke-AgyTranslate([string]$Prompt, [string]$Model, [int]$TimeoutSecon
                 Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($promptFile) } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
             Stop-Job -Job $job -ErrorAction SilentlyContinue
-            throw "agy 번역 호출이 $TimeoutSeconds 초를 넘겨 중단했습니다"
+            throw "Agy 번역 호출이 $TimeoutSeconds 초를 넘겨 중단했습니다"
         }
         $raw = (@(Receive-Job -Job $job) -join "`n")
     } finally {
@@ -235,8 +235,8 @@ function Invoke-AgyTranslate([string]$Prompt, [string]$Model, [int]$TimeoutSecon
         Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
     }
     $j = $null
-    try { $j = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { throw "agy 응답을 JSON 으로 해석하지 못했습니다" }
-    if ([string]$j.status -and [string]$j.status -ne 'SUCCESS') { throw ("agy 가 실패를 돌려줬습니다: " + [string]$j.status) }
+    try { $j = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json -ErrorAction Stop } catch { throw "Agy 응답을 JSON 으로 해석하지 못했습니다" }
+    if ([string]$j.status -and [string]$j.status -ne 'SUCCESS') { throw ("Agy 가 실패를 돌려줬습니다: " + [string]$j.status) }
     return [string]$j.response
 }
 
@@ -251,7 +251,7 @@ if ($ConversationId -and $OutFile) {
 
         $tp = Get-AgyTranscriptPath (Get-AgyHomeDir) $ConversationId
         if (-not $tp -or -not (Test-Path -LiteralPath $tp -PathType Leaf)) {
-            Write-TranslationCache $OutFile "unavailable" "agy 대화 기록이 남아 있지 않아 번역할 수 없습니다" 0 @{} $Model
+            Write-TranslationCache $OutFile "unavailable" "Agy 대화 기록이 남아 있지 않아 번역할 수 없습니다" 0 @{} $Model
             return
         }
         $sinceDt = $null

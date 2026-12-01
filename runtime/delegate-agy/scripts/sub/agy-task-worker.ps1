@@ -28,12 +28,67 @@ if (-not [string]::IsNullOrWhiteSpace($SubUsageTaskId)) {
         if (Test-Path -LiteralPath $bridgeLib) { . $bridgeLib }
         if (Test-Path -LiteralPath $quotaLib) { . $quotaLib }
         if ((Get-Command Invoke-AgyUsageCommand -ErrorAction SilentlyContinue) -and (Get-Command ConvertFrom-AgyUsageText -ErrorAction SilentlyContinue)) {
+            $targetSlotQuota = if (-not [string]::IsNullOrWhiteSpace($SubUsageSlotFile)) { $SubUsageSlotFile } else { $SubUsageQuotaFile }
+            $slotStatusDir = if ($targetSlotQuota) { Split-Path $targetSlotQuota -Parent } else { "" }
+            $stPath = if ($slotStatusDir) { Join-Path $slotStatusDir "sub-state.json" } else { "" }
+
+            $updateSlotState = {
+                param([bool]$AuthRequired, $Models = $null)
+                if (-not $stPath) { return }
+                $stHt = ConvertTo-BridgeHashtable (Read-BridgeJson $stPath)
+                $stHt["slot_id"] = $SubSlot
+                $stHt["auth_required"] = $AuthRequired
+                if ($null -ne $Models) { $stHt["models"] = @($Models) }
+                $stHt["updated_at"] = ([datetime]::UtcNow.ToString("o"))
+                [void](Write-BridgeJsonAtomic $stPath $stHt)
+            }
+            $writeLoggedOutState = {
+                $loQuota = [ordered]@{
+                    task_id           = $SubUsageTaskId
+                    slot_id           = $SubSlot
+                    measured_at       = ([datetime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"))
+                    five_used         = $null
+                    five_reset        = ""
+                    week_used         = $null
+                    week_reset        = ""
+                    gemini_group_desc = ""
+                    auth_required     = $true
+                }
+                if ($SubUsageQuotaFile) { [void](Write-BridgeJsonAtomic $SubUsageQuotaFile $loQuota) }
+                if ($SubUsageSlotFile)  { [void](Write-BridgeJsonAtomic $SubUsageSlotFile $loQuota) }
+                & $updateSlotState $true @()
+            }
+
+            # 1) 먼저 agy models 를 빠르게 확인(1~2초): 로그아웃 시 /usage 가 40초 타임아웃 걸리기 전에 즉시 감지한다.
+            $agyCmdPre = Get-Command agy -ErrorAction SilentlyContinue
+            $preCheckedOk = $false
+            if ($null -ne $agyCmdPre -and $targetSlotQuota) {
+                $preModelsList = @()
+                try {
+                    $mOutPre = (& $agyCmdPre.Source models 2>&1 | Out-String)
+                    $mExit = $LASTEXITCODE
+                    $mMatches = [regex]::Matches($mOutPre, '\b(?:gemini-[a-z0-9.-]+|claude-[a-z0-9.-]+)\b')
+                    $preModelsList = @($mMatches | ForEach-Object { $_.Value.ToLowerInvariant() } | Select-Object -Unique)
+                    $preCheckedOk = ($mExit -eq 0 -and $preModelsList.Count -gt 0)
+                } catch { $preCheckedOk = $false }
+
+                if (-not $preCheckedOk) {
+                    & $writeLoggedOutState
+                    exit 0
+                }
+                # 로그인 정상: 최신 모델 목록도 sub-state.json 에 바로 동기화
+                & $updateSlotState $false $preModelsList
+            }
+
             $rawUsage = Invoke-AgyUsageCommand "agy" $SubUsageTimeoutSec
+            $gotQuota = $false
             if ($rawUsage) {
                 $parsed = ConvertFrom-AgyUsageText ([string]$rawUsage)
                 if ($parsed -and ($parsed.Contains('gemini_5h') -or $parsed.Contains('gemini_weekly'))) {
+                    $gotQuota = $true
                     $fiveUsed = $null; $fiveReset = ""
                     $weekUsed = $null; $weekReset = ""
+                    $groupDesc = ""
                     if ($parsed.Contains('gemini_5h')) {
                         $e5 = $parsed.Item('gemini_5h')
                         $fiveUsed = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - [double]$e5.pct)), 2)
@@ -44,17 +99,51 @@ if (-not [string]::IsNullOrWhiteSpace($SubUsageTaskId)) {
                         $weekUsed = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - [double]$ew.pct)), 2)
                         $weekReset = [string]$ew.reset
                     }
+                    if ($parsed.Contains('gemini_group_desc')) {
+                        $groupDesc = [string]$parsed.Item('gemini_group_desc')
+                    }
+                    $prevQuota = if ($targetSlotQuota) { Read-BridgeJson $targetSlotQuota } else { $null }
                     $qObj = [ordered]@{
-                        task_id     = $SubUsageTaskId
-                        slot_id     = $SubSlot
-                        measured_at = ([datetime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"))
-                        five_used   = $fiveUsed
-                        five_reset  = $fiveReset
-                        week_used   = $weekUsed
-                        week_reset  = $weekReset
+                        task_id           = $SubUsageTaskId
+                        slot_id           = $SubSlot
+                        measured_at       = ([datetime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"))
+                        five_used         = $fiveUsed
+                        five_reset        = $fiveReset
+                        week_used         = $weekUsed
+                        week_reset        = $weekReset
+                        gemini_group_desc = $groupDesc
+                        auth_required     = $false
                     }
                     if ($SubUsageQuotaFile) { [void](Write-BridgeJsonAtomic $SubUsageQuotaFile $qObj) }
                     if ($SubUsageSlotFile)  { [void](Write-BridgeJsonAtomic $SubUsageSlotFile $qObj) }
+                    $wasLoggedOut = $false
+                    if ($stPath) {
+                        $curSt = Read-BridgeJson $stPath
+                        if ($null -ne $curSt -and [bool](Get-AgySubObjProp $curSt "auth_required" $false)) {
+                            $wasLoggedOut = $true
+                            & $updateSlotState $false $null
+                        }
+                    }
+                    if ($slotStatusDir -and ($wasLoggedOut -or ((Get-Command Test-AgySubAccountChanged -ErrorAction SilentlyContinue) -and (Test-AgySubAccountChanged $prevQuota $groupDesc $weekReset)))) {
+                        try {
+                            $refSig = Join-Path $slotStatusDir "refresh.signal"
+                            [System.IO.File]::WriteAllText($refSig, ([datetime]::UtcNow.ToString("o") + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+                        } catch {}
+                    }
+                }
+            }
+            if (-not $gotQuota -and $targetSlotQuota) {
+                $authPattern = '(?i)(not\s+logged\s+in|please\s+log\s*in|sign\s*in|unauthenticated|authentication\s+required|unauthorized|no\s+active\s+account|login\s+required|run\s+.*login)'
+                $rawTxt = if ($rawUsage) { [string]$rawUsage } else { "" }
+                $isLoggedOut = ($rawTxt -match $authPattern)
+                if (-not $isLoggedOut -and -not $preCheckedOk -and $null -ne $agyCmdPre) {
+                    try {
+                        $mOut = (& $agyCmdPre.Source models 2>&1 | Out-String)
+                        if ($mOut -match $authPattern) { $isLoggedOut = $true }
+                    } catch {}
+                }
+                if ($isLoggedOut) {
+                    & $writeLoggedOutState
                 }
             }
         }
@@ -84,6 +173,7 @@ if (-not [string]::IsNullOrWhiteSpace($ClaudeQuotaCacheFile)) {
     exit 0
 }
 
+$env:AGY_DELEGATED = "1"
 $watcher = Join-Path $PSScriptRoot "watch-agy.ps1"
 $callArgs = @{
     RepoRoot   = $RepoRoot

@@ -40,7 +40,7 @@ function ConvertFrom-ClaudeUsageLine([string]$Line) {
     $model = [regex]::Match($Line, '"model":"([^"]+)"')
     return [pscustomobject]@{
         Id = $id.Groups[1].Value; At = $at; Model = $(if ($model.Success) { $model.Groups[1].Value } else { "" })
-        Input = (& $num "input_tokens"); CacheCreate = (& $num "cache_creation_input_tokens"); CacheRead = (& $num "cache_read_input_tokens"); Output = (& $num "output_tokens")
+        Input = (& $num "input_tokens"); CacheCreate = (& $num "cache_creation_input_tokens"); CacheCreate1h = (& $num "ephemeral_1h_input_tokens"); CacheRead = (& $num "cache_read_input_tokens"); Output = (& $num "output_tokens")
     }
 }
 
@@ -81,7 +81,7 @@ function Find-ClaudeCallBefore($Calls, [datetime]$AtUtc, [int]$WindowSeconds = 1
     $newInput = [long]$best.Input + [long]$best.CacheCreate
     return [pscustomobject]@{
         at = $best.At.ToString("yyyy-MM-ddTHH:mm:ssZ"); model = [string]$best.Model
-        output = [long]$best.Output; newInput = $newInput; cacheRead = [long]$best.CacheRead
+        output = [long]$best.Output; newInput = $newInput; cacheCreate1h = [long]$best.CacheCreate1h; cacheRead = [long]$best.CacheRead
         front = [long]$best.Output + $newInput; context = $newInput + [long]$best.CacheRead
     }
 }

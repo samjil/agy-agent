@@ -11,8 +11,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const GATE_DENY_MSG = "[samjil-delegate-agy] Agent 도구 관문(세션마다 처음 한 번): 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 samjil-delegate-agy 규칙상 agy 위임이 먼저다. agy 대상이면 samjil-delegate-agy 스킬을 불러와 submit-task 로 제출한다(컨텍스트가 크면 서브에이전트에게 agy 제출 · 대기 · 검토를 맡긴다). agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 agy 가 실패 · 시간 초과했으면 같은 Agent 호출을 다시 하면 통과한다.";
-const GATE_NOTE_MSG = "[samjil-delegate-agy] 참고: 파일을 고치거나 만드는 일은 Agent 도구보다 agy 위임(samjil-delegate-agy)이 먼저다. Agent 도구는 agy 로 못 하는 일이거나 agy 가 실패 · 시간 초과했을 때만 쓴다.";
+const GATE_DENY_MSG = "[samjil-delegate-agy] Agent 도구 관문(세션마다 처음 한 번): 코드 · 문서 · 설정 파일 · xlsx/pptx 를 고치거나 만드는 일은 samjil-delegate-agy 규칙상 Agy 위임이 먼저다. Agy 대상이면 samjil-delegate-agy 스킬을 불러와 submit-task 로 제출한다(컨텍스트가 크면 서브에이전트에게 Agy 제출 · 대기 · 검토를 맡긴다). Agy 로 못 하는 일(DB 조회 · VPN · 브라우저 · 메일 · 대화 맥락 판단)이거나 Agy 가 실패 · 시간 초과했으면 같은 Agent 호출을 다시 하면 통과한다.";
+const GATE_NOTE_MSG = "[samjil-delegate-agy] 참고: 파일을 고치거나 만드는 일은 Agent 도구보다 Agy 위임(samjil-delegate-agy)이 먼저다. Agent 도구는 Agy 로 못 하는 일이거나 Agy 가 실패 · 시간 초과했을 때만 쓴다.";
 const READONLY_SUBAGENTS = new Set(["explore", "plan", "claude-code-guide", "web-fetch", "statusline-setup"]);
 
 function arg(name) {
@@ -130,7 +130,7 @@ function main() {
   if (envTh && /^\d+$/.test(envTh)) threshold = parseInt(envTh, 10);
   const ctx = lastContextTokens(transcript);
   if (ctx > threshold) {
-    process.stdout.write("[컨텍스트 " + Math.round(ctx / 1000) + "k] 기준 " + Math.floor(threshold / 1000) + "k 를 넘었다: 이번 작업을 위임하면 samjil-delegate-agy 로 agy 에 제출한다. 제출 · 대기 · diff 검토 · 시험은 서브에이전트 하나(저렴한 모델)가 대신 맡고, 본 세션은 5줄 보고(통과 여부 · 바뀐 파일 · 걱정)만 받는다. agy 로 못 하는 일(DB · VPN · 브라우저 · 메일)만 서브에이전트가 직접 하고, 대화 맥락이 필요한 판단은 본 세션이 한다.\n");
+    process.stdout.write("[컨텍스트 " + Math.round(ctx / 1000) + "k] 기준 " + Math.floor(threshold / 1000) + "k 를 넘었다: 이번 작업을 위임하면 samjil-delegate-agy 로 Agy 에 제출한다. 제출 · 대기 · diff 검토 · 시험은 서브에이전트 하나(저렴한 모델)가 대신 맡고, 본 세션은 5줄 보고(통과 여부 · 바뀐 파일 · 걱정)만 받는다. Agy 로 못 하는 일(DB · VPN · 브라우저 · 메일)만 서브에이전트가 직접 하고, 대화 맥락이 필요한 판단은 본 세션이 한다.\n");
   }
 }
 

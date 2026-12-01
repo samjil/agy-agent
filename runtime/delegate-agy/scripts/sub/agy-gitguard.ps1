@@ -120,7 +120,7 @@ function Get-AgyGitGuardBanner($State, [int]$ConcurrentCount = 0) {
             if ($now.Branch -ne $repo.Branch) { $changes += "브랜치: $($repo.Branch) -> $($now.Branch)" }
             if ($now.StashCount -ne $repo.StashCount) { $changes += "stash 개수: $($repo.StashCount) -> $($now.StashCount)" }
             if ($changes.Count -eq 0) { continue }
-            $b = @("> **[경고: agy 가 git 상태를 바꾼 것으로 보입니다 — 저장소 ``$($repo.Root)``]**")
+            $b = @("> **[경고: Agy 가 git 상태를 바꾼 것으로 보입니다 — 저장소 ``$($repo.Root)``]**")
             foreach ($c in $changes) { $b += "> - $c" }
             if ($repo.Head -and $now.Head -ne $repo.Head) { $b += "> - 커밋만 풀고 변경은 작업 트리에 남기는 복구: ``git -C `"$($repo.Root)`" reset --mixed $($repo.Head)``" }
             if ($now.Branch -ne $repo.Branch -and $repo.Branch -ne "(분리됨)") { $b += "> - 원래 브랜치로: ``git -C `"$($repo.Root)`" switch $($repo.Branch)``" }

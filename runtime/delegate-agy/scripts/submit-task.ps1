@@ -44,6 +44,7 @@ param(
     [string[]]$Poll = @(),
     [string[]]$Cancel = @(),
     [string[]]$Status = @(),
+    [switch]$SubStatus,
     [switch]$NoWait,
     [int]$WaitSeconds = 170,
     [int]$MaxWaitSec = 0,
@@ -215,7 +216,7 @@ function Get-PendingStatus([string]$Id) {
                 }
             } catch {}
         } else {
-            $parts += "agy 대화를 시작하는 중"
+            $parts += "Agy 대화를 시작하는 중"
         }
         return ("진행 중 · " + ($parts -join " · "))
     }
@@ -1313,6 +1314,13 @@ try {
 
 if ($ids.Count -eq 0) {
     # 새로 넣기
+    if ($env:AGY_DELEGATED -eq '1' -or -not [string]::IsNullOrWhiteSpace($env:AGY_SUB_SLOT)) {
+        $blockMsg = "체인식 위임 금지: 이미 위임받아 실행 중인 워처 세션에서는 submit-task.ps1 으로 재위임할 수 없습니다. 현재 세션에서 직접 수행하세요."
+        Write-Output $blockMsg
+        Write-SubmitErrorLine $blockMsg
+        $script:LastSubmitExitCode = 1
+        return
+    }
     $text = $null
     if ($File) {
         if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { Stop-WithCode 3 "지시문 파일이 없습니다: $File" }
@@ -1619,7 +1627,7 @@ if ($MaxWaitSec -gt 0 -or -not $CancelOnTimeout) {
                         $bgPending = if (-not $convId -and -not $hasBridgeTrPoll) { @() } else { @(Get-AgyPendingBackgroundTasks $agyHome $convId $(if ($hasBridgeTrPoll) { $bridgeTrPoll } else { "" })) }
                         if ($bgPending.Count -gt 0) {
                             if (-not $bgExtendedPrinted.ContainsKey($id)) {
-                                Write-SubmitErrorLine ("[대기 연장] {0}: 한도 {1}초가 지났고 {2}초 넘게 새 기록이 없지만 agy 가 백그라운드로 돌린 도구 {3}건({4})이 아직 끝나지 않아 기다립니다. 워처의 절대 마감이나 {5}초 절대 한도에서 끝납니다." -f $id, $tLimit, $stallSec, $bgPending.Count, ($bgPending -join ', '), $hardTimeoutSec)
+                                Write-SubmitErrorLine ("[대기 연장] {0}: 한도 {1}초가 지났고 {2}초 넘게 새 기록이 없지만 Agy 가 백그라운드로 돌린 도구 {3}건({4})이 아직 끝나지 않아 기다립니다. 워처의 절대 마감이나 {5}초 절대 한도에서 끝납니다." -f $id, $tLimit, $stallSec, $bgPending.Count, ($bgPending -join ', '), $hardTimeoutSec)
                                 $bgExtendedPrinted[$id] = $true
                             }
                         } else {
@@ -1759,7 +1767,52 @@ $script:LastSubmitExitCode = $exit
     }
 }
 
+function Get-SubmitSubAccountStatus {
+    if ($env:AGY_DELEGATED -eq '1' -or -not [string]::IsNullOrWhiteSpace($env:AGY_SUB_SLOT)) {
+        return "SUB_NONE"
+    }
+    $modelsLib = Join-Path $PSScriptRoot "sub\agy-models.ps1"
+    $bridgeLib = Join-Path $PSScriptRoot "sub\agy-sub-bridge.ps1"
+    if (-not (Test-Path -LiteralPath $modelsLib -PathType Leaf) -or -not (Test-Path -LiteralPath $bridgeLib -PathType Leaf)) {
+        return "SUB_NONE"
+    }
+    . $modelsLib
+    . $bridgeLib
+    $cfgDir = Join-Path (Split-Path $PSScriptRoot -Parent) "config"
+    $cfg = $null
+    try { $cfg = Get-AgyModelConfig $cfgDir } catch { $cfg = $null }
+    if (-not $cfg -or -not $cfg.SubAccounts -or -not $cfg.SubAccounts.Enabled -or @($cfg.SubAccounts.Slots).Count -eq 0) {
+        return "SUB_NONE"
+    }
+    $bRoot = Get-AgySubBridgeRoot $cfg.SubAccounts
+    $nowU = [datetime]::UtcNow
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($slot in @($cfg.SubAccounts.Slots)) {
+        $sid = ([string]$slot.Id).Trim()
+        if (-not $sid) { continue }
+        $lay = Get-AgySubSlotLayout $bRoot $sid
+        $hbUtc = Get-AgySubSlotHeartbeatUtc $lay
+        if ($null -eq $hbUtc -or ($nowU - $hbUtc).TotalSeconds -gt 90) { continue }
+        $st = Read-BridgeJson $lay.StateFile
+        $qt = Read-BridgeJson $lay.QuotaFile
+        $isAuthReq = ($null -ne $st -and [bool](Get-AgySubObjProp $st "auth_required" $false)) -or ($null -ne $qt -and [bool](Get-AgySubObjProp $qt "auth_required" $false))
+        if ($isAuthReq) { continue }
+        $mList = @()
+        if ($null -ne $st -and $st.PSObject.Properties['models'] -and $st.models) {
+            $mList = @($st.models | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^gemini-4-(hydrogen|neon|carbon)-(low|medium|high|xhigh)$' } | Select-Object -Unique)
+        }
+        if ($mList.Count -eq 0) { continue }
+        [void]$parts.Add(("{0}: {1}" -f $sid, ($mList -join ",")))
+    }
+    if ($parts.Count -eq 0) { return "SUB_NONE" }
+    return ("SUB_READY | " + ($parts.ToArray() -join " | "))
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
+if ($SubStatus) {
+    Write-Output (Get-SubmitSubAccountStatus)
+    exit 0
+}
 $hasExplicitWaitSec = $PSBoundParameters.ContainsKey('WaitSeconds')
 Invoke-SubmitTask -File $File -Poll $Poll -Cancel $Cancel -Status $Status -NoWait:$NoWait -WaitSeconds $WaitSeconds -MaxWaitSec $MaxWaitSec -CancelOnTimeout:$CancelOnTimeout -RuntimeDir $RuntimeDir -ExplicitWaitSeconds:$hasExplicitWaitSec
 exit $script:LastSubmitExitCode
