@@ -1,6 +1,6 @@
 ﻿# agy-db.ps1
 # 위임 기록(tasks)과 agy 세션(agy_sessions)을 담는 SQLite 저장소(delegate-agy\data\delegate.db)를 다루는 공용 모듈입니다.
-# 워처·작업자·log-qa.ps1·handoff-pump.ps1·뷰어가 이 파일을 dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-db.ps1")`
+# 워처·작업자·log-qa.ps1·뷰어가 이 파일을 dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-db.ps1")`
 #
 # 왜 SQLite 인가: 여러 프로세스(워처, 작업자 여럿, log-qa, 뷰어)가 같은 기록을 동시에 읽고 쓴다. 예전에는 파일(qa-*.jsonl, usage.csv,
 # 세션 json)을 이름 있는 뮤텍스로 감싸 한 번에 하나씩 쓰고, 중복은 파일 꼬리를 읽어 검사했다. SQLite(WAL)는 동시 쓰기를 알아서 차례로
@@ -243,7 +243,10 @@ function Initialize-AgySqlite {
 #   28: usage_questions 에 1시간 캐시 쓰기 토큰(cc1h_tokens) 추가. cc_tokens 는 5분+1시간 합계 그대로. usage_files 를 비워 트랜스크립트가 남은 질문은 다시 수집해 채운다.
 #   29: usage_questions 에 모델별 토큰 내역(model_tokens JSON) 추가(서브에이전트 합산 · 다중 모델 정확한 가중치 계산). Antigravity 기록을 다시 수집하도록 usage_files 의 transcript.jsonl 행을 비운다.
 #   30: Claude 대화 기록도 subagents/*.jsonl 합산 및 model_tokens JSON 을 채우도록 usage_files 의 Claude 세션 행을 1회 비워 재수집한다.
-$script:AgyDbSchemaVersion = 30
+#   31: tasks 에 실행기(runner) 열 추가 ("acp" | "print" | "acp->print"). 기존 행은 NULL 유지.
+#   32: Claude 서브에이전트 위임 연결 및 peer 턴 질문 수집을 반영하도록 usage_files 의 Claude 세션 행을 1회 비워 재수집한다.
+#   33: tasks 에 컨텍스트 창 크기(context_size, ACP usage_update size) 추가. usage_files 는 비우지 않는다.
+$script:AgyDbSchemaVersion = 33
 $script:AgyDbSchemaSql = @(
     "CREATE TABLE IF NOT EXISTS tasks (
         task_id TEXT PRIMARY KEY NOT NULL,
@@ -251,8 +254,8 @@ $script:AgyDbSchemaSql = @(
         input_tokens TEXT, output_tokens TEXT, thinking_tokens TEXT, total_tokens TEXT, elapsed_sec TEXT,
         status TEXT, session TEXT, session_id TEXT, question TEXT, answer TEXT, process TEXT,
         cum_input_tokens TEXT, cum_output_tokens TEXT, cum_thinking_tokens TEXT, cum_total_tokens TEXT, usage_basis TEXT,
-        estimated_sec TEXT, context_tokens INTEGER,
-        account TEXT, fallback_from TEXT, account_note TEXT,
+        estimated_sec TEXT, context_tokens INTEGER, context_size INTEGER,
+        account TEXT, fallback_from TEXT, account_note TEXT, runner TEXT,
         updated_seq INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_seq ON tasks(updated_seq)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_timestamp ON tasks(timestamp)",
@@ -331,7 +334,7 @@ $script:AgyDbSchemaSql = @(
 $script:QaRecordFields = @('timestamp', 'computer_name', 'task_id', 'source', 'model', 'attempts', 'tried_models', 'input_tokens', 'output_tokens',
     'thinking_tokens', 'total_tokens', 'elapsed_sec', 'status', 'session', 'session_id', 'question', 'answer', 'process',
     'cum_input_tokens', 'cum_output_tokens', 'cum_thinking_tokens', 'cum_total_tokens', 'usage_basis', 'estimated_sec',
-    'account', 'fallback_from', 'account_note')
+    'account', 'fallback_from', 'account_note', 'runner')
 
 function Initialize-AgyDbSchema($Db, [string]$Path = "") {
     [void]$Db.Execute("PRAGMA journal_mode=WAL", $null)
@@ -364,6 +367,14 @@ function Initialize-AgyDbSchema($Db, [string]$Path = "") {
             if ($taskCols.Count -gt 0 -and -not $taskCols.ContainsKey($cName)) {
                 [void]$Db.Execute("ALTER TABLE tasks ADD COLUMN $cName TEXT", $null)
             }
+        }
+        # 스키마 v31: tasks 에 실행기(runner) 열 추가 ("acp" | "print" | "acp->print"). 기존 행은 NULL 유지.
+        if ($taskCols.Count -gt 0 -and -not $taskCols.ContainsKey('runner')) {
+            [void]$Db.Execute("ALTER TABLE tasks ADD COLUMN runner TEXT", $null)
+        }
+        # 스키마 v33: tasks 에 컨텍스트 창 크기(context_size, ACP usage_update size) 추가. 기존 행은 NULL 유지.
+        if ($taskCols.Count -gt 0 -and -not $taskCols.ContainsKey('context_size')) {
+            [void]$Db.Execute("ALTER TABLE tasks ADD COLUMN context_size INTEGER", $null)
         }
         $sessCols = @{}
         foreach ($row in @($Db.Query("PRAGMA table_info(agy_sessions)", $null))) { if ($row["name"]) { $sessCols[[string]$row["name"]] = $true } }
@@ -408,7 +419,7 @@ function Initialize-AgyDbSchema($Db, [string]$Path = "") {
             if ($clearAgyUsageFiles) {
                 [void]$Db.Execute("DELETE FROM usage_files WHERE path LIKE '%transcript.jsonl'", $null)
             }
-            if ($curVer -eq 29) {
+            if ($curVer -ge 28 -and $curVer -lt 32) {
                 [void]$Db.Execute("DELETE FROM usage_files WHERE path NOT LIKE '%transcript.jsonl'", $null)
             }
         }
@@ -676,6 +687,7 @@ function Save-QaRecord($Db, [System.Collections.IDictionary]$Record, [string]$Mo
         if (-not $Record.Contains($k)) { continue }
         $v = $Record[$k]
         if ($k -eq 'process') { $v = $(if ($null -eq $v) { $null } else { ConvertTo-AgyProcessJson $v }) }
+        elseif ($k -eq 'runner') { $v = $(if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { $null } else { ([string]$v).Trim() }) }
         else { $v = [string]$v }
         [void]$cols.Add($k)
         [void]$vals.Add($v)
@@ -1187,6 +1199,26 @@ function Save-TaskContext($Db, [string]$TaskId, $Context) {
     }
     try {
         $n = $conn.Execute('UPDATE tasks SET context_tokens = ? WHERE task_id = ? AND context_tokens IS NULL', [object[]]@($ctx, $TaskId))
+        return ($n -gt 0)
+    } finally {
+        if ($owned -and $null -ne $conn) { $conn.Dispose() }
+    }
+}
+
+# 위임 한 건의 컨텍스트 창 크기(ACP usage_update 의 size)를 tasks.context_size 에 저장한다.
+# 비어 있을 때만 쓰고(덮어쓰지 않음) 0 이하 값은 저장하지 않는다. 저장했으면 true.
+function Save-TaskContextSize($Db, [string]$TaskId, $ContextSize) {
+    if (-not $TaskId -or $null -eq $ContextSize) { return $false }
+    $sz = [int64]0
+    if (-not [int64]::TryParse([string]$ContextSize, [ref]$sz) -or $sz -le 0) { return $false }
+    $owned = $false
+    $conn = $Db
+    if ($Db -is [string]) {
+        $conn = Open-AgyDb ([string]$Db)
+        $owned = $true
+    }
+    try {
+        $n = $conn.Execute('UPDATE tasks SET context_size = ? WHERE task_id = ? AND context_size IS NULL', [object[]]@($sz, $TaskId))
         return ($n -gt 0)
     } finally {
         if ($owned -and $null -ne $conn) { $conn.Dispose() }

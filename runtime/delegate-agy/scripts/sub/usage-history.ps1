@@ -1,4 +1,5 @@
 ﻿# usage-history.ps1
+# TS 이식본: viewer-src/server/src/domain/quota-history.ts — 고치면 parity-quota 시험이 같이 확인
 # Claude · agy 의 5시간 / 주간 사용률(%) 이력을 <runtime dir>\usage-history.jsonl 에 누적 기록하고,
 # 주간 % 변화량 대비 5시간 % 변화량(주간 한도 = 약 N 세션)을 계산하는 공용 모듈입니다.
 # dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "usage-history.ps1")` (불러올 때 부작용 없음)

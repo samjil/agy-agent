@@ -1359,6 +1359,66 @@ if ($ids.Count -eq 0) {
     $split = Split-TaskReason $text
     if ($split.Reason) { $taskReason = $split.Reason; $text = $split.Text }
     if (-not $text.Trim()) { Stop-WithCode 3 "지시문이 비었습니다. @reason 줄 말고 지시문 본문을 주세요." }
+    # 주계정 == 부계정 동일 계정(same_as_primary) 위임 사전 차단: 같은 계정끼리 위임해 한도만 중복 소모하는 것을 막는다.
+    $reqSubmitAcct = ""
+    foreach ($hLine in @($text -split "`r?`n")) {
+        if ($hLine -match '^\s*$') { continue }
+        $mAcct = [regex]::Match($hLine, '^\ufeff?\s*@([A-Za-z]+)\s*:(.*)$')
+        if (-not $mAcct.Success) { break }
+        if ($mAcct.Groups[1].Value -ieq 'account' -and -not $reqSubmitAcct) {
+            $reqSubmitAcct = $mAcct.Groups[2].Value.Trim().ToLowerInvariant()
+        }
+    }
+    if ($reqSubmitAcct -and ($reqSubmitAcct -eq 'sub' -or $reqSubmitAcct -eq 'sub-auto' -or $reqSubmitAcct -match '^sub[a-z0-9_-]+$')) {
+        try {
+            $bridgeLibGate = Join-Path $PSScriptRoot "sub\agy-sub-bridge.ps1"
+            if (Test-Path -LiteralPath $bridgeLibGate -PathType Leaf) {
+                . $bridgeLibGate
+                $cfgGate = if ($script:ModelsReady) { Get-AgyModelConfig } else { $null }
+                if ($cfgGate -and $cfgGate.SubAccounts -and $cfgGate.SubAccounts.Enabled -and @($cfgGate.SubAccounts.Slots).Count -gt 0) {
+                    $priQGate = Get-SubmitPrimaryQuotaSnapshot $script:RuntimeDirResolved
+                    if ($null -ne $priQGate) {
+                        $bRootGate = Get-AgySubBridgeRoot $cfgGate.SubAccounts
+                        $nowGateU = [datetime]::UtcNow
+                        if ($reqSubmitAcct -ne 'sub' -and $reqSubmitAcct -ne 'sub-auto') {
+                            $pinLay = Get-AgySubSlotLayout $bRootGate $reqSubmitAcct
+                            $pinReason = Get-AgySubSlotBlockReason $pinLay $nowGateU $priQGate
+                            if ($pinReason -match 'same_as_primary') {
+                                $sameMsg = "동일 계정 위임 차단: 부계정($reqSubmitAcct)이 현재 주 계정과 동일한 계정으로 로그인되어 있어 위임하지 않습니다. 다른 부계정을 사용하거나 현재 세션에서 직접 수행하세요."
+                                Write-Output $sameMsg
+                                Write-SubmitErrorLine $sameMsg
+                                $script:LastSubmitExitCode = 1
+                                return
+                            }
+                        } else {
+                            $hasSameSlot = $false
+                            foreach ($slG in @($cfgGate.SubAccounts.Slots)) {
+                                $sidG = ([string]$slG.Id).Trim()
+                                if (-not $sidG) { continue }
+                                $layG = Get-AgySubSlotLayout $bRootGate $sidG
+                                $reasonG = Get-AgySubSlotBlockReason $layG $nowGateU $priQGate
+                                if ($reasonG -match 'same_as_primary') {
+                                    $hasSameSlot = $true
+                                    break
+                                }
+                            }
+                            if ($hasSameSlot) {
+                                $remSlots = @(Select-AgySubSlotOrder $cfgGate.SubAccounts $bRootGate @() "" $null $nowGateU 90 $priQGate)
+                                $busyGate = Get-AgySubSlotsBusyState $cfgGate.SubAccounts $bRootGate $nowGateU 60 $priQGate
+                                if ($remSlots.Count -eq 0 -and -not $busyGate.HasBusyHealthySlot) {
+                                    $sameAutoMsg = "동일 계정 위임 차단: 가용 부계정이 현재 주 계정과 동일한 계정으로 로그인되어 있어 위임하지 않습니다. 현재 세션에서 직접 수행하세요."
+                                    Write-Output $sameAutoMsg
+                                    Write-SubmitErrorLine $sameAutoMsg
+                                    $script:LastSubmitExitCode = 1
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch {}
+    }
     # 새 버전 업데이트 관문: 캐시만 확인(네트워크 없음), 같은 버전에 24시간 1회만 제출 보류(AGY_SKIP_UPDATE_GATE=1 로 건너뜀)
     if ($env:AGY_SKIP_UPDATE_GATE -ne "1") {
         $updateGate = $null
@@ -1767,7 +1827,39 @@ $script:LastSubmitExitCode = $exit
     }
 }
 
-function Get-SubmitSubAccountStatus {
+function Get-SubmitPrimaryQuotaSnapshot([string]$RuntimeDir = "") {
+    $rt = if ($RuntimeDir) { $RuntimeDir } else { Resolve-RuntimeDirForSubmit "" }
+    if (-not $rt) { return $null }
+    $qFile = Join-Path $rt "agy-quota.json"
+    $quotaLib = Join-Path $PSScriptRoot "sub\agy-quota.ps1"
+    if (-not (Get-Command Read-AgyQuotaCache -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $quotaLib -PathType Leaf)) {
+        try { . $quotaLib } catch {}
+    }
+    $skipLive = ($env:AGY_TEST_INPROC -eq "1" -or $env:SAMJIL_DISABLE_QUOTA_REFRESH -eq "1")
+    if (-not $skipLive -and (Get-Command Get-AgyQuotaSnapshot -ErrorAction SilentlyContinue)) {
+        try {
+            $snap = Get-AgyQuotaSnapshot -CacheFile $qFile -MaxAgeSec 120 -TimeoutSec 12
+            if ($null -ne $snap) {
+                if (Test-Path -LiteralPath $qFile -PathType Leaf) {
+                    $rawFull = Read-BridgeJson $qFile
+                    if ($null -ne $rawFull) { return $rawFull }
+                }
+                return $snap
+            }
+        } catch {}
+    }
+    if (Test-Path -LiteralPath $qFile -PathType Leaf) {
+        if (Get-Command Read-BridgeJson -ErrorAction SilentlyContinue) {
+            return (Read-BridgeJson $qFile)
+        }
+        if (Get-Command Read-AgyQuotaCache -ErrorAction SilentlyContinue) {
+            return (Read-AgyQuotaCache $qFile)
+        }
+    }
+    return $null
+}
+
+function Get-SubmitSubAccountStatus([string]$RuntimeDir = "") {
     if ($env:AGY_DELEGATED -eq '1' -or -not [string]::IsNullOrWhiteSpace($env:AGY_SUB_SLOT)) {
         return "SUB_NONE"
     }
@@ -1778,29 +1870,30 @@ function Get-SubmitSubAccountStatus {
     }
     . $modelsLib
     . $bridgeLib
-    $cfgDir = Join-Path (Split-Path $PSScriptRoot -Parent) "config"
+    $cfgDir = if ($env:AGY_MODELS_CONFIG_DIR) { "" } else { Join-Path (Split-Path $PSScriptRoot -Parent) "config" }
     $cfg = $null
-    try { $cfg = Get-AgyModelConfig $cfgDir } catch { $cfg = $null }
+    try { $cfg = if ($cfgDir) { Get-AgyModelConfig $cfgDir } else { Get-AgyModelConfig } } catch { $cfg = $null }
     if (-not $cfg -or -not $cfg.SubAccounts -or -not $cfg.SubAccounts.Enabled -or @($cfg.SubAccounts.Slots).Count -eq 0) {
         return "SUB_NONE"
     }
     $bRoot = Get-AgySubBridgeRoot $cfg.SubAccounts
     $nowU = [datetime]::UtcNow
+    $priQuota = Get-SubmitPrimaryQuotaSnapshot $RuntimeDir
     $parts = New-Object System.Collections.Generic.List[string]
     foreach ($slot in @($cfg.SubAccounts.Slots)) {
         $sid = ([string]$slot.Id).Trim()
         if (-not $sid) { continue }
         $lay = Get-AgySubSlotLayout $bRoot $sid
-        $hbUtc = Get-AgySubSlotHeartbeatUtc $lay
-        if ($null -eq $hbUtc -or ($nowU - $hbUtc).TotalSeconds -gt 90) { continue }
+        if (-not (Test-AgySubSlotAlive $lay $nowU 90)) { continue }
+        if (Test-Path -LiteralPath $lay.PauseFlag) { continue }
+        $blockReason = Get-AgySubSlotBlockReason $lay $nowU $priQuota
+        if (-not [string]::IsNullOrWhiteSpace($blockReason)) { continue }
         $st = Read-BridgeJson $lay.StateFile
         $qt = Read-BridgeJson $lay.QuotaFile
         $isAuthReq = ($null -ne $st -and [bool](Get-AgySubObjProp $st "auth_required" $false)) -or ($null -ne $qt -and [bool](Get-AgySubObjProp $qt "auth_required" $false))
         if ($isAuthReq) { continue }
-        $mList = @()
-        if ($null -ne $st -and $st.PSObject.Properties['models'] -and $st.models) {
-            $mList = @($st.models | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^gemini-4-(hydrogen|neon|carbon)-(low|medium|high|xhigh)$' } | Select-Object -Unique)
-        }
+        $rawModels = @(Get-AgySubSlotAvailableModels $lay)
+        $mList = @($rawModels | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^gemini-4-(hydrogen|neon|carbon)-(low|medium|high|xhigh)$' } | Select-Object -Unique)
         if ($mList.Count -eq 0) { continue }
         [void]$parts.Add(("{0}: {1}" -f $sid, ($mList -join ",")))
     }
@@ -1810,7 +1903,7 @@ function Get-SubmitSubAccountStatus {
 
 if ($MyInvocation.InvocationName -eq '.') { return }
 if ($SubStatus) {
-    Write-Output (Get-SubmitSubAccountStatus)
+    Write-Output (Get-SubmitSubAccountStatus $RuntimeDir)
     exit 0
 }
 $hasExplicitWaitSec = $PSBoundParameters.ContainsKey('WaitSeconds')

@@ -4,6 +4,71 @@
 # dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-account-quotas.ps1")`
 
 $script:AgyAccountQuotasSubDir = $PSScriptRoot
+$script:AgyAccountOnlineCache = @{}
+$script:AgyAccountModelConfigCache = @{}
+$script:AgyAccountClaudeCliCache = @{}
+$script:AgyAccountOnlineCacheTtlSec = 15.0
+$script:AgyAccountClaudeCliCacheTtlSec = 60.0
+
+if (-not ('SamjilAgyQuotaProcInfo' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class SamjilAgyQuotaProcInfo {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr h, out uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(IntPtr h, uint flags, StringBuilder exeName, ref int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr h, out long creation, out long exit, out long kernel, out long user);
+
+    public static bool TryGet(int pid, out bool alive, out string name, out long startFileTimeUtc, out int lastError) {
+        alive = false;
+        name = "";
+        startFileTimeUtc = 0;
+        lastError = 0;
+        if (pid <= 0) return false;
+        IntPtr h = OpenProcess(0x1000u, false, pid);
+        if (h == IntPtr.Zero) {
+            lastError = Marshal.GetLastWin32Error();
+            return false;
+        }
+        try {
+            uint code = 0;
+            if (!GetExitCodeProcess(h, out code) || code != 259u) {
+                return true;
+            }
+            alive = true;
+            int cap = 512;
+            var sb = new StringBuilder(cap);
+            if (QueryFullProcessImageName(h, 0u, sb, ref cap) && cap > 0) {
+                name = Path.GetFileNameWithoutExtension(sb.ToString(0, cap));
+            }
+            long ct, et, kt, ut;
+            if (GetProcessTimes(h, out ct, out et, out kt, out ut)) {
+                startFileTimeUtc = ct;
+            }
+            return true;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+}
+'@ -ErrorAction SilentlyContinue
+    } catch {}
+}
 
 if (-not (Get-Command Get-AgyModelConfig -ErrorAction SilentlyContinue)) {
     $p = Join-Path $script:AgyAccountQuotasSubDir "agy-models.ps1"
@@ -23,7 +88,7 @@ if (-not (Get-Command Get-LatestSubQuotas -ErrorAction SilentlyContinue)) {
 }
 
 function Read-AgyAccountQuotaJson([string]$Path) {
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [System.IO.File]::Exists($Path)) { return $null }
     for ($try = 0; $try -lt 3; $try++) {
         try {
             $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
@@ -93,70 +158,247 @@ function Get-AgyQuotaBottleneck($FiveWindow, $WeeklyWindow) {
     return [Math]::Round($minVal, 2)
 }
 
-function Test-AgyPrimaryWatcherOnline([string]$RuntimeDir) {
-    if ([string]::IsNullOrWhiteSpace($RuntimeDir) -or -not (Test-Path -LiteralPath $RuntimeDir -PathType Container)) { return $false }
-    foreach ($lf in @(Get-ChildItem -LiteralPath $RuntimeDir -Filter "watcher_*.lock" -File -ErrorAction SilentlyContinue)) {
-        $raw = ""
+function Get-AgyAccountCacheValue($SharedState, [string]$SubKey, $ScriptCache, [string]$Key, [datetime]$NowUtc = [datetime]::MinValue, [double]$TtlSec = -1.0) {
+    if ([string]::IsNullOrEmpty($Key)) { return @{ Hit = $false; Value = $null } }
+    $entry = $null
+    if ($SharedState -is [System.Collections.IDictionary]) {
+        $hasSync = ($null -ne $SharedState.SyncRoot)
+        if ($hasSync) { [System.Threading.Monitor]::Enter($SharedState.SyncRoot) }
         try {
-            $fs = New-Object System.IO.FileStream($lf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-            try {
-                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
-                try { $raw = $sr.ReadToEnd().Trim() } finally { $sr.Dispose() }
-            } finally { $fs.Dispose() }
-        } catch { $raw = "" }
-        $pidVal = 0
-        if ([int]::TryParse($raw, [ref]$pidVal) -and $pidVal -gt 0) {
-            $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -in @('powershell', 'pwsh')) {
-                $same = $true
-                try { $same = ($p.StartTime -le $lf.LastWriteTime.AddSeconds(5)) } catch { $same = $true }
-                if ($same) { return $true }
+            if ($SharedState.Contains($SubKey) -and ($SharedState[$SubKey] -is [System.Collections.IDictionary])) {
+                $dict = $SharedState[$SubKey]
+                if ($dict.Contains($Key)) { $entry = $dict[$Key] }
             }
+        } finally {
+            if ($hasSync) { [System.Threading.Monitor]::Exit($SharedState.SyncRoot) }
+        }
+    } elseif ($null -ne $ScriptCache -and ($ScriptCache -is [System.Collections.IDictionary])) {
+        if ($ScriptCache.Contains($Key)) { $entry = $ScriptCache[$Key] }
+    }
+    if ($null -eq $entry) { return @{ Hit = $false; Value = $null } }
+    if ($TtlSec -gt 0.0) {
+        $cachedAt = $entry.CachedAtUtc
+        if (-not ($cachedAt -is [datetime])) { return @{ Hit = $false; Value = $null } }
+        $checkNow = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+        $elapsed = ($checkNow - $cachedAt.ToUniversalTime()).TotalSeconds
+        if ($elapsed -lt 0.0 -or $elapsed -ge $TtlSec) {
+            return @{ Hit = $false; Value = $null }
+        }
+    }
+    return @{ Hit = $true; Value = $entry.Value }
+}
+
+function Set-AgyAccountCacheValue($SharedState, [string]$SubKey, $ScriptCache, [string]$Key, $Value, [datetime]$NowUtc = [datetime]::MinValue, [int]$MaxEntries = 64) {
+    if ([string]::IsNullOrEmpty($Key)) { return }
+    $stamp = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $item = @{ Value = $Value; CachedAtUtc = $stamp }
+    if ($SharedState -is [System.Collections.IDictionary]) {
+        $hasSync = ($null -ne $SharedState.SyncRoot)
+        if ($hasSync) { [System.Threading.Monitor]::Enter($SharedState.SyncRoot) }
+        try {
+            if (-not $SharedState.Contains($SubKey) -or -not ($SharedState[$SubKey] -is [System.Collections.IDictionary])) {
+                $SharedState[$SubKey] = @{}
+            }
+            $dict = $SharedState[$SubKey]
+            if (-not $dict.Contains($Key) -and $dict.Count -ge $MaxEntries) {
+                $dict.Clear()
+            }
+            $dict[$Key] = $item
+        } finally {
+            if ($hasSync) { [System.Threading.Monitor]::Exit($SharedState.SyncRoot) }
+        }
+    } elseif ($null -ne $ScriptCache -and ($ScriptCache -is [System.Collections.IDictionary])) {
+        if (-not $ScriptCache.Contains($Key) -and $ScriptCache.Count -ge $MaxEntries) {
+            $ScriptCache.Clear()
+        }
+        $ScriptCache[$Key] = $item
+    }
+}
+
+function Get-AgyAccountProcessInfo([int]$ProcessId) {
+    if ($ProcessId -le 0) { return $null }
+    if ('SamjilAgyQuotaProcInfo' -as [type]) {
+        $alive = $false
+        $name = ""
+        $ft = 0L
+        $err = 0
+        if ([SamjilAgyQuotaProcInfo]::TryGet($ProcessId, [ref]$alive, [ref]$name, [ref]$ft, [ref]$err)) {
+            if (-not $alive) { return $null }
+            $stUtc = $null
+            if ($ft -gt 0L) {
+                try { $stUtc = [datetime]::FromFileTimeUtc($ft) } catch { $stUtc = $null }
+            }
+            return @{ Alive = $true; Name = $name; StartTimeUtc = $stUtc }
+        }
+        # ERROR_ACCESS_DENIED(5) 일 때만 Get-Process 로 폴백해 다른 계정 프로세스 이름 판정을 유지한다.
+        if ($err -ne 5) { return $null }
+    }
+    $p = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $p) { return $null }
+    $pName = ""
+    $pStartUtc = $null
+    try { $pName = [string]$p.ProcessName } catch {}
+    try { $pStartUtc = $p.StartTime.ToUniversalTime() } catch { $pStartUtc = $null }
+    return @{ Alive = $true; Name = $pName; StartTimeUtc = $pStartUtc }
+}
+
+function Test-AgyAccountLockFileAlive([System.IO.FileInfo]$LockFile) {
+    if ($null -eq $LockFile) { return $false }
+    $raw = ""
+    try {
+        $fs = New-Object System.IO.FileStream($LockFile.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+            try { $raw = $sr.ReadToEnd().Trim() } finally { $sr.Dispose() }
+        } finally { $fs.Dispose() }
+    } catch { $raw = "" }
+    $pidVal = 0
+    if ([int]::TryParse($raw, [ref]$pidVal) -and $pidVal -gt 0) {
+        $pInfo = Get-AgyAccountProcessInfo $pidVal
+        if ($pInfo -and $pInfo.Alive -and ($pInfo.Name -in @('powershell', 'pwsh'))) {
+            $same = $true
+            if ($null -ne $pInfo.StartTimeUtc) {
+                try { $same = ($pInfo.StartTimeUtc -le $LockFile.LastWriteTimeUtc.AddSeconds(5)) } catch { $same = $true }
+            }
+            if ($same) { return $true }
         }
     }
     return $false
 }
 
-function Test-AgySubSlotOnline([hashtable]$Layout, [datetime]$NowUtc) {
-    if ($null -eq $Layout) { return $false }
-    if (Get-Command Get-AgySubSlotHeartbeatUtc -ErrorAction SilentlyContinue) {
-        $hbUtc = Get-AgySubSlotHeartbeatUtc $Layout
-        if ($null -ne $hbUtc) {
-            $age = ($NowUtc.ToUniversalTime() - $hbUtc.ToUniversalTime()).TotalSeconds
-            if ($age -lt 90) { return $true }
+function Get-AgyAccountModelConfigCached([string]$ConfigDir = "", $SharedState = $null) {
+    if (-not (Get-Command Get-AgyModelConfig -ErrorAction SilentlyContinue)) { return $null }
+    $resolvedDir = ([string]$ConfigDir).Trim()
+    if (-not $resolvedDir -and (Get-Command Get-AgyModelsConfigDir -ErrorAction SilentlyContinue)) {
+        try { $resolvedDir = ([string](Get-AgyModelsConfigDir)).Trim() } catch { $resolvedDir = "" }
+    }
+    $mainSig = "none"
+    $localSig = "none"
+    if ($resolvedDir) {
+        try {
+            $mainFi = New-Object System.IO.FileInfo((Join-Path $resolvedDir "models.json"))
+            if ($mainFi.Exists) { $mainSig = "{0}:{1}" -f $mainFi.LastWriteTimeUtc.Ticks, $mainFi.Length }
+        } catch {}
+        try {
+            $localFi = New-Object System.IO.FileInfo((Join-Path $resolvedDir "models.local.json"))
+            if ($localFi.Exists) { $localSig = "{0}:{1}" -f $localFi.LastWriteTimeUtc.Ticks, $localFi.Length }
+        } catch {}
+    }
+    $cacheKey = "{0}|{1}|{2}" -f $resolvedDir.ToLowerInvariant(), $mainSig, $localSig
+    $hit = Get-AgyAccountCacheValue -SharedState $SharedState -SubKey "ModelConfigCache" -ScriptCache $script:AgyAccountModelConfigCache -Key $cacheKey -MaxEntries 32
+    if ($hit.Hit) { return $hit.Value }
+
+    $cfg = $null
+    try { $cfg = Get-AgyModelConfig $ConfigDir } catch { return $null }
+    Set-AgyAccountCacheValue -SharedState $SharedState -SubKey "ModelConfigCache" -ScriptCache $script:AgyAccountModelConfigCache -Key $cacheKey -Value $cfg -NowUtc ([datetime]::UtcNow) -MaxEntries 32
+    return $cfg
+}
+
+function Get-AgyAccountClaudeCliAvailableCached([datetime]$NowUtc = [datetime]::MinValue, $SharedState = $null) {
+    $cmd = Get-Command Find-ClaudeCliExecutable -ErrorAction SilentlyContinue
+    if ($null -eq $cmd) { return $false }
+    $fnSb = $cmd.ScriptBlock
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $cacheKey = "{0}|{1}" -f ([string]$env:SAMJIL_DISABLE_CLAUDE_CLI), ([string]$env:PATH)
+    $hit = Get-AgyAccountCacheValue -SharedState $SharedState -SubKey "ClaudeCliCache" -ScriptCache $script:AgyAccountClaudeCliCache -Key $cacheKey -NowUtc $now -TtlSec $script:AgyAccountClaudeCliCacheTtlSec
+    if ($hit.Hit -and ($hit.Value -is [System.Collections.IDictionary]) -and [object]::ReferenceEquals($hit.Value.ScriptBlock, $fnSb)) {
+        return [bool]$hit.Value.Available
+    }
+    $avail = $false
+    try { $avail = [bool](Find-ClaudeCliExecutable) } catch { $avail = $false }
+    Set-AgyAccountCacheValue -SharedState $SharedState -SubKey "ClaudeCliCache" -ScriptCache $script:AgyAccountClaudeCliCache -Key $cacheKey -Value @{ Available = $avail; ScriptBlock = $fnSb } -NowUtc $now -MaxEntries 8
+    return $avail
+}
+
+function Format-AgyAccountLockFilesSig([System.IO.FileInfo[]]$Files, [string]$FallbackPath) {
+    if ($null -eq $Files -or $Files.Length -eq 0) {
+        return ("{0}@none" -f $FallbackPath)
+    }
+    if ($Files.Length -eq 1) {
+        return ("{0}@{1}" -f $Files[0].FullName, $Files[0].LastWriteTimeUtc.Ticks)
+    }
+    [System.Array]::Sort($Files, [System.Comparison[System.IO.FileInfo]]{
+        param($a, $b)
+        return [string]::CompareOrdinal($a.FullName, $b.FullName)
+    })
+    $parts = New-Object string[] $Files.Length
+    for ($i = 0; $i -lt $Files.Length; $i++) {
+        $parts[$i] = "{0}@{1}" -f $Files[$i].FullName, $Files[$i].LastWriteTimeUtc.Ticks
+    }
+    return ($parts -join ";")
+}
+
+function Test-AgyPrimaryWatcherOnline([string]$RuntimeDir, [datetime]$NowUtc = [datetime]::MinValue, $SharedState = $null) {
+    if ([string]::IsNullOrWhiteSpace($RuntimeDir) -or -not [System.IO.Directory]::Exists($RuntimeDir)) { return $false }
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    [System.IO.FileInfo[]]$lockFiles = @()
+    try {
+        $dirInfo = New-Object System.IO.DirectoryInfo($RuntimeDir)
+        $lockFiles = $dirInfo.GetFiles("watcher_*.lock")
+    } catch {
+        $lockFiles = @()
+    }
+    $lockSig = Format-AgyAccountLockFilesSig $lockFiles $RuntimeDir
+    $cacheKey = "primary|{0}" -f $lockSig
+    $hit = Get-AgyAccountCacheValue -SharedState $SharedState -SubKey "OnlineCache" -ScriptCache $script:AgyAccountOnlineCache -Key $cacheKey -NowUtc $now -TtlSec $script:AgyAccountOnlineCacheTtlSec
+    if ($hit.Hit) { return [bool]$hit.Value }
+
+    $online = $false
+    foreach ($lf in $lockFiles) {
+        if (Test-AgyAccountLockFileAlive $lf) {
+            $online = $true
+            break
         }
     }
-    $lockCands = New-Object System.Collections.ArrayList
+    Set-AgyAccountCacheValue -SharedState $SharedState -SubKey "OnlineCache" -ScriptCache $script:AgyAccountOnlineCache -Key $cacheKey -Value $online -NowUtc $now
+    return $online
+}
+
+function Test-AgySubSlotOnline([hashtable]$Layout, [datetime]$NowUtc = [datetime]::MinValue, $SharedState = $null) {
+    if ($null -eq $Layout) { return $false }
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $slotId = ([string]$Layout["SlotId"]).Trim()
+    if (-not $slotId) { $slotId = ([string]$Layout["SlotRoot"]).Trim() }
+
+    [System.IO.FileInfo[]]$lockCands = @()
     $lockFile = [string]$Layout["LockFile"]
     $statusDir = [string]$Layout["StatusDir"]
-    if ($lockFile -and (Test-Path -LiteralPath $lockFile -PathType Leaf)) {
-        $li = Get-Item -LiteralPath $lockFile -ErrorAction SilentlyContinue
-        if ($null -ne $li) { [void]$lockCands.Add($li) }
-    } elseif ($statusDir -and (Test-Path -LiteralPath $statusDir -PathType Container)) {
-        foreach ($f in @(Get-ChildItem -LiteralPath $statusDir -Filter "sub-lock_*.pid" -File -ErrorAction SilentlyContinue)) {
-            [void]$lockCands.Add($f)
+    try {
+        if ($lockFile -and [System.IO.File]::Exists($lockFile)) {
+            $lockCands = @((New-Object System.IO.FileInfo($lockFile)))
+        } elseif ($statusDir -and [System.IO.Directory]::Exists($statusDir)) {
+            $sdi = New-Object System.IO.DirectoryInfo($statusDir)
+            $lockCands = $sdi.GetFiles("sub-lock_*.pid")
+        }
+    } catch {
+        $lockCands = @()
+    }
+
+    $fallbackPath = if ($lockFile) { $lockFile } elseif ($statusDir) { $statusDir } else { $slotId }
+    $lockSig = Format-AgyAccountLockFilesSig $lockCands $fallbackPath
+    $cacheKey = "{0}|{1}" -f $slotId, $lockSig
+    $hit = Get-AgyAccountCacheValue -SharedState $SharedState -SubKey "OnlineCache" -ScriptCache $script:AgyAccountOnlineCache -Key $cacheKey -NowUtc $now -TtlSec $script:AgyAccountOnlineCacheTtlSec
+    if ($hit.Hit) { return [bool]$hit.Value }
+
+    $online = $false
+    if (Get-Command Get-AgySubSlotHeartbeatUtc -ErrorAction SilentlyContinue) {
+        $hbUtc = $null
+        try { $hbUtc = Get-AgySubSlotHeartbeatUtc $Layout } catch { $hbUtc = $null }
+        if ($null -ne $hbUtc) {
+            $age = ($now - $hbUtc.ToUniversalTime()).TotalSeconds
+            if ($age -lt 90) { $online = $true }
         }
     }
-    foreach ($lf in $lockCands) {
-        $raw = ""
-        try {
-            $fs = New-Object System.IO.FileStream($lf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
-            try {
-                $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
-                try { $raw = $sr.ReadToEnd().Trim() } finally { $sr.Dispose() }
-            } finally { $fs.Dispose() }
-        } catch { $raw = "" }
-        $pidVal = 0
-        if ([int]::TryParse($raw, [ref]$pidVal) -and $pidVal -gt 0) {
-            $p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
-            if ($p -and $p.ProcessName -in @('powershell', 'pwsh')) {
-                $same = $true
-                try { $same = ($p.StartTime -le $lf.LastWriteTime.AddSeconds(5)) } catch { $same = $true }
-                if ($same) { return $true }
+    if (-not $online) {
+        foreach ($lf in $lockCands) {
+            if (Test-AgyAccountLockFileAlive $lf) {
+                $online = $true
+                break
             }
         }
     }
-    return $false
+    Set-AgyAccountCacheValue -SharedState $SharedState -SubKey "OnlineCache" -ScriptCache $script:AgyAccountOnlineCache -Key $cacheKey -Value $online -NowUtc $now
+    return $online
 }
 
 function ConvertTo-AgyQuotaWindow {
@@ -300,10 +542,7 @@ function Get-AgyAccountQuotasSnapshot {
 
     $claudeFive = ConvertTo-AgyQuotaWindow -UsedPct $c5Used -ResetIso $c5Reset -NowUtc $now -IdleWhenMissing:$hasClaudeFile
     $claudeWeek = ConvertTo-AgyQuotaWindow -UsedPct $c7Used -ResetIso $c7Reset -NowUtc $now
-    $claudeCliAvailable = $false
-    if (Get-Command Find-ClaudeCliExecutable -ErrorAction SilentlyContinue) {
-        try { $claudeCliAvailable = [bool](Find-ClaudeCliExecutable) } catch { $claudeCliAvailable = $false }
-    }
+    $claudeCliAvailable = Get-AgyAccountClaudeCliAvailableCached -NowUtc $now -SharedState $SharedState
     $claudeCliUnsupported = $false
     if (Get-Command Test-ClaudeCliUsageUnsupported -ErrorAction SilentlyContinue) {
         try { $claudeCliUnsupported = [bool](Test-ClaudeCliUsageUnsupported $RuntimeDir $now) } catch { $claudeCliUnsupported = $false }
@@ -358,7 +597,7 @@ function Get-AgyAccountQuotasSnapshot {
     })
 
     # 2. Primary (agy-quota.json: pct is REMAINING % -> used_pct = 100 - pct)
-    $priStatus = if (Test-AgyPrimaryWatcherOnline $RuntimeDir) { "online" } else { "idle" }
+    $priStatus = if (Test-AgyPrimaryWatcherOnline -RuntimeDir $RuntimeDir -NowUtc $now -SharedState $SharedState) { "online" } else { "idle" }
     $priPath = if ($RuntimeDir) { Join-Path $RuntimeDir "agy-quota.json" } else { "" }
     $priObj = Read-AgyAccountQuotaJson $priPath
     $priMeasured = if ($null -ne $priObj) { [string](Get-AgyAccountProp $priObj "checked_at" "") } else { "" }
@@ -406,10 +645,7 @@ function Get-AgyAccountQuotasSnapshot {
     })
 
     # 3. Sub-account slots (sub-quota.json / sub_quota DB: five_used, week_used are USED %)
-    $cfg = $null
-    if (Get-Command Get-AgyModelConfig -ErrorAction SilentlyContinue) {
-        try { $cfg = Get-AgyModelConfig $ConfigDir } catch { $cfg = $null }
-    }
+    $cfg = Get-AgyAccountModelConfigCached -ConfigDir $ConfigDir -SharedState $SharedState
     if ($cfg -and $cfg.SubAccounts -and [bool](Get-AgyAccountProp $cfg.SubAccounts "Enabled" $false)) {
         $subCfg = $cfg.SubAccounts
         $bridgeRoot = Get-AgySubBridgeRoot $subCfg
@@ -434,8 +670,10 @@ function Get-AgyAccountQuotasSnapshot {
                 $sStatus = "logged_out"
             } elseif ((Get-Command Test-AgySubSlotBlocked -ErrorAction SilentlyContinue) -and (Test-AgySubSlotBlocked $lay $now)) {
                 $sStatus = "cooldown"
-            } elseif (Test-AgySubSlotOnline $lay $now) {
+            } elseif (Test-AgySubSlotOnline -Layout $lay -NowUtc $now -SharedState $SharedState) {
                 $sStatus = "online"
+            } elseif ((Get-Command Test-AgySubSlotIdleStopped -ErrorAction SilentlyContinue) -and (Test-AgySubSlotIdleStopped $lay $now)) {
+                $sStatus = "standby"
             }
 
             if ($null -eq $sq -and -not $dbSubLoaded) {
@@ -460,15 +698,12 @@ function Get-AgyAccountQuotasSnapshot {
 
             $sRefreshing = $false
             $qSigPath = [string]$lay["QuotaRefreshSignal"]
-            if ($qSigPath -and (Test-Path -LiteralPath $qSigPath -PathType Leaf)) {
+            if ($qSigPath -and [System.IO.File]::Exists($qSigPath)) {
                 try {
-                    $sigItem = Get-Item -LiteralPath $qSigPath -ErrorAction SilentlyContinue
-                    if ($null -ne $sigItem) {
-                        $sigUtc = $sigItem.LastWriteTimeUtc
-                        $sigAge = ($now - $sigUtc).TotalSeconds
-                        if ($sigAge -lt 45 -and ($null -eq $sMeasuredUtc -or $sigUtc -gt $sMeasuredUtc)) {
-                            $sRefreshing = $true
-                        }
+                    $sigUtc = [System.IO.File]::GetLastWriteTimeUtc($qSigPath)
+                    $sigAge = ($now - $sigUtc).TotalSeconds
+                    if ($sigAge -lt 45 -and ($null -eq $sMeasuredUtc -or $sigUtc -gt $sMeasuredUtc)) {
+                        $sRefreshing = $true
                     }
                 } catch {}
             }
@@ -513,6 +748,22 @@ function Get-AgyAccountQuotasSnapshot {
         cooldown_sec = $remCooldownSec
         accounts     = [object[]]@($accounts.ToArray())
     }
+}
+
+function Test-AgySubSlotHasFreshRefreshSignal([hashtable]$Layout, $MeasuredUtc = $null) {
+    if ($null -eq $Layout) { return $false }
+    $sigPath = [string]$Layout["RefreshSignal"]
+    if ([string]::IsNullOrWhiteSpace($sigPath) -or -not [System.IO.File]::Exists($sigPath)) { return $false }
+    try {
+        $sigUtc = [System.IO.File]::GetLastWriteTimeUtc($sigPath)
+    } catch {
+        return $false
+    }
+    $sStObj = Read-AgyAccountQuotaJson ([string]$Layout["StateFile"])
+    $updUtc = if ($null -ne $sStObj) { ConvertTo-AgyAccountUtc ([string](Get-AgyAccountProp $sStObj "updated_at" "")) } else { $null }
+    $measUtc = if ($MeasuredUtc -is [datetime]) { $MeasuredUtc.ToUniversalTime() } else { $null }
+    if ($null -eq $updUtc -and $null -eq $measUtc) { return $true }
+    return (($null -ne $updUtc -and $sigUtc -ge $updUtc) -or ($null -ne $measUtc -and $sigUtc -ge $measUtc))
 }
 
 # 계정 한도 비동기 재조회를 요청한다.
@@ -562,22 +813,35 @@ function Request-AgyAccountQuotasRefresh {
     $staleSubIds = @{}
     if (-not $Force) {
         $snap = Get-AgyAccountQuotasSnapshot -RuntimeDir $RuntimeDir -ConfigDir $ConfigDir -NowUtc $now -SharedState $SharedState
+        $subBridgeRoot = $null
         foreach ($acc in @($snap.accounts)) {
             $aid = [string](Get-AgyAccountProp $acc "id" "")
             $prov = [string](Get-AgyAccountProp $acc "provider" "")
             $st = [string](Get-AgyAccountProp $acc "status" "")
             $isRef = [bool](Get-AgyAccountProp $acc "refreshable" $false)
             if ($aid -eq "claude" -and -not $isRef) { continue }
-            if ($prov -eq "agy-sub" -and $st -notin @("online", "logged_out")) { continue }
+            if ($prov -eq "agy-sub" -and $st -notin @("online", "standby", "logged_out")) { continue }
 
             $f5 = Get-AgyAccountProp $acc "five_hour" $null
             $fw = Get-AgyAccountProp $acc "weekly" $null
             $maxAge = 300
             $mUtc = ConvertTo-AgyAccountUtc ([string](Get-AgyAccountProp $acc "measured_at" ""))
-            $isStale = if ($st -eq "logged_out") {
-                ($null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
+            $isStale = $false
+            if ($prov -eq "agy-sub" -and $st -eq "logged_out") {
+                if ($null -eq $subBridgeRoot) {
+                    $cfgAuto = Get-AgyAccountModelConfigCached -ConfigDir $ConfigDir -SharedState $SharedState
+                    if ($cfgAuto -and $cfgAuto.SubAccounts -and [bool](Get-AgyAccountProp $cfgAuto.SubAccounts "Enabled" $false)) {
+                        $subBridgeRoot = Get-AgySubBridgeRoot $cfgAuto.SubAccounts
+                    } else {
+                        $subBridgeRoot = ""
+                    }
+                }
+                if ($subBridgeRoot) {
+                    $layAuto = Get-AgySubSlotLayout $subBridgeRoot $aid
+                    $isStale = Test-AgySubSlotHasFreshRefreshSignal $layAuto $mUtc
+                }
             } else {
-                ($null -eq $f5 -or $null -eq $fw -or -not [bool]$f5.available -or -not [bool]$fw.available -or [bool]$f5.reset_passed -or [bool]$fw.reset_passed -or $null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
+                $isStale = ($null -eq $f5 -or $null -eq $fw -or -not [bool]$f5.available -or -not [bool]$fw.available -or [bool]$f5.reset_passed -or [bool]$fw.reset_passed -or $null -eq $mUtc -or ($now - $mUtc).TotalSeconds -gt $maxAge)
             }
             if ($isStale) {
                 if ($aid -eq "claude") { $refreshClaude = $true }
@@ -611,10 +875,7 @@ function Request-AgyAccountQuotasRefresh {
     }
 
     # Claude CLI 비동기 재조회
-    $claudeCliAvailable = $false
-    if (Get-Command Find-ClaudeCliExecutable -ErrorAction SilentlyContinue) {
-        try { $claudeCliAvailable = [bool](Find-ClaudeCliExecutable) } catch { $claudeCliAvailable = $false }
-    }
+    $claudeCliAvailable = Get-AgyAccountClaudeCliAvailableCached -NowUtc $now -SharedState $SharedState
     $claudeCliUnsupported = $false
     if (Get-Command Test-ClaudeCliUsageUnsupported -ErrorAction SilentlyContinue) {
         try { $claudeCliUnsupported = [bool](Test-ClaudeCliUsageUnsupported $RuntimeDir $now) } catch { $claudeCliUnsupported = $false }
@@ -690,10 +951,7 @@ function Request-AgyAccountQuotasRefresh {
 
     # 부계정 슬롯 quota-refresh.signal 기록
     if (-not $disableSignals -and ($Force -or ($staleSubIds.Count -gt 0 -and -not $disableSubproc))) {
-        $cfg = $null
-        if (Get-Command Get-AgyModelConfig -ErrorAction SilentlyContinue) {
-            try { $cfg = Get-AgyModelConfig $ConfigDir } catch { $cfg = $null }
-        }
+        $cfg = Get-AgyAccountModelConfigCached -ConfigDir $ConfigDir -SharedState $SharedState
         if ($cfg -and $cfg.SubAccounts -and [bool](Get-AgyAccountProp $cfg.SubAccounts "Enabled" $false)) {
             $bridgeRoot = Get-AgySubBridgeRoot $cfg.SubAccounts
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

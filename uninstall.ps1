@@ -102,6 +102,12 @@ $ensureViewer = Join-Path $env:USERPROFILE ".samjil\viewer\ensure-viewer-running
 if (Test-Path -LiteralPath $ensureViewer) {
     try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $ensureViewer -Stop 2>&1 | Out-Null } catch {}
 }
+try {
+    $viewerRootPrefix = (Join-Path $env:USERPROFILE ".samjil\viewer").ToLowerInvariant()
+    @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and $_.CommandLine.ToLowerInvariant().Contains($viewerRootPrefix) -and $_.CommandLine -match 'server\.mjs'
+    }) | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+} catch {}
 Start-Sleep -Seconds 2
 
 # -----------------------------------------------------------------------------

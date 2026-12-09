@@ -20,7 +20,7 @@ Git 커밋(`git commit`) 및 푸시(`git push`)를 안전하고 투명하게 수
    - 커밋 메시지(comment)는 항상 명확하고 이해하기 쉬운 **한글**로 작성합니다.
    - 접두사는 Conventional Commits(`feat`, `fix`, `refactor`, `docs`, `style`, `test`, `chore`) 형식을 따릅니다.
    - 예시:
-     - `feat(viewer): serve-viewer 실행 시 agy 워처 자동 감지 및 기동 기능 추가`
+     - `feat(viewer): 뷰어 실행 시 agy 워처 자동 감지 및 기동 기능 추가`
      - `fix(delegate): Windows PowerShell 5.1 한글 인코딩 깨짐 방지를 위한 UTF-8 BOM 복원`
      - `refactor(scripts): 내부 스크립트를 sub/ 폴더로 분리하고 start/stop만 루트 유지`
 
@@ -77,9 +77,9 @@ flowchart TD
 
 ### Step 2. 사용자에게 승인 및 진행 범위 질문 (대기)
 변경 파일 · 요약 · 한글 커밋 메시지를 보고하고, 진행 범위를 선택지로 묻습니다:
-> **변경 파일**: `runtime/viewer/serve-viewer.ps1`  
+> **변경 파일**: `runtime/viewer/ensure-viewer-running.ps1`  
 > **변경 요약**: 뷰어 실행 시 워처가 켜져 있지 않으면 자동으로 감지하여 새 콘솔 창으로 띄우는 기능 추가  
-> **한글 커밋 메시지**: `feat(viewer): serve-viewer 실행 시 agy 워처 자동 감지 및 기동 기능 추가`  
+> **한글 커밋 메시지**: `feat(viewer): 뷰어 실행 시 agy 워처 자동 감지 및 기동 기능 추가`  
 >  
 > 어디까지 진행할까요? (커밋만 / 커밋 + 푸시 / 커밋 + 푸시 + 후속 작업 / 보류)
 

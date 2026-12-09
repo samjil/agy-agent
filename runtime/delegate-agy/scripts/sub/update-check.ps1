@@ -1,5 +1,5 @@
 ﻿# update-check.ps1
-# 공개 GitHub 저장소(samjil/agy-agent)의 VERSION 파일을 6시간에 한 번만 확인해 새 버전 여부를 알립니다.
+# 공개 GitHub 저장소(samjil/agy-agent)의 VERSION 파일을 1시간에 한 번만 확인해 새 버전 여부를 알립니다.
 # dot-source 해서 함수 라이브러리로 쓰거나(-Fetch/-RunUpdate 없으면 부작용 없음),
 # `-Fetch` 로 백그라운드 수집을, `-RunUpdate` 로 업데이트 설치를 실행합니다.
 param(
@@ -123,7 +123,7 @@ function Get-SamjilInstalledVersion {
 
 function Test-SamjilVersionNewer($Local, $Remote) {
     if ($null -eq $Local -or $null -eq $Remote) { return $false }
-    if ($Local.Dev) { return $false }
+    if ($Local.Dev) { return ($Remote.Date -gt $Local.Date) }
     if ($Remote.Date -gt $Local.Date) { return $true }
     if ($Remote.Date -eq $Local.Date -and $Remote.Hash -ne $Local.Hash) { return $true }
     return $false
@@ -140,17 +140,15 @@ function Test-SamjilUpdateCheckDisabled {
 function Test-SamjilUpdateFetchDue {
     param([string]$InstallRoot = "")
     if (Test-SamjilUpdateCheckDisabled -InstallRoot $InstallRoot) { return $false }
-    $local = Get-SamjilInstalledVersion -InstallRoot $InstallRoot
-    if ($null -ne $local -and $local.Dev) { return $false }
     $cache = Read-SamjilUpdateCache $InstallRoot
     if ($null -eq $cache) { return $true }
     $checkedAt = if ($cache.PSObject.Properties["checked_at"]) { ConvertFrom-SamjilIsoTime $cache.checked_at } else { $null }
     if ($null -eq $checkedAt) { return $true }
     $ageHours = ([datetime]::UtcNow - $checkedAt).TotalHours
     $ok = ($cache.PSObject.Properties["ok"] -and [bool]$cache.ok)
-    # 같은 날 다시 배포한 릴리스도 늦지 않게 알리도록 성공 캐시는 6시간만 쓴다(파일 하나만 받는 요청이라 부담이 작다)
-    if ($ok) { return ($ageHours -ge 6.0) }
-    return ($ageHours -ge 6.0)
+    # 같은 날 다시 배포한 릴리스도 늦지 않게 알리도록 성공 캐시는 1시간만 쓴다(파일 하나만 받는 요청이라 부담이 작다)
+    if ($ok) { return ($ageHours -ge 1.0) }
+    return ($ageHours -ge 1.0)
 }
 
 function Invoke-SamjilUpdateFetch {

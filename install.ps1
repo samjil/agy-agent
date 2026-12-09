@@ -214,6 +214,13 @@ foreach ($old in $legacySkills) {
         Remove-Item -Recurse -Force -LiteralPath $aOld -ErrorAction SilentlyContinue
     }
 }
+$oldHandoffPump = Join-Path $env:USERPROFILE ".samjil\delegate-agy\scripts\sub\handoff-pump.ps1"
+if (Test-Path -LiteralPath $oldHandoffPump) {
+    Remove-Item -Force -LiteralPath $oldHandoffPump -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $oldHandoffPump)) {
+        Write-Host "[*] 구버전 스크립트를 정리했습니다: ~/.samjil/delegate-agy/scripts/sub/handoff-pump.ps1" -ForegroundColor Green
+    }
+}
 }   # end if ($Full): legacy skill cleanup
 
 $targetSkills = @("samjil-delegate-agy", "samjil-git-commit")
@@ -317,7 +324,7 @@ if (Test-Path -LiteralPath $legacyAgyRule -PathType Leaf) {
 $SamjilRoot = Join-Path $env:USERPROFILE ".samjil"
 New-Item -ItemType Directory -Force -Path $SamjilRoot | Out-Null
 
-# 3-1. 런타임 배치 (~/.samjil/delegate-agy, ~/.samjil/handoff)
+# 3-1. 런타임 배치 (~/.samjil/delegate-agy)
 $srcRuntime = Join-Path $SkillsSourceDir "runtime"
 if (Test-Path $srcRuntime) {
     $srcDelegate = Join-Path $srcRuntime "delegate-agy"
@@ -383,7 +390,70 @@ if (Test-Path $srcRuntime) {
         $destViewer = Join-Path $SamjilRoot "viewer"
         New-Item -ItemType Directory -Force -Path $destViewer | Out-Null
         Copy-Item -Recurse -Force -Path (Join-Path $srcViewer "*") -Destination $destViewer
+
+        # 구 Vite 빌드 해시 청크(web\assets\*) 자동 정리: 소스에 없는 구 에셋만 삭제
+        $srcAssetsDir = Join-Path $srcViewer "web\assets"
+        $destAssetsDir = Join-Path $destViewer "web\assets"
+        if ((Test-Path -LiteralPath $srcAssetsDir -PathType Container) -and (Test-Path -LiteralPath $destAssetsDir -PathType Container)) {
+            $srcAssetRelSet = @{}
+            $srcAssetsPrefixLen = $srcAssetsDir.TrimEnd('\').Length + 1
+            foreach ($saf in @(Get-ChildItem -LiteralPath $srcAssetsDir -Recurse -File -ErrorAction SilentlyContinue)) {
+                $srcAssetRelSet[$saf.FullName.Substring($srcAssetsPrefixLen).ToLowerInvariant()] = $true
+            }
+            $destAssetsPrefixLen = $destAssetsDir.TrimEnd('\').Length + 1
+            foreach ($daf in @(Get-ChildItem -LiteralPath $destAssetsDir -Recurse -File -ErrorAction SilentlyContinue)) {
+                $dRel = $daf.FullName.Substring($destAssetsPrefixLen).ToLowerInvariant()
+                if (-not $srcAssetRelSet.ContainsKey($dRel)) {
+                    Remove-Item -Force -LiteralPath $daf.FullName -ErrorAction SilentlyContinue
+                }
+            }
+        }
+
+        # 옛 PowerShell 뷰어 파일 및 병행 기간 v2 폴더만 명시 목록으로 정리(폴더 통째 삭제 금지)
+        $oldViewerFiles = @(
+            "serve-viewer.ps1",
+            "sub-chat.ps1",
+            "claude-sessions.ps1",
+            "claude-usage.ps1",
+            "watcher-health.ps1",
+            "limits-estimate.ps1",
+            "acp-commands-probe.ps1",
+            "scan-claude-links.ps1",
+            "web\app.js",
+            "web\style.css"
+        )
+        foreach ($ovf in $oldViewerFiles) {
+            $ovPath = Join-Path $destViewer $ovf
+            if (Test-Path -LiteralPath $ovPath -PathType Leaf) {
+                Remove-Item -Force -LiteralPath $ovPath -ErrorAction SilentlyContinue
+            }
+        }
+        $oldViewerV2Dir = Join-Path $destViewer "v2"
+        if (Test-Path -LiteralPath $oldViewerV2Dir -PathType Container) {
+            Remove-Item -Recurse -Force -LiteralPath $oldViewerV2Dir -ErrorAction SilentlyContinue
+        }
+
         Write-Host "[+] 통합 웹 뷰어 배치 완료 (~/.samjil/viewer)" -ForegroundColor Green
+
+        # Node.js 24.15 이상 확인: 없거나 버전이 낮아도 워처·스킬 설치는 계속하고 뷰어 기동만 건너뛴다
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        $nodeVerText = ""
+        $nodeOk = $false
+        if ($nodeCmd) {
+            try {
+                $nodeVerText = (& $nodeCmd.Source --version 2>$null | Out-String).Trim()
+                if ($nodeVerText -match '^v?(\d+)\.(\d+)\.(\d+)') {
+                    $nMaj = [int]$Matches[1]
+                    $nMin = [int]$Matches[2]
+                    $nodeOk = ($nMaj -gt 24 -or ($nMaj -eq 24 -and $nMin -ge 15))
+                }
+            } catch {}
+        }
+        if (-not $nodeOk) {
+            $foundDesc = if ($nodeVerText) { "현재 $nodeVerText" } else { "not installed" }
+            Write-Host "[!] 웹 뷰어에는 Node.js 24.15 이상이 필요합니다 ($foundDesc). 워처와 스킬 설치는 계속하며 뷰어 기동만 건너뜁니다." -ForegroundColor Yellow
+            Write-Host "    설치: winget install OpenJS.NodeJS.LTS" -ForegroundColor Yellow
+        }
     }
 }
 
@@ -411,31 +481,7 @@ if (Test-Path -LiteralPath $oldRootWeb) {
     Remove-Item -Recurse -Force -LiteralPath $oldRootWeb -ErrorAction SilentlyContinue
 }
 
-# 3-4. 기존 레거시 데이터 자동 마이그레이션 (대화 기록 및 QA 로그 보존)
-$newHandoffDir = Join-Path $SamjilRoot "handoff"
-$legacyHandoffPaths = @(
-    (Join-Path $SamjilRoot "samjil-handoff"),
-    (Join-Path $SamjilRoot "agent-handoff"),
-    (Join-Path $env:USERPROFILE ".agent-handoff")
-)
-foreach ($legacy in $legacyHandoffPaths) {
-    if (Test-Path $legacy) {
-        $legacyProjects = Get-ChildItem -LiteralPath $legacy -Directory -ErrorAction SilentlyContinue
-        if ($legacyProjects.Count -gt 0) {
-            New-Item -ItemType Directory -Force -Path $newHandoffDir | Out-Null
-            foreach ($proj in $legacyProjects) {
-                if ($proj.Name -eq "viewer" -or $proj.Name -eq "templates" -or $proj.Name -eq "scripts") { continue }
-                $dest = Join-Path $newHandoffDir $proj.Name
-                if (-not (Test-Path $dest)) {
-                    Copy-Item -Recurse -Force -LiteralPath $proj.FullName -Destination $dest
-                    Write-Host "[*] 기존 대화 기록을 ~/.samjil/handoff 로 이전했습니다: $($proj.Name)" -ForegroundColor Green
-                }
-            }
-        }
-        Remove-Item -Recurse -Force -LiteralPath $legacy -ErrorAction SilentlyContinue
-    }
-}
-
+# 3-4. 기존 레거시 데이터 자동 마이그레이션 (QA 로그 보존)
 $oldDelegateLogs = Join-Path $SamjilRoot "samjil-delegate-agy\runtime\logs"
 $newDelegateLogs = Join-Path $SamjilRoot "delegate-agy\runtime\logs"
 if (Test-Path $oldDelegateLogs) {
@@ -580,7 +626,7 @@ Write-Host "  [스킬 (순수 SKILL.md)]" -ForegroundColor White
 Write-Host "    - Claude Code        : ~/.claude/skills/ -> ~/.agents/skills/ (단일 정션)" -ForegroundColor Gray
 Write-Host "    - Antigravity Skills : ~/.gemini/config/skills/ -> ~/.agents/skills/ (단일 정션, skills.json 연동)" -ForegroundColor Gray
 Write-Host "  [도구 및 웹 파일 (~/.samjil)]" -ForegroundColor White
-Write-Host "    - 통합 웹 뷰어 실행 : ~/.samjil/viewer/serve-viewer.bat (또는 .ps1)" -ForegroundColor Cyan
+Write-Host "    - 통합 웹 뷰어 실행 : ~/.samjil/viewer/serve-viewer.bat (Node.js 24.15 이상 필요)" -ForegroundColor Cyan
 Write-Host "      (브라우저에서 대시보드 · 에이전트 위임 · 실측 통계 열람)" -ForegroundColor Gray
 Write-Host "      (창·브라우저 탭 없이 백그라운드로 켜기: ~/.samjil/viewer/ensure-viewer-running.ps1 또는 더블클릭 start-viewer-hidden.vbs — 워처도 함께 켜짐, 끄기는 -Stop)" -ForegroundColor Gray
 Write-Host "    - 위임 워처 시작/재시작 : ~/.samjil/delegate-agy/scripts/start-agy.ps1" -ForegroundColor Gray

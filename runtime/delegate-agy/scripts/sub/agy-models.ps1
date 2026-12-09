@@ -1,4 +1,5 @@
 ﻿# agy-models.ps1
+# TS 이식본: viewer-src/server/src/domain/models.ts — 고치면 parity-models 시험이 같이 확인
 # agy 위임 모델 단계(quick · build · build-hard · feature · feature-carbon · think · think-carbon · deep)를 설정 파일에서 읽는 공용 헬퍼입니다.
 # dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-models.ps1")`
 #   (watch-agy.ps1 · agy-autotier.ps1 · process-translate.ps1 · submit-task.ps1 · 뷰어가 씁니다)
@@ -37,7 +38,9 @@ function Get-AgyModelsBuiltinConfig {
             "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
             "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
             "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
-            "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"
+            "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator",
+            "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
+            "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high"
         )
     }
 }
@@ -155,6 +158,8 @@ function Get-AgyModelConfig([string]$ConfigDir = "") {
     foreach ($t in $tiers.Values) { foreach ($m in @(@($t.Model) + @($t.Fallback))) { if ($m -and -not ($allowed -icontains $m)) { [void]$allowed.Add([string]$m) } } }
 
     $subAccounts = Resolve-AgySubAccountsConfig $main $local $warnings
+    $subChat = Resolve-AgySubChatConfig $main $local $warnings
+    $delegate = Resolve-AgyDelegateConfig $main $local $warnings
 
     return @{
         Tiers          = $tiers
@@ -165,9 +170,63 @@ function Get-AgyModelConfig([string]$ConfigDir = "") {
         Translate      = [string]$top["translate"]
         Allowed        = @($allowed)
         SubAccounts    = $subAccounts
+        SubChat        = $subChat
+        Delegate       = $delegate
         Warnings       = @($warnings)
         Sources        = @($sources)
     }
+}
+
+# sub_chat 설정을 읽어 정규화된 해시테이블을 돌려준다. 기본 Runner 는 "print".
+function Resolve-AgySubChatConfig($Main, $Local, [System.Collections.ArrayList]$Warnings) {
+    $runner = "print"
+    foreach ($layerInfo in @(@{ Label = "models.json"; Data = $Main }, @{ Label = "models.local.json"; Data = $Local })) {
+        $layer = $layerInfo.Data
+        if (-not ($layer -is [System.Collections.IDictionary])) { continue }
+        if (-not $layer.Contains("sub_chat")) { continue }
+        $raw = $layer["sub_chat"]
+        if ($null -eq $raw) { continue }
+        if (-not ($raw -is [System.Collections.IDictionary])) {
+            if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 sub_chat 형식이 올바르지 않아 무시합니다") }
+            continue
+        }
+        if ($raw.Contains("runner") -and $null -ne $raw["runner"]) {
+            $val = ([string]$raw["runner"]).Trim().ToLowerInvariant()
+            if ($val -eq "print" -or $val -eq "acp") {
+                $runner = $val
+            } else {
+                if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 sub_chat.runner 값이 올바르지 않아 'print'를 씁니다: $($raw['runner'])") }
+                $runner = "print"
+            }
+        }
+    }
+    return @{ Runner = $runner }
+}
+
+# delegate 설정을 읽어 정규화된 해시테이블을 돌려준다. 기본 Runner 는 "print". sub_chat.runner 와 분리한다.
+function Resolve-AgyDelegateConfig($Main, $Local, [System.Collections.ArrayList]$Warnings) {
+    $runner = "print"
+    foreach ($layerInfo in @(@{ Label = "models.json"; Data = $Main }, @{ Label = "models.local.json"; Data = $Local })) {
+        $layer = $layerInfo.Data
+        if (-not ($layer -is [System.Collections.IDictionary])) { continue }
+        if (-not $layer.Contains("delegate")) { continue }
+        $raw = $layer["delegate"]
+        if ($null -eq $raw) { continue }
+        if (-not ($raw -is [System.Collections.IDictionary])) {
+            if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 delegate 형식이 올바르지 않아 무시합니다") }
+            continue
+        }
+        if ($raw.Contains("runner") -and $null -ne $raw["runner"]) {
+            $val = ([string]$raw["runner"]).Trim().ToLowerInvariant()
+            if ($val -eq "print" -or $val -eq "acp") {
+                $runner = $val
+            } else {
+                if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 delegate.runner 값이 올바르지 않아 'print'를 씁니다: $($raw['runner'])") }
+                $runner = "print"
+            }
+        }
+    }
+    return @{ Runner = $runner }
 }
 
 # sub_accounts / 구 sub_account 설정을 읽어 정규화된 해시테이블을 돌려준다. 미설정이면 $null.
@@ -180,6 +239,7 @@ function Resolve-AgySubAccountsConfig($Main, $Local, [System.Collections.ArrayLi
         ModelPattern      = "^gemini-4-hydrogen-"
         AckTimeoutSec     = 12
         CooldownSec       = 60
+        IdleStopMinutes   = 10
         FallbackToPrimary = $true
         AsyncUsageCheck   = $true
         PrimaryOnlyCmds   = @("browser")
@@ -231,6 +291,11 @@ function Resolve-AgySubAccountsConfig($Main, $Local, [System.Collections.ArrayLi
             $n = 0
             if ([int]::TryParse([string]$raw["cooldown_sec"], [ref]$n) -and $n -ge 0) { $cfg.CooldownSec = $n }
             elseif ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 cooldown_sec 값이 올바르지 않아 $($cfg.CooldownSec)초를 씁니다") }
+        }
+        if ($raw.Contains("idle_stop_minutes") -and $null -ne $raw["idle_stop_minutes"]) {
+            $n = 0
+            if ([int]::TryParse([string]$raw["idle_stop_minutes"], [ref]$n) -and $n -ge 0) { $cfg.IdleStopMinutes = $n }
+            elseif ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 idle_stop_minutes 값이 올바르지 않아 $($cfg.IdleStopMinutes)분을 씁니다") }
         }
         if ($raw.Contains("fallback_to_primary") -and $null -ne $raw["fallback_to_primary"]) {
             $cfg.FallbackToPrimary = [bool]$raw["fallback_to_primary"]
@@ -643,6 +708,191 @@ function Get-AgyQuotaGroup([string]$Model) {
     return $m
 }
 
+# 한도 묶음(실행 판단용): Claude 모델은 모두 "claude" 한 묶음, 나머지는 Get-AgyQuotaGroup 과 같다.
+# (Get-AgyQuotaGroup 은 뷰어 TS 이식본과 대조하는 함수라 그대로 두고, 워처가 한도 소진으로 건너뛸 후보를 고를 때는 이 함수를 쓴다.)
+function Get-AgyLimitGroup([string]$Model) {
+    $m = ([string]$Model).Trim().ToLowerInvariant()
+    if (-not $m) { return "" }
+    if ($m.StartsWith("claude-")) { return "claude" }
+    return (Get-AgyQuotaGroup $m)
+}
+
+# --- Claude 폴백 (주 계정 Gemini 한도가 거의 찼거나 소진됐을 때 Agy 안의 Claude 모델로 한 번 실행) ---
+# 설정: models.json 의 "claude_fallback" 블록. models.local.json 에 적은 항목만 덮어쓴다(항목 단위, tiers 는 단계 단위).
+#   enabled(true/false) · near_exhausted_pct(1~100, 5시간 · 주간 사용률 중 큰 값이 이 값 이상이면 "거의 소진") · tiers(단계 -> claude-* 모델)
+# Get-AgyModelConfig 의 반환에는 넣지 않는다(뷰어 TS 이식본과 대조하는 모양이라서). 이 함수로 따로 읽는다.
+function Get-AgyClaudeFallbackBuiltin {
+    return @{
+        enabled            = $true
+        near_exhausted_pct = 95
+        skip_cmds          = @("goal", "swarm", "run-workflow", "boost")
+        tiers              = [ordered]@{
+            "quick"          = "claude-sonnet-5-5-low"
+            "build"          = "claude-sonnet-5-5-medium"
+            "build-high"     = "claude-sonnet-5-5-high"
+        }
+    }
+}
+
+# 반환: @{ Enabled; NearExhaustedPct; SkipCmds; Tiers = [ordered]@{ <단계> = <Claude 모델> }; Warnings }
+function Get-AgyClaudeFallbackConfig([string]$ConfigDir = "") {
+    if (-not $ConfigDir) { $ConfigDir = Get-AgyModelsConfigDir }
+    $warnings = New-Object System.Collections.ArrayList
+    $b = Get-AgyClaudeFallbackBuiltin
+    $enabled = [bool]$b.enabled
+    $pct = [double]$b.near_exhausted_pct
+    $skipCmds = @($b.skip_cmds)
+    $tiers = [ordered]@{}
+    foreach ($k in $b.tiers.Keys) { $tiers[$k] = [string]$b.tiers[$k] }
+    if ($ConfigDir) {
+        foreach ($spec in @(@{ Label = "models.json"; File = "models.json" }, @{ Label = "models.local.json"; File = "models.local.json" })) {
+            $layer = Read-AgyModelsJson (Join-Path $ConfigDir $spec.File) $warnings
+            if (-not ($layer -is [System.Collections.IDictionary])) { continue }
+            if (-not $layer.Contains("claude_fallback")) { continue }
+            $raw = $layer.Item("claude_fallback")
+            if ($null -eq $raw) { continue }
+            if (-not ($raw -is [System.Collections.IDictionary])) {
+                [void]$warnings.Add("$($spec.Label) 의 claude_fallback 형식이 올바르지 않아 무시합니다")
+                continue
+            }
+            if ($raw.Contains("enabled")) {
+                $ev = $raw["enabled"]
+                if ($ev -is [bool]) { $enabled = $ev }
+                elseif ("$ev".Trim().ToLowerInvariant() -in @("true", "false")) { $enabled = ("$ev".Trim().ToLowerInvariant() -eq "true") }
+                else { [void]$warnings.Add("$($spec.Label) 의 claude_fallback.enabled 값이 올바르지 않아 무시합니다: $ev") }
+            }
+            if ($raw.Contains("near_exhausted_pct")) {
+                $pv = 0.0
+                if ([double]::TryParse([string]$raw["near_exhausted_pct"], [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pv) -and $pv -ge 1 -and $pv -le 100) { $pct = $pv }
+                else { [void]$warnings.Add("$($spec.Label) 의 claude_fallback.near_exhausted_pct 값이 올바르지 않아 $pct 를 씁니다: $($raw['near_exhausted_pct'])") }
+            }
+            if ($raw.Contains("skip_cmds")) {
+                if ($raw["skip_cmds"] -is [System.Array]) {
+                    $skipCmds = @(@($raw["skip_cmds"]) | Where-Object { $_ -and ([string]$_).Trim() } | ForEach-Object { ([string]$_).Trim().TrimStart("/").ToLowerInvariant() })
+                } else {
+                    [void]$warnings.Add("$($spec.Label) 의 claude_fallback.skip_cmds 형식이 올바르지 않아 무시합니다")
+                }
+            }
+            if ($raw.Contains("tiers")) {
+                if ($raw["tiers"] -is [System.Collections.IDictionary]) {
+                    foreach ($tk in @($raw["tiers"].Keys)) {
+                        $tn = ([string]$tk).Trim().ToLowerInvariant()
+                        $tm = ([string]$raw["tiers"][$tk]).Trim()
+                        if (-not $tn) { continue }
+                        if ($tm -match '^(?i)claude-[a-z0-9.\-]+$') { $tiers[$tn] = $tm.ToLowerInvariant() }
+                        else { [void]$warnings.Add("$($spec.Label) 의 claude_fallback.tiers.$tn 값이 Claude 모델 이름이 아니라 무시합니다: $tm") }
+                    }
+                } else {
+                    [void]$warnings.Add("$($spec.Label) 의 claude_fallback.tiers 형식이 올바르지 않아 무시합니다")
+                }
+            }
+        }
+    }
+    return @{ Enabled = $enabled; NearExhaustedPct = $pct; Tiers = $tiers; SkipCmds = @($skipCmds | ForEach-Object { ([string]$_).Trim().TrimStart("/").ToLowerInvariant() }); Warnings = @($warnings) }
+}
+
+# 단계의 Claude 모델. 설정에 없으면 빈 문자열(그 단계는 Claude 폴백 없음).
+function Get-AgyClaudeFallbackModel($ClaudeCfg, [string]$Tier) {
+    if ($null -eq $ClaudeCfg -or -not $ClaudeCfg.Tiers) { return "" }
+    $t = ([string]$Tier).Trim().ToLowerInvariant()
+    if (-not $t -or -not $ClaudeCfg.Tiers.Contains($t)) { return "" }
+    return [string]$ClaudeCfg.Tiers[$t]
+}
+
+# 이 작업이 Claude 폴백 대상인가(순수 함수). 직접 지정한 모델(@model 모델 이름) · 지정 계정(@account) · 이어가는 대화 · 부계정 워처 · 채팅은 제외.
+# 반환: @{ Eligible; Model; Reason }  Reason: "" | disabled | long_cmd | no_tier_model | explicit_model | explicit_account | conversation | sub_watcher | subchat
+function Test-AgyClaudeFallbackEligible($ClaudeCfg, [string]$Tier, [string]$ModelKind, [string]$RequestedAccount, [bool]$HasConversation, [bool]$IsSubWatcher, [bool]$IsSubchat, [string]$SlashCmd = "") {
+    $none = { param($r) return @{ Eligible = $false; Model = ""; Reason = $r } }
+    if ($null -eq $ClaudeCfg -or -not $ClaudeCfg.Enabled) { return (& $none "disabled") }
+    if ($IsSubWatcher) { return (& $none "sub_watcher") }
+    if ($IsSubchat) { return (& $none "subchat") }
+    if (([string]$ModelKind) -eq "model") { return (& $none "explicit_model") }
+    if (-not [string]::IsNullOrWhiteSpace($RequestedAccount)) { return (& $none "explicit_account") }
+    if ($HasConversation) { return (& $none "conversation") }
+    $cmdKey = ([string]$SlashCmd).Trim().TrimStart("/").ToLowerInvariant()
+    if ($cmdKey -and @($ClaudeCfg.SkipCmds) -contains $cmdKey) { return (& $none "long_cmd") }
+    $m = Get-AgyClaudeFallbackModel $ClaudeCfg $Tier
+    if (-not $m) { return (& $none "no_tier_model") }
+    return @{ Eligible = $true; Model = $m; Reason = "" }
+}
+
+# 주 계정 Gemini 사용률(%) = 100 - min(5시간 남은 %, 주간 남은 %). 캐시(agy-quota.json) 스냅샷에서 읽는다.
+# 재설정 시각이 이미 지난 창은 새로 시작된 것으로 보고 뺀다. 읽을 값이 없으면 $null.
+function Get-AgyGeminiUsedPct($Snapshot, [datetime]$NowUtc = [datetime]::MinValue) {
+    if ($null -eq $Snapshot) { return $null }
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $used = New-Object System.Collections.ArrayList
+    foreach ($k in @("gemini_5h", "gemini_weekly")) {
+        $e = $null
+        if ($Snapshot -is [System.Collections.IDictionary]) { if ($Snapshot.Contains($k)) { $e = $Snapshot[$k] } }
+        elseif ($Snapshot.PSObject.Properties[$k]) { $e = $Snapshot.$k }
+        if ($null -eq $e) { continue }
+        $pctRaw = $null; $resetRaw = ""
+        if ($e -is [System.Collections.IDictionary]) { if ($e.Contains("pct")) { $pctRaw = $e["pct"] }; if ($e.Contains("reset")) { $resetRaw = [string]$e["reset"] } }
+        else { if ($e.PSObject.Properties["pct"]) { $pctRaw = $e.pct }; if ($e.PSObject.Properties["reset"]) { $resetRaw = [string]$e.reset } }
+        if ($null -eq $pctRaw) { continue }
+        $rem = 0.0
+        if (-not [double]::TryParse([string]$pctRaw, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$rem)) { continue }
+        if ($resetRaw) {
+            $rdt = [DateTimeOffset]::MinValue
+            if ([DateTimeOffset]::TryParse($resetRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$rdt) -and $rdt.UtcDateTime -le $now) { continue }
+        }
+        [void]$used.Add([Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $rem)), 2))
+    }
+    if ($used.Count -eq 0) { return $null }
+    return [double](($used | Measure-Object -Maximum).Maximum)
+}
+
+# 주 계정 Gemini 가 거의 소진인지(사용률 >= 기준). 반환: @{ Near; UsedPct }
+function Test-AgyGeminiNearExhausted($Snapshot, [double]$ThresholdPct, [datetime]$NowUtc = [datetime]::MinValue) {
+    $u = Get-AgyGeminiUsedPct $Snapshot $NowUtc
+    if ($null -eq $u) { return @{ Near = $false; UsedPct = $null } }
+    return @{ Near = [bool]($u -ge $ThresholdPct); UsedPct = $u }
+}
+
+# agy-quota.json 캐시를 읽어 스냅샷을 돌려준다(agy /usage 를 새로 부르지 않는다). 없거나 깨졌거나 checked_at 이 $MaxAgeSec 보다 오래됐으면 $null.
+function Read-AgyGeminiQuotaCacheFresh([string]$CacheFile, [int]$MaxAgeSec = 1800, [datetime]$NowUtc = [datetime]::MinValue) {
+    if (-not $CacheFile -or -not (Test-Path -LiteralPath $CacheFile -PathType Leaf)) { return $null }
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    try {
+        $raw = [System.IO.File]::ReadAllText($CacheFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $obj -or -not $obj.PSObject.Properties['checked_at'] -or -not $obj.checked_at) { return $null }
+        $dto = [DateTimeOffset]::MinValue
+        if (-not [DateTimeOffset]::TryParse([string]$obj.checked_at, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$dto)) { return $null }
+        if (($now - $dto.UtcDateTime).TotalSeconds -gt $MaxAgeSec) { return $null }
+        return $obj
+    } catch { return $null }
+}
+# Claude 한도 묶음이 소진으로 알려져 있는가(agy-quota-exhausted-claude.json 의 until 이 아직 안 지남). 지난 표시 파일은 지운다.
+function Test-AgyClaudeKnownExhausted([string]$RuntimeDir, [datetime]$NowUtc = [datetime]::MinValue) {
+    if (-not $RuntimeDir) { return $false }
+    $p = Join-Path $RuntimeDir "agy-quota-exhausted-claude.json"
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }
+    $now = if ($NowUtc -eq [datetime]::MinValue) { [datetime]::UtcNow } else { $NowUtc.ToUniversalTime() }
+    $until = $null
+    try {
+        $raw = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+        $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+        $dto = [DateTimeOffset]::MinValue
+        if ($obj -and $obj.until -and [DateTimeOffset]::TryParse([string]$obj.until, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal), [ref]$dto)) { $until = $dto.UtcDateTime }
+    } catch { $until = $null }
+    if ($null -ne $until -and $until -gt $now) { return $true }
+    [void](Remove-AgyFileSafe $p)
+    return $false
+}
+
+# 작업 기록(account_note)에 남기는 글. $UsedPct 가 $null 이면 "소진으로", 있으면 "NN%로".
+# 부계정 사유 꼬리($Prev)가 있으면 그 뒤에 "; " 로 이어 붙인다. $Failed 면 끝에 " 실패".
+function Format-AgyClaudeFallbackNote([string]$ClaudeModel, $UsedPct, [string]$Prev = "", [bool]$Failed = $false) {
+    $why = if ($null -eq $UsedPct) { "소진으로" } else { ("{0}%로" -f [int][Math]::Floor([double]$UsedPct)) }
+    $note = "주 계정 Gemini 한도 $why Claude $ClaudeModel 사용"
+    if ($Failed) { $note += " 실패" }
+    $p = ([string]$Prev).Trim()
+    if ($p) { return "$p; $note" }
+    return $note
+}
+
 # 오류 문자열 안의 "Resets in 1h35m43s" / "Resets in 45m" / "Resets in 30s" 를 찾아 $NowUtc + 그 시간(UTC DateTime)을 돌려준다. 없으면 $null.
 function ConvertFrom-AgyResetsInText([string]$Text, [datetime]$NowUtc = [datetime]::MinValue) {
     if (-not $Text) { return $null }
@@ -662,8 +912,31 @@ function ConvertFrom-AgyResetsInText([string]$Text, [datetime]$NowUtc = [datetim
     return $null
 }
 
+# 한도 소진 · 인증 만료 · 일시 불가 판정 정규식 (print / ACP 공용).
+$script:AgyQuotaExhaustedPattern  = '(?i)Individual quota reached|RESOURCE_EXHAUSTED|quota (?:exceeded|reached|exhausted)'
+$script:AgyAuthExpiredPattern     = '(?i)(?:unauthenticated|unauthorized|invalid.?credential|credential.*missing|login required|not logged in|oauth.*(?:fail|expired|missing)|token.?expired|\b401\b|\b403\b|permission_denied|authentication failed or timed out)'
+$script:AgyUnavailableErrorPattern = '(?i)(?:overloaded|unavailable|no capacity|high traffic|capacity|too many requests|rate.?limit|\b429\b|\b503\b|throttle)'
+
 # 한도 소진 오류인지 판정한다(503 "No capacity" · "high traffic" 등 서버 과부하는 $false).
 function Test-AgyQuotaExhaustedError([string]$Text) {
     if (-not $Text) { return $false }
-    return [bool]($Text -match '(?i)Individual quota reached|RESOURCE_EXHAUSTED|quota (?:exceeded|reached|exhausted)')
+    return [bool]($Text -match $script:AgyQuotaExhaustedPattern)
+}
+
+# 인증 만료 / 미로그인 오류인지 판정한다(401/403/OAuth 만료/unauthenticated 등).
+function Test-AgyAuthExpiredError([string]$Text) {
+    if (-not $Text) { return $false }
+    return [bool]($Text -match $script:AgyAuthExpiredPattern)
+}
+
+# Google 이 계정 본인 확인을 요구하는 오류인지 판정한다. 사람이 직접 풀어야 하므로 재시도나 단계 올리기는 소용없다.
+function Test-AgyAccountVerificationError([string]$Text) {
+    if (-not $Text) { return $false }
+    return [bool]($Text -match '(?i)verification required|verify your account')
+}
+
+# 일시 과부하 / 503 / rate-limit 오류인지 판정한다.
+function Test-AgyUnavailableError([string]$Text) {
+    if (-not $Text) { return $false }
+    return [bool]($Text -match $script:AgyUnavailableErrorPattern)
 }

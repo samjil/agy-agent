@@ -100,6 +100,12 @@ function Set-SubAccountsPauseFlags {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         foreach ($slot in @($cfg.SubAccounts.Slots)) {
             $slLayout = Get-AgySubSlotLayout -BridgeRoot $bridgeRoot -SlotId $slot.Id
+            if (Test-Path -LiteralPath $slLayout.PauseFlag -PathType Leaf) {
+                $existingFlag = try { [System.IO.File]::ReadAllText($slLayout.PauseFlag) } catch { '' }
+                if ($existingFlag -and $existingFlag.Contains('"by":"account-power"')) {
+                    continue
+                }
+            }
             New-Item -ItemType Directory -Force -Path (Split-Path $slLayout.PauseFlag -Parent) | Out-Null
             [System.IO.File]::WriteAllText($slLayout.PauseFlag, $stamp, $utf8NoBom)
             Write-Host "[+] 부계정 일시 정지 플래그 설정($($slot.Id)): $($slLayout.PauseFlag)" -ForegroundColor Green

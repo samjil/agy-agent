@@ -1,4 +1,5 @@
 ﻿# agy-progress.ps1
+# TS 이식본: viewer-src/server/src/domain/progress.ts — 고치면 parity-progress 시험이 같이 확인
 # watch-agy.ps1이 agy 호출 하나를 기다리는 동안 "아직 일하는 중인가, 멈췄는가"를 판단하는
 # 헬퍼 모음입니다. dot-source해서 씁니다: `. (Join-Path $PSScriptRoot "agy-progress.ps1")`
 #
@@ -696,7 +697,7 @@ function Stop-ProcessTree([int]$ProcessId) {
 # ---------------------------------------------------------------------------------------------------------------
 # 과정(agy 가 부른 도구 목록) 읽기
 #   위임 카드의 "지금:" 줄, "과정" 구역, 기록(QA)에 저장하는 과정이 모두 이 함수들을 씁니다.
-#   뷰어(serve-viewer.ps1)도 이 파일을 불러 와서 같은 코드를 씁니다.
+#   뷰어(runtime/viewer/server.mjs)는 TS 이식본(viewer-src/server/src/domain/progress.ts)을 씁니다.
 # ---------------------------------------------------------------------------------------------------------------
 
 # 단계 본문(body) 크기 상한(DB 저장·브라우저 전송 부담을 막기 위한 제한)

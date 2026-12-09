@@ -1,6 +1,7 @@
 ﻿# agy-autotier.ps1
+# TS 이식본: viewer-src/server/src/domain/autotier.ts — 고치면 parity-quota 시험이 같이 확인
 # @model 이 없는 위임에서 요청 내용을 보고 모델 단계를 자동으로 고르는 헬퍼 모음입니다.
-# dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-autotier.ps1")`  (watch-agy.ps1 과 handoff-pump.ps1 이 씁니다)
+# dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-autotier.ps1")`  (watch-agy.ps1 이 씁니다)
 #
 # 자동으로 고르는 단계는 두 개뿐입니다(단계 -> 모델은 config\models.json, agy-models.ps1 참고):
 #   quick  (기본 gemini-4-hydrogen-low)     읽기만 하는 짧은 일: 짧은 질문 · 확인 · 번역 · 계산 · 목록 · 조회

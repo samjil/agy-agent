@@ -19,9 +19,9 @@ Hand bulky, simple, easy-to-verify work (log and document reading, translation, 
 - The default install copies files into `~/.claude/skills` and `~/.samjil` and adds one SessionStart hook entry to `~/.claude/settings.json` (backed up first to `settings.json.bak-*`; `-AlwaysOff` skips it). It also tidies leftovers of older samjil installs if it finds them (an old Antigravity plugin entry in `~/.gemini/config`, old folders under `~/.samjil`); on a fresh PC there is nothing to tidy. `-Full` is the author's complete setup (junction `~/.claude/skills` -> `~/.agents/skills`, Antigravity `skills.json`).
 
 **What the installer does and why** (so a careful reader or a scanner is not surprised):
-`powershell -ExecutionPolicy Bypass` because Windows blocks unsigned scripts by default and every script here is readable text (applies to these runs only, machine policy is unchanged) · `Unblock-File` clears the "downloaded from the internet" mark on copied files · a hidden background process is the watcher that runs Agy for you (stop it with `stop-agy.ps1` or `Uninstall.cmd`) · installing from the unzipped pack (`Install.cmd`) downloads nothing during install, and the only network call the tools make themselves is a once-a-day read of the public `VERSION` file on GitHub to tell you about new releases (sends nothing about you; turn it off with `-NoUpdateCheck` or env `SAMJIL_NO_UPDATE_CHECK=1`; Agy talks to Google with your own sign-in). Only the optional web one-liner (`irm ... | iex`, see "설치") downloads the repository from GitHub; skip it if you want a fully offline install.
+`powershell -ExecutionPolicy Bypass` because Windows blocks unsigned scripts by default and every script here is readable text (applies to these runs only, machine policy is unchanged) · `Unblock-File` clears the "downloaded from the internet" mark on copied files · a hidden background process is the watcher that runs Agy for you (stop it with `stop-agy.ps1` or `Uninstall.cmd`) · installing from the unzipped pack (`Install.cmd`) downloads nothing during install, and the only network call the tools make themselves is an at most hourly read of the public `VERSION` file on GitHub to tell you about new releases (sends nothing about you; turn it off with `-NoUpdateCheck` or env `SAMJIL_NO_UPDATE_CHECK=1`; Agy talks to Google with your own sign-in). Only the optional web one-liner (`irm ... | iex`, see "설치") downloads the repository from GitHub; skip it if you want a fully offline install.
 
-The optional dashboard (`~/.samjil/viewer`, `http://127.0.0.1:8787`, off until you start it) shows delegated tasks and also reads the Claude Code session and usage records under `~/.claude/projects` on this PC. It listens on `127.0.0.1` only, reads only the cached update result (`~/.samjil/cache/update-check.json`), and sends nothing anywhere.
+The optional dashboard (`~/.samjil/viewer`, `http://127.0.0.1:8787`, off until you start it; requires **Node.js 24.15+**, install with `winget install OpenJS.NodeJS.LTS`) shows delegated tasks and also reads the Claude Code session and usage records under `~/.claude/projects` on this PC. It listens on `127.0.0.1` only, reads only the cached update result (`~/.samjil/cache/update-check.json`), and sends nothing anywhere.
 
 License: MIT (see [LICENSE](LICENSE)). Not affiliated with Anthropic or Google.
 
@@ -62,7 +62,7 @@ npx skills add samjil/agy-agent -g
 
 - **세션 시작 훅(기본으로 등록, `-AlwaysOff` 로 끔)** — 기본 설치는 `~/.claude/settings.json` 에 SessionStart 훅을 등록합니다(이미 등록돼 있으면 재설치 때 경로를 새로 고칩니다). 새 Claude 세션이 열릴 때 위임 규칙 한 줄(직접 처리와 Hydrogen/Neon/Carbon 단계 위임 기준)과 워처 상태를 문맥에 넣습니다(세션 시작 시에는 워처를 켜지 않으며, 위임할 때 `submit-task.ps1` 이 자동으로 켜고 켜지지 않으면 작업자를 직접 실행합니다). 훅 없이 쓰려면 `.\install.ps1 -AlwaysOff`(압축 팩은 `Install.cmd -AlwaysOff`)를 줍니다. 이미 등록된 훅도 이때 제거합니다(`-AlwaysOn` 은 기본과 같아 받기만 합니다). 바꾸기 전에 `settings.json.bak-*` 로 백업하고 `uninstall.ps1` 이 이 항목만 뺍니다. 옛 버전이 넣어 둔 "예상 기록 강제" 훅(`estimate-guard`)이 남아 있으면 설치 · 제거 때 함께 지웁니다.
 - `.\install.ps1 -NoUpdateCheck` — 새 버전 확인을 끕니다(`~/.samjil/no-update-check` 파일을 만듭니다; 압축 팩은 `Install.cmd -NoUpdateCheck`, `irm | iex` 는 `$env:SAMJIL_NO_UPDATE_CHECK = "1"`).
-- **업데이트 안내** — 6시간에 한 번 GitHub 의 공개 `VERSION` 파일만 읽어(사용자·PC 정보 전송 없음) 새 릴리스가 있으면 버전마다 한 번(업데이트하지 않으면 7일 뒤 다시 한 번) Claude 세션 시작과 뷰어 사이드바에 알립니다. `~/.samjil/no-update-check` 파일을 지우면 다시 켜집니다.
+- **업데이트 안내** — 1시간에 한 번 GitHub 의 공개 `VERSION` 파일만 읽어(사용자·PC 정보 전송 없음) 새 릴리스가 있으면 Claude 세션 시작(버전마다 한 번, 업데이트하지 않으면 7일 뒤 다시 한 번), 질문마다(세션·버전마다 한 번), 그리고 뷰어 사이드바에 알립니다. 저장소 폴더에서 설치한 dev 설치본도 날짜가 더 새 릴리스가 나오면 알립니다. `~/.samjil/no-update-check` 파일을 지우면 다시 켜집니다.
 - 그 밖의 옵션: `-NoStart`(워처를 켜지 않음), `-SkipChecks`(`agy` 점검 생략), `-ReplyLanguage <언어>`(Agy 답변 언어, 기본 `auto` = Windows 지역 설정을 따름), `-Full`(작성자 전체 구성). 설치 위치는 고정(`~/.claude/skills`, `~/.samjil`)이라 바꿀 수 없습니다.
 
 ## 제거
@@ -145,13 +145,15 @@ EOF
 
 ## 웹 뷰어
 
+> **필수 환경:** Node.js **24.15 이상** (`winget install OpenJS.NodeJS.LTS`). 없어도 워처와 스킬은 동작합니다.
+
 ```powershell
-~\.samjil\viewer\serve-viewer.ps1            # 콘솔 창 + 브라우저 탭 (창을 닫으면 꺼짐)
+~\.samjil\viewer\serve-viewer.bat            # 콘솔 창으로 수동 실행 (Node.js 24.15 이상 필요, 창을 닫으면 꺼짐)
 ~\.samjil\viewer\ensure-viewer-running.ps1   # 창·탭 없이 켜기: STARTED / ALIVE (-CheckOnly, -Stop, -Port 9000)
 ~\.samjil\viewer\start-viewer-hidden.vbs     # 더블클릭·시작 프로그램용(깜빡임 없이 숨김 실행)
 ```
 
-`http://127.0.0.1:8787`(이 PC 전용)을 열고 5초마다 자동 갱신합니다. 뷰어는 시작할 때 꺼져 있는 워처도 함께 켜고(`-NoAgent` 로 끔), 60초마다(`-WatcherCheckSeconds`, 0 이면 끔) 워처를 점검해 꺼져 있으면 창 없이 다시 켭니다. `stop-agy.ps1` 로 일부러 끈 상태(수동 정지)는 켜지 않고 화면에 "수동 정지"로 보이며, 사이드바 하단의 **켜기** 버튼으로는 켤 수 있습니다.
+`http://127.0.0.1:8787`(이 PC 전용)을 열고 10초마다 자동 갱신합니다(탭이 숨겨져 있으면 멈춤). 뷰어는 시작할 때 꺼져 있는 워처도 함께 켜고(`-NoAgent` 로 끔), 60초마다(`-WatcherCheckSeconds`, 0 이면 끔) 워처를 점검해 꺼져 있으면 창 없이 다시 켭니다. `stop-agy.ps1` 로 일부러 끈 상태(수동 정지)는 켜지 않고 화면에 "수동 정지"로 보이며, 사이드바 하단의 **켜기** 버튼으로는 켤 수 있습니다.
 
 **화면**
 - **대시보드**: Agy 의 현재 상태(작업 중·대기·워처 꺼짐), 계정별 남은 한도, 최근 위임 결과 띠, **확인 필요**(최근 24시간의 실패), 최근 활동, 누적 건수·성공률·평균 소요·모델 분포.
@@ -166,7 +168,7 @@ EOF
 - 카드 펼침 영역의 **Claude** 줄은 해당 위임(제출·대기·검토)에 쓰인 Claude 본 세션(및 서브에이전트 위임 시 서브에이전트)의 토큰과 호출 횟수 합계입니다(진행 중 카드도 지금까지 쓰인 본 세션 양이 표시됩니다). Agy 토큰 줄과 Claude 줄 끝에 붙는 `/ 5시간 ≈… · 주간 ≈…` 는 5시간·주간 한도 크기가 공개돼 있지 않아 현재 구간 사용량 ÷ 사용 % 로 역산한 **추정치**이며(다른 기기나 대화의 사용분이 섞일 수 있고, 사용률 3% 미만이거나 데이터가 6시간 넘게 오래되면 표시하지 않습니다), Claude 사용률 수집을 위해 `install.ps1` 이 `~/.claude/settings.json` 에 `statusLine`(`claude-statusline.js`)을 **기존 `statusLine` 이 없을 때(또는 우리 이전 설정일 때)만** 등록합니다(기존 사용자 설정은 덮어쓰지 않고, `uninstall.ps1` 도 우리 항목만 제거). Claude 데스크톱 앱에서는 `statusLine` 이 돌지 않으므로, 위임 확인 명령 앞에 `note-claude-limits.ps1` 을 붙여 같은 파일(`claude-limits.json`)에 사용률을 남깁니다.
 - 예전에 있던 Claude 토큰 예상 · 보정 · 환산 · 손익 비교는 없앴습니다(예상이 실제와 너무 어긋나 의미가 없었습니다). 지금의 실측 통계는 측정값만 보입니다. 위임 카드에는 실행 시각 · 상태 · Agy 모델 · 위임을 보낸 Claude 모델(`claude-meta` 파일) · 소요 시간 · 대기 시간 · 과정 · 질문 · 답변 · 식별 줄이 남습니다.
 
-**세션 찾기**: 위임 기록에는 Claude 세션 ID 가 없어서, 뷰어가 Claude 대화 기록에서 위임 작업 ID(`claude_…`)가 처음 나온 세션을 주인으로 봅니다. 대화 기록은 매우 클 수 있어 `scan-claude-links.ps1` 이 창 없는 별도 프로세스로 색인을 늘려 갑니다. 모든 읽기는 읽기 전용이며, 쓰기·실행 API(켜기, 번역 시작, 한도 재조회 등)는 전용 헤더가 있는 POST 만 받아 다른 웹 페이지가 호출하지 못하게 합니다.
+**세션 찾기**: 위임 기록에는 Claude 세션 ID 가 없어서, 뷰어가 Claude 대화 기록에서 위임 작업 ID(`claude_…`)가 처음 나온 세션을 주인으로 봅니다. 대화 기록은 매우 클 수 있어 `scan-claude-links.ps1` 이 창 없는 별도 프로세스로 색인을 늘려 갑니다. 모든 읽기는 읽기 전용이며, 쓰기·실행 API(켜기, 번역 시작, 한도 재조회 등)는 같은 출처(`Origin`)의 POST 만 받아 다른 웹 페이지가 호출하지 못하게 합니다.
 
 
 ## 지원 에이전트

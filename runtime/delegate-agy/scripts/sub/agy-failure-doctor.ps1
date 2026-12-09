@@ -1,9 +1,10 @@
 ﻿# agy-failure-doctor.ps1
 # WP-Doctor: 위임 실패·취소 자동 분류, 진단 요약, 처리 표시(ack), 자가 개선 위임 브리프 생성 모듈.
-# 뷰어(serve-viewer.ps1), CLI(diagnose-failures.ps1), 세션 시작 훅(session-start-hook.ps1)에서 dot-source 해서 사용합니다.
+# 뷰어(runtime/viewer/server.mjs), CLI(diagnose-failures.ps1), 세션 시작 훅(session-start-hook.ps1)에서 dot-source 해서 사용합니다.
 # 주의: dot-source 시 부작용이 없도록 상수·함수 정의만 포함합니다.
+# TS 이식본: viewer-src/server/src/domain/failures.ts — 고치면 parity-failures 시험이 같이 확인
 
-$script:AgyFailureRuleVersion = 2
+$script:AgyFailureRuleVersion = 3
 
 function Ensure-AgyDbLoaded {
     if (-not (Get-Command Open-AgyDb -ErrorAction SilentlyContinue) -or -not (Get-Command Open-AgyDbReadOnly -ErrorAction SilentlyContinue)) {
@@ -190,8 +191,8 @@ function Get-AgyFailureCategoryMeta {
             return @{
                 label          = '계정 · 부계정 문제'
                 severity       = 'medium'
-                root_cause     = '부계정 오프라인 · 미로그인 또는 주 계정 폴백 차단으로 작업을 실행할 수 없습니다.'
-                recommendation = '부계정 로그인 상태(switch-sub-agy.ps1)와 계정 풀 폴백 설정을 확인하세요.'
+                root_cause     = '부계정 오프라인 · 미로그인, 주 계정 폴백 차단 또는 Google 의 계정 확인 요구(Verification Required)로 작업을 실행할 수 없습니다.'
+                recommendation = '계정 확인 요구면 터미널에서 agy 를 한 번 실행해 안내대로 본인 확인을 마치세요. 그 밖에는 부계정 로그인 상태(switch-sub-agy.ps1)와 계정 풀 폴백 설정을 확인하세요.'
             }
         }
         default {
@@ -236,6 +237,8 @@ function Get-AgyFailureCategory {
         $category = 'brief_problem'
     } elseif ($judgeText -match '(?i)content safety|safety filters?|Prohibited Use') {
         $category = 'content_blocked'
+    } elseif ($judgeText -match '(?i)verification required|verify your account') {
+        $category = 'account_problem'
     } elseif ($judgeText -match '(?i)Individual quota reached|RESOURCE_EXHAUSTED|\b429\b|rate.?limit|too many requests|quota (?:exceeded|reached|exhausted)|한도 소진') {
         $category = 'quota_exhausted'
     } elseif ($judgeText -match '(?i)UNAVAILABLE|code 503|\b503\b|No capacity|high traffic|overloaded') {
@@ -292,6 +295,7 @@ FROM tasks t
 LEFT JOIN task_failures tf ON tf.task_id = t.task_id
 WHERE UPPER(COALESCE(t.status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED')
   AND t.task_id NOT LIKE 'subchat_%'
+  AND t.task_id NOT LIKE 'doctor_%'
   AND (tf.task_id IS NULL OR (tf.acked_at IS NULL AND COALESCE(tf.rule_version, 0) < ?))
 "@
             $rows = @($db.Query($sql, [object[]]@([int]$script:AgyFailureRuleVersion)))
@@ -357,7 +361,7 @@ function Build-AgyFailureInboxFromDb {
     if ($hasTable.Count -eq 0) {
         return [pscustomobject]@{ total = 0; categories = @() }
     }
-    $rows = @($Db.Query("SELECT task_id, category, label, failed_at FROM task_failures WHERE acked_at IS NULL AND task_id NOT LIKE 'subchat_%' ORDER BY failed_at DESC, task_id DESC", $null))
+    $rows = @($Db.Query("SELECT task_id, category, label, failed_at FROM task_failures WHERE acked_at IS NULL AND task_id NOT LIKE 'subchat_%' AND task_id NOT LIKE 'doctor_%' ORDER BY failed_at DESC, task_id DESC", $null))
     $cutoffLocal = (Get-Date).AddDays(-$Days)
     $groups = @{}
     $total = 0
@@ -678,6 +682,7 @@ function Invoke-AgyFailureDiagnostics {
         total_scanned       = 0
         total_failed        = 0
         counts_by_status    = [pscustomobject]@{ ERROR = 0; CANCELLED = 0; BLOCKED = 0 }
+        counts_by_runner    = [pscustomobject]@{}
         by_category         = @()
         samples             = @()
         records             = @()
@@ -697,7 +702,14 @@ function Invoke-AgyFailureDiagnostics {
     $ackMap = @{}
     $inbox = [pscustomobject]@{ total = 0; categories = @() }
     try {
-        $sql = "SELECT task_id, timestamp, model, tried_models, attempts, elapsed_sec, status, question, answer, process, account, fallback_from, account_note, updated_seq FROM tasks WHERE UPPER(COALESCE(status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED') AND task_id NOT LIKE 'subchat_%' ORDER BY timestamp DESC, updated_seq DESC"
+        $hasRunnerCol = $false
+        foreach ($ci in @($db.Query("PRAGMA table_info(tasks)", $null))) {
+            if ($ci['name'] -and [string]::Equals([string]$ci['name'], 'runner', [System.StringComparison]::OrdinalIgnoreCase)) {
+                $hasRunnerCol = $true; break
+            }
+        }
+        $runnerSelect = if ($hasRunnerCol) { "runner" } else { "NULL AS runner" }
+        $sql = "SELECT task_id, timestamp, model, tried_models, attempts, elapsed_sec, status, question, answer, process, account, fallback_from, account_note, $runnerSelect, updated_seq FROM tasks WHERE UPPER(COALESCE(status, '')) IN ('ERROR', 'CANCELLED', 'BLOCKED') AND task_id NOT LIKE 'subchat_%' AND task_id NOT LIKE 'doctor_%' ORDER BY timestamp DESC, updated_seq DESC"
         $rows = @($db.Query($sql, $null))
 
         $hasFailuresTable = @($db.Query("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='task_failures' LIMIT 1", $null))
@@ -751,6 +763,7 @@ function Invoke-AgyFailureDiagnostics {
 
     $totalFailed = $filtered.Count
     $statusCounts = @{ ERROR = 0; CANCELLED = 0; BLOCKED = 0 }
+    $runnerCounts = [ordered]@{}
     $catGroups = @{}
     $sampleList = New-Object System.Collections.Generic.List[object]
     $baseUrl = if ($ViewerBaseUrl) { $ViewerBaseUrl.TrimEnd('/') } else { '' }
@@ -759,6 +772,11 @@ function Invoke-AgyFailureDiagnostics {
     foreach ($r in $filtered) {
         $st = if ($r['status']) { ([string]$r['status']).Trim().ToUpperInvariant() } else { 'ERROR' }
         if ($statusCounts.ContainsKey($st)) { $statusCounts[$st]++ }
+        $runnerVal = if ($r.ContainsKey('runner') -and $null -ne $r['runner']) { ([string]$r['runner']).Trim() } else { '' }
+        if ($runnerVal) {
+            if (-not $runnerCounts.Contains($runnerVal)) { $runnerCounts[$runnerVal] = 0 }
+            $runnerCounts[$runnerVal] = [int]$runnerCounts[$runnerVal] + 1
+        }
 
         $tId = if ($r['task_id']) { [string]$r['task_id'] } else { '' }
         $tsStr = if ($r['timestamp']) { [string]$r['timestamp'] } else { '' }
@@ -832,6 +850,7 @@ function Invoke-AgyFailureDiagnostics {
                 recommendation = $diag.recommendation
                 detail         = $diag.detail
                 bridge_slot    = $recObj.account
+                runner         = $runnerVal
                 tier           = $recObj.model
                 wait_sec       = $waitSec
                 duration_sec   = [int][Math]::Round($durSec)
@@ -889,6 +908,7 @@ function Invoke-AgyFailureDiagnostics {
             CANCELLED = $statusCounts['CANCELLED']
             BLOCKED   = $statusCounts['BLOCKED']
         }
+        counts_by_runner    = [pscustomobject]$runnerCounts
         resolution_summary  = [pscustomobject]@{
             total     = $totalFailed
             resolved  = $resResolvedCnt

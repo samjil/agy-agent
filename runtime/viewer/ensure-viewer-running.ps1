@@ -1,5 +1,5 @@
 ﻿# ensure-viewer-running.ps1
-# 통합 뷰어(serve-viewer.ps1)가 꺼져 있으면 콘솔 창도 브라우저 탭도 없이 백그라운드로 켭니다. 이미 떠 있으면 아무것도 하지 않습니다.
+# 통합 뷰어(server.mjs)가 꺼져 있으면 콘솔 창도 브라우저 탭도 없이 백그라운드로 켭니다. 이미 떠 있으면 아무것도 하지 않습니다.
 # 뷰어는 켜질 때 agy 워처도 창 없이 함께 켭니다(manual_stop.flag 가 있으면 켜지 않음). 그래서 agy 위임을 쓰려고 "뷰어와 워처가 둘 다 꺼져 있을 때"는
 # 이 스크립트 하나로 둘 다 백그라운드에서 켜집니다.
 #
@@ -21,12 +21,12 @@ param(
     [switch]$CheckOnly = $false,
     [switch]$Stop = $false,
     [int]$WaitSeconds = 30,
-    # 뷰어 명령줄 뒤에 그대로 덧붙일 인자 문자열(시험에서 -NoAgent -DataDir "C:\x" 처럼 줄 때 씁니다).
+    # 뷰어 명령줄 뒤에 그대로 덧붙일 인자 문자열(시험에서 -NoAgent -DataDir "C:\x" 또는 --no-agent --data-dir "C:\x" 처럼 줄 때 씁니다).
     # 한 문자열로 받는 이유: powershell.exe -File 로 부르면 배열이 여러 인자로 쪼개져 -NoAgent 같은 값이 이 스크립트의 매개변수로 읽힙니다.
     [string]$ViewerArgs = ""
 )
 
-$ViewerScript = Join-Path $PSScriptRoot "serve-viewer.ps1"
+$ViewerScript = Join-Path $PSScriptRoot "server.mjs"
 
 # 테스트용 폴링 간격(ms) 환경변수 SAMJIL_TEST_VIEWER_POLL_MS 를 읽는다. 미설정이면 0.
 function Get-EnsureViewerTestMs {
@@ -38,21 +38,81 @@ function Get-EnsureViewerTestMs {
     return 0
 }
 
-# 이 주소가 우리 뷰어인지 확인한다: /api/status 가 JSON 으로 응답하고 watcherAlive 항목이 있어야 한다(다른 프로그램이 같은 포트를 쓰는 경우를 거른다).
+# Node.js 24.15 이상이 PATH 에 있는지 확인한다.
+function Test-ViewerNodeRuntime {
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $nodeCmd) {
+        return @{ Ok = $false; Version = "" }
+    }
+    $verText = ""
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $verText = (& $nodeCmd.Source --version 2>$null | Out-String).Trim()
+    } catch {
+        $verText = ""
+    } finally {
+        $ErrorActionPreference = $prevPref
+    }
+    if ($verText -match '^v?(\d+)\.(\d+)\.(\d+)') {
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        $ok = ($major -gt 24 -or ($major -eq 24 -and $minor -ge 15))
+        return @{ Ok = $ok; Version = $verText }
+    }
+    return @{ Ok = $false; Version = $verText }
+}
+
+# 옛 PowerShell 뷰어 식 인자(-DataDir "C:\x" -NoAgent 등)를 Node 서버 인자(--data-dir "C:\x" --no-agent 등)로 바꾼다.
+function ConvertTo-ViewerNodeArgs([string]$ViewerArgs) {
+    if ([string]::IsNullOrWhiteSpace($ViewerArgs)) { return "" }
+    $tokens = @([regex]::Matches($ViewerArgs, '"(?:[^"\\]|\\.)*"|\S+') | ForEach-Object { $_.Value })
+    $out = New-Object System.Collections.ArrayList
+    $valueMap = @{
+        "-datadir"              = "--data-dir"
+        "-runtimedir"           = "--runtime-dir"
+        "-webdir"               = "--web-dir"
+        "-claudeprojectsdir"    = "--claude-projects-dir"
+        "-agyappdir"            = "--agy-app-dir"
+        "-watchercheckseconds"  = "--watcher-check-seconds"
+        "-idlegcseconds"        = "--idle-gc-seconds"
+    }
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $tok = $tokens[$i]
+        $lower = $tok.ToLowerInvariant()
+        if ($lower -eq "-noagent") {
+            [void]$out.Add("--no-agent")
+        } elseif ($lower -eq "-nobrowser") {
+            continue
+        } elseif ($valueMap.ContainsKey($lower)) {
+            [void]$out.Add($valueMap[$lower])
+            if (($i + 1) -lt $tokens.Count) {
+                $i++
+                [void]$out.Add($tokens[$i])
+            }
+        } else {
+            [void]$out.Add($tok)
+        }
+    }
+    return ($out -join " ")
+}
+
+# 이 주소가 우리 뷰어인지 확인한다: /api/v2/status 가 JSON 으로 응답하고 watcherAlive 항목이 있어야 한다(다른 프로그램이 같은 포트를 쓰는 경우를 거른다).
 function Test-ViewerAlive([int]$Port) {
     try {
-        $r = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/api/status" -f $Port) -TimeoutSec 3 -ErrorAction Stop
+        $r = Invoke-WebRequest -UseBasicParsing -Uri ("http://127.0.0.1:{0}/api/v2/status" -f $Port) -TimeoutSec 3 -ErrorAction Stop
         if ($r.StatusCode -ne 200) { return $false }
         $j = $r.Content | ConvertFrom-Json -ErrorAction Stop
         return ($null -ne $j.PSObject.Properties["watcherAlive"])
     } catch { return $false }
 }
 
-# 뷰어를 창 없이 띄우는 명령줄. 브라우저 탭도 열지 않는다(-NoBrowser).
+# 뷰어를 창 없이 띄우는 명령줄(Node --expose-gc).
 function Get-ViewerLaunchCommand([string]$ViewerScript, [int]$Port, [string]$ViewerArgs = "") {
     $q = [char]34
-    $cmd = "powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $q$ViewerScript$q -NoBrowser -Port $Port"
-    if ($ViewerArgs.Trim()) { $cmd += " " + $ViewerArgs.Trim() }
+    $cmd = "node --expose-gc $q$ViewerScript$q --port $Port"
+    $mapped = ConvertTo-ViewerNodeArgs $ViewerArgs
+    if ($mapped) { $cmd += " " + $mapped }
     return $cmd
 }
 
@@ -64,8 +124,10 @@ function Start-ViewerHidden([string]$ViewerScript, [int]$Port, [string]$ViewerAr
         return $true
     } catch {
         try {
-            $psArgs = "-NoLogo -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ViewerScript`" -NoBrowser -Port $Port $ViewerArgs"
-            Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -ArgumentList $psArgs | Out-Null
+            $mapped = ConvertTo-ViewerNodeArgs $ViewerArgs
+            $nodeArgs = "--expose-gc `"$ViewerScript`" --port $Port"
+            if ($mapped) { $nodeArgs += " " + $mapped }
+            Start-Process -FilePath "node" -WindowStyle Hidden -ArgumentList $nodeArgs | Out-Null
             return $true
         } catch { return $false }
     }
@@ -74,14 +136,25 @@ function Start-ViewerHidden([string]$ViewerScript, [int]$Port, [string]$ViewerAr
 # 명령줄이 이 포트의 뷰어를 가리키는지. 포트를 따로 주지 않고 켠 뷰어는 기본 포트(8787)의 것이다.
 function Test-ViewerCommandLineForPort([string]$CommandLine, [int]$Port) {
     if (-not $CommandLine) { return $false }
-    if ($CommandLine -match '-Port[\s=]+(\d+)') { return ([int]$Matches[1] -eq $Port) }
+    if ($CommandLine -match '(?:--port|-Port)[\s=]+(\d+)') { return ([int]$Matches[1] -eq $Port) }
     return ($Port -eq 8787)
 }
 
-# 이 포트의 뷰어 프로세스(powershell 본체와, serve-viewer.bat 으로 켰다면 그 cmd)를 찾는다. 다른 포트의 뷰어는 건드리지 않는다.
+# node.exe 명령줄이 우리 뷰어인지 판별한다(--port 미지정 기본 8787 매칭 시 타 프로젝트의 node server.mjs 오종료 방지).
+function Test-ViewerNodeProcess([string]$CommandLine) {
+    if (-not $CommandLine -or $CommandLine -notmatch 'server\.mjs') { return $false }
+    if ($CommandLine -match '(?:--port|-Port)[\s=]+\d+') { return $true }
+    if ($CommandLine -match '(?:^|\s)--expose-gc(?:\s|$)') { return $true }
+    if ($ViewerScript -and $CommandLine.IndexOf($ViewerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    if ($CommandLine -match '(?i)[\\/]viewer[\\/]server\.mjs') { return $true }
+    return $false
+}
+
+# 이 포트의 뷰어 프로세스(node server.mjs, 교체 중 옛 powershell serve-viewer.ps1, cmd serve-viewer.bat)를 찾는다. 다른 포트의 뷰어는 건드리지 않는다.
 function Get-ViewerProcesses([int]$Port) {
     return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ProcessId -ne $PID -and $_.CommandLine -and (
+            ($_.Name -eq 'node.exe' -and (Test-ViewerNodeProcess $_.CommandLine)) -or
             ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'serve-viewer\.ps1') -or
             ($_.Name -eq 'cmd.exe' -and $_.CommandLine -match 'serve-viewer\.bat')) -and
         (Test-ViewerCommandLineForPort $_.CommandLine $Port)
@@ -103,9 +176,16 @@ if ($MyInvocation.InvocationName -ne '.') {
     if (Test-ViewerAlive $Port) { Write-Output "ALIVE"; exit 0 }
     if ($CheckOnly) { Write-Output "DEAD"; exit 1 }
 
+    $nodeCheck = Test-ViewerNodeRuntime
+    if (-not $nodeCheck.Ok) {
+        Write-Output "FAILED"
+        [Console]::Error.WriteLine("Node.js 24.15 이상이 필요합니다: winget install OpenJS.NodeJS.LTS")
+        exit 1
+    }
+
     if (-not (Test-Path -LiteralPath $ViewerScript)) {
         Write-Output "FAILED"
-        [Console]::Error.WriteLine("serve-viewer.ps1 을 찾지 못했습니다: $ViewerScript")
+        [Console]::Error.WriteLine("server.mjs 을 찾지 못했습니다: $ViewerScript")
         exit 1
     }
     if (-not (Start-ViewerHidden $ViewerScript $Port $ViewerArgs)) {

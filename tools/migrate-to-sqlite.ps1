@@ -40,7 +40,12 @@ if (-not $subDir) { Fail "common.ps1 / agy-db.ps1 을 찾지 못했습니다." }
 . (Join-Path $subDir "common.ps1")     # agy-db.ps1, ConvertTo-CwdList, ConvertTo-ReadableJson
 
 if (-not $SkipProcessCheck) {
-    $busy = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'watch-agy\.ps1|serve-viewer\.ps1' })
+    $busy = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='node.exe'" -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and (
+            ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'watch-agy\.ps1') -or
+            ($_.Name -eq 'node.exe' -and $_.CommandLine -match 'server\.mjs')
+        )
+    })
     if ($busy.Count -gt 0) {
         Write-Host ("워처 또는 뷰어(작업자 포함)가 돌고 있습니다(PID: {0}). 쓰는 중에 옮기면 건수가 어긋나므로 먼저 멈춰 주세요:" -f (($busy | ForEach-Object { $_.ProcessId }) -join ", ")) -ForegroundColor Yellow
         Write-Host "  워처: powershell -NoProfile -ExecutionPolicy Bypass -File `"$env:USERPROFILE\.samjil\delegate-agy\scripts\stop-agy.ps1`""

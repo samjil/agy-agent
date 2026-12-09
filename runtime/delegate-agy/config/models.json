@@ -86,7 +86,13 @@
     "gemini-4-carbon-medium",
     "gemini-4-carbon-high",
     "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator"
+    "gemini-pro-orchestrator",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high"
   ],
   "quota_cost": {
     "note": "한도 추정용 토큰 무게 = 공식 API 단가 비율(2026-11-30 확인). agy 는 Neon 입력 = 1(aistudio.google.com/docs/pricing: Hydrogen $1.50/$7.50, Neon $3/$15, Carbon·Argon $4/$20 은 2026-12-01 부터 가격, 3.8 Flash $0.75/$3.75, 컨텍스트 캐시 = 입력의 5%). Claude 는 Opus 5.5 입력 = 1(platform.claude.com/docs/en/about-claude/pricing: Opus 5.5 $4/$20, Sonnet 5.5 $2/$10, Haiku 5.5 $0.10/$0.50, 캐시 쓰기 5분 1.25배 · 1시간 2배, 캐시 읽기 Opus·Sonnet 5.5 0.05배 · 그 밖 0.1배). orchestrator 무게는 공식 단가가 없어 모델별 기록이 없을 때만 쓰는 대체값.",
@@ -110,6 +116,20 @@
       "cache_read": 0.05,
       "cache_read_haiku": 0.1,
       "output": 5
+    }
+  },
+  "delegate": {
+    "runner": "print"
+  },
+  "claude_fallback": {
+    "note": "주 계정 Gemini 한도가 소진됐거나 사용률이 near_exhausted_pct(%) 이상이면, 부계정 재위임이 안 될 때 Agy 안의 Claude 모델(별도 · 아주 작은 한도)로 한 번 실행한다. 오래 걸리는 작업은 한도가 모자라 실패하기 쉬워 빨리 끝나는 단계(tiers 에 적은 quick · build · build-high)만 쓰고, skip_cmds 의 @cmd(goal · swarm · run-workflow · boost)도 제외한다. 사용률은 agy-quota.json 의 5시간 · 주간 중 큰 값이다. 사용률 때문에 Gemini 를 건너뛴 작업은 Claude 도 실패하면 주 계정 Gemini 로 마지막 한 번 더 실행한다(소진으로 알려졌거나 실행 중 소진 오류가 난 경우는 다시 하지 않는다). @model 로 모델을 직접 지정했거나 @account 를 준 작업은 제외. enabled=false 면 쓰지 않는다.",
+    "enabled": true,
+    "near_exhausted_pct": 95,
+    "skip_cmds": ["goal", "swarm", "run-workflow", "boost"],
+    "tiers": {
+      "quick": "claude-sonnet-5-5-low",
+      "build": "claude-sonnet-5-5-medium",
+      "build-high": "claude-sonnet-5-5-high"
     }
   },
   "context_window": {

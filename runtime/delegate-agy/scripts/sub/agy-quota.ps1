@@ -1,4 +1,5 @@
 ﻿# agy-quota.ps1
+# TS 이식본: viewer-src/server/src/domain/quota.ts — 고치면 parity-quota 시험이 같이 확인
 # agy 의 남은 한도(`agy -p "/usage"`)를 읽어 캐시하는 공용 헬퍼입니다(뷰어의 한도 크기 추정이 씁니다).
 # dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "agy-quota.ps1")`
 #
@@ -512,6 +513,21 @@ function Find-ClaudeCliExecutable([string]$ClaudeExe = "claude") {
 function Invoke-ClaudeUsageCommand([string]$ClaudeExe = "claude", [int]$TimeoutSec = 15) {
     $exe = Find-ClaudeCliExecutable $ClaudeExe
     if (-not $exe) { return $null }
+    # agy 조회(Invoke-AgyUsageCommand)와 같이 창을 숨기는 공용 실행(SW_HIDE + 작업 개체)을 먼저 쓴다.
+    # 일반 ProcessStartInfo(CreateNoWindow)만으로는 claude.exe 가 띄우는 자식 때문에 콘솔 창이 잠깐 깜빡일 수 있다.
+    if (-not (Get-Command Invoke-AgyHiddenWithOutput -ErrorAction SilentlyContinue)) {
+        $spawnLib = Join-Path $PSScriptRoot "agy-spawn.ps1"
+        if (-not (Test-Path -LiteralPath $spawnLib)) { $spawnLib = Join-Path (Split-Path $PSScriptRoot -Parent) "agy-spawn.ps1" }
+        if (Test-Path -LiteralPath $spawnLib) { . $spawnLib }
+    }
+    if (Get-Command Invoke-AgyHiddenWithOutput -ErrorAction SilentlyContinue) {
+        $res = Invoke-AgyHiddenWithOutput -FilePath $exe -ArgumentList @("-p", "/usage", "--output-format", "json", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "") -TimeoutSeconds $TimeoutSec
+        if ($res -and $res.Pid -ge 0) {
+            if ($res.TimedOut) { return $null }
+            if ($res.ExitCode -eq 0 -and $res.StdOut) { return [string]$res.StdOut }
+            return $null
+        }
+    }
     $p = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo

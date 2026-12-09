@@ -511,7 +511,7 @@ $S -Poll <ID1>,<ID2>
 
 ## Agy 모델과 로그
 
-`watch-agy.ps1`이 `--model`을 직접 지정해 호출한다. 단계면 설정의 순서대로(한도 · 과부하 오류일 때만 다음 모델), 모델 이름이면 그 모델 하나만 쓴다. 결과는 `~/.samjil/delegate-agy/data/delegate.db`(SQLite, 작업별 사용량·질문·답·과정)에 자동 기록된다(모델 칸에는 실제로 쓴 모델, 시도한 모델 칸에는 시도한 순서가 들어간다). CSV 가 필요하면 `tools\export-usage-csv.ps1` 로 만든다. 이 위임 기록은 통합 대시보드(`~/.samjil/viewer/serve-viewer.ps1` / http://127.0.0.1:8787)에서 브라우저 탭으로 실시간 확인할 수 있다.
+`watch-agy.ps1`이 `--model`을 직접 지정해 호출한다. 단계면 설정의 순서대로(한도 · 과부하 오류일 때만 다음 모델), 모델 이름이면 그 모델 하나만 쓴다. 결과는 `~/.samjil/delegate-agy/data/delegate.db`(SQLite, 작업별 사용량·질문·답·과정)에 자동 기록된다(모델 칸에는 실제로 쓴 모델, 시도한 모델 칸에는 시도한 순서가 들어간다). CSV 가 필요하면 `tools\export-usage-csv.ps1` 로 만든다. 이 위임 기록은 통합 대시보드(`~/.samjil/viewer/ensure-viewer-running.ps1` / http://127.0.0.1:8787)에서 브라우저 탭으로 실시간 확인할 수 있다.
 
 ## 멀티 계정 부계정 풀 (`sub_accounts`, 선택 사항)
 

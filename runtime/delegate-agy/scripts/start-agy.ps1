@@ -343,8 +343,13 @@ if ((Test-Path -LiteralPath $amPath -PathType Leaf) -and (Test-Path -LiteralPath
             foreach ($slot in @($subCfgRes.SubAccounts.Slots)) {
                 $slLayout = Get-AgySubSlotLayout -BridgeRoot $bridgeRoot -SlotId $slot.Id
                 if (Test-Path -LiteralPath $slLayout.PauseFlag -PathType Leaf) {
-                    Remove-Item -LiteralPath $slLayout.PauseFlag -Force -ErrorAction SilentlyContinue
-                    Write-Host "[+] 부계정 일시 정지 해제($($slot.Id)): $($slLayout.PauseFlag)" -ForegroundColor Green
+                    $flagText = try { [System.IO.File]::ReadAllText($slLayout.PauseFlag) } catch { '' }
+                    if ($flagText -and $flagText.Contains('"by":"account-power"')) {
+                        Write-Host "[i] 부계정 계정별 끄기 유지($($slot.Id))"
+                    } else {
+                        Remove-Item -LiteralPath $slLayout.PauseFlag -Force -ErrorAction SilentlyContinue
+                        Write-Host "[+] 부계정 일시 정지 해제($($slot.Id)): $($slLayout.PauseFlag)" -ForegroundColor Green
+                    }
                 }
             }
         }

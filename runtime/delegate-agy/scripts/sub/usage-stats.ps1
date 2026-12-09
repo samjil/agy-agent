@@ -6,7 +6,7 @@
 # 쓰는 법:
 #   . usage-stats.ps1                      함수만 정의한다(뷰어 서버가 이렇게 부른다. agy-db.ps1 이 먼저 올라와 있어야 한다)
 #   usage-stats.ps1 -UsageCollect -UsageDbPath <delegate.db> [-UsageProjectsDir <폴더>] [-UsageRuntimeDir <런타임 폴더>]
-#                                          한 번 수집하고 끝난다(뷰어가 /api/usage-stats 요청 때 창 없는 별도 프로세스로 띄운다)
+#                                          한 번 수집하고 끝난다(뷰어가 /api/v2/stats 요청 때 창 없는 별도 프로세스로 띄운다)
 #
 # 수집 규칙:
 #   - 파일마다 지난번 위치(usage_files.offset)부터 이어 읽는다. 위치는 "그 파일의 마지막 질문이 시작한 줄"이라, 진행 중이던 질문은 다음 수집 때 다시 계산된다.
@@ -68,18 +68,21 @@ namespace AgyUsage
         public int Calls;
         public long In, Cc, Cc1h, Cr, Out;
         public Dictionary<string, long[]> ModelTokens = new Dictionary<string, long[]>();
+        public List<string> TaskIds = new List<string>();
     }
 
     public class ScanResult
     {
         public List<Question> Questions = new List<Question>();
         public long NextOffset;
+        public bool IsDelegationWatcher;
     }
 
     public class Scanner
     {
         const double MaxGapSec = 1800;
-        static readonly Regex Submitted = new Regex(@"(?m)^submitted: (claude_\d+_\d+)\s*$");
+        static readonly Regex Submitted = new Regex(@"(?m)^submitted:\s*(claude_\d+_\d+)\s*$");
+        static readonly Regex CrossSessionMsg = new Regex(@"<cross-session-message\b[^>]*>([\s\S]*?)</cross-session-message>", RegexOptions.Singleline);
         static readonly Regex Reminder = new Regex(@"<system-reminder>.*?</system-reminder>", RegexOptions.Singleline);
         static readonly Regex Pasted = new Regex(@"<pasted_content[^>]*>.*?</pasted_content[^>]*>", RegexOptions.Singleline);
         static readonly Regex CmdName = new Regex(@"<command-name>(.*?)</command-name>", RegexOptions.Singleline);
@@ -95,6 +98,8 @@ namespace AgyUsage
         static readonly Regex AgUserInfo = new Regex(@"<user_information>([\s\S]*?)</user_information>");
         static readonly Regex AgCmdWorkDir = new Regex(@"(?m)^Command Working Directory:\s*(.+)$");
         static readonly Regex AgActiveWs = new Regex(@"(?m)Active Workspaces:\s*(?:\r?\n)+\s*-\s*(.+)$");
+        static readonly Regex AgWatcherGoal = new Regex(@"^\s*\[1\.\s*Goal\]");
+        static readonly Regex AgWatcherPrompt = new Regex(@"delegate-agy[\\/]runtime[\\/]prompts[\\/]prompt_", RegexOptions.IgnoreCase);
         static readonly string[] NotQuestionPrefix = new string[] {
             "<task-notification", "<local-command-", "<command-name", "<command-message", "<system-reminder",
             "<agent-message", "<teammate-message", "This session is being continued from a previous conversation" };
@@ -251,18 +256,42 @@ namespace AgyUsage
             return sb.ToString();
         }
 
-        // 사람이 보낸 질문인가. auto: 예약 작업 · 깨우기 · /loop 로 이어진 구간이라는 표시.
+        // 사람이 보낸 질문인가. auto: 예약 작업 · 깨우기 · /loop · 다른 세션 메시지(peer)로 이어진 구간이라는 표시.
         static bool IsQuestion(Dictionary<string, object> o, string trimmed, bool hasImage, out bool auto)
         {
             auto = false;
-            string okind = S(D(V(o, "origin")), "kind");
+            Dictionary<string, object> origin = D(V(o, "origin"));
+            string okind = S(origin, "kind");
             string turnOrigin = S(o, "turnOrigin");
             if (trimmed.StartsWith("<scheduled-task", StringComparison.Ordinal)) { auto = true; return true; }
             if (V(o, "wakeupSource") != null || turnOrigin == "scheduled") { auto = true; return false; }
             if (trimmed.Contains("<command-name>/loop</command-name>")) { auto = true; }
             if (trimmed.StartsWith("[Request interrupted by user", StringComparison.Ordinal)) { return false; }
-            if (okind != null) { return okind == "human"; }
-            if (turnOrigin != null) { return !(turnOrigin == "task_notification" || turnOrigin == "peer" || turnOrigin == "host_synthetic"); }
+            if (okind != null)
+            {
+                if (okind == "human") { return true; }
+                if (okind == "peer")
+                {
+                    if (B(origin, "handback")) { return false; }
+                    auto = true;
+                    return true;
+                }
+                return false;
+            }
+            if (turnOrigin != null)
+            {
+                if (turnOrigin == "peer")
+                {
+                    if (trimmed.StartsWith("<agent-message", StringComparison.Ordinal) ||
+                        trimmed.IndexOf("[Subagent hand-back]", StringComparison.Ordinal) >= 0)
+                    {
+                        return false;
+                    }
+                    auto = true;
+                    return true;
+                }
+                return !(turnOrigin == "task_notification" || turnOrigin == "host_synthetic");
+            }
             foreach (string p in NotQuestionPrefix) { if (trimmed.StartsWith(p, StringComparison.Ordinal)) { return false; } }
             if (trimmed.Length == 0 && !hasImage) { return false; }
             return true;
@@ -357,7 +386,18 @@ namespace AgyUsage
             bool auto;
             if (IsQuestion(o, text.TrimStart(), hasImage, out auto))
             {
-                Start(ts, offset, MakePreview(text, hasImage), auto, S(o, "cwd"));
+                string previewSrc = text;
+                string originBody = S(D(V(o, "origin")), "body");
+                if (!string.IsNullOrWhiteSpace(originBody))
+                {
+                    previewSrc = originBody;
+                }
+                else
+                {
+                    Match csm = CrossSessionMsg.Match(text);
+                    if (csm.Success) { previewSrc = csm.Groups[1].Value; }
+                }
+                Start(ts, offset, MakePreview(previewSrc, hasImage), auto, S(o, "cwd"));
                 return;
             }
             if (auto) { if (cur != null) { cur.Auto = true; } else { pendingAuto = true; } }
@@ -499,6 +539,14 @@ namespace AgyUsage
                                             string rawContent = S(o, "content") ?? "";
                                             Match rm = AgUserReq.Match(rawContent);
                                             string reqText = rm.Success ? rm.Groups[1].Value : AgStripMeta.Replace(rawContent, " ");
+                                            if (sc.result.Questions.Count == 0)
+                                            {
+                                                string trimmedReq = (reqText ?? "").TrimStart();
+                                                if (AgWatcherGoal.IsMatch(trimmedReq) || AgWatcherPrompt.IsMatch(trimmedReq))
+                                                {
+                                                    sc.result.IsDelegationWatcher = true;
+                                                }
+                                            }
                                             bool hasMedia = HasAgyMedia(o, rawContent);
                                             string proj = ParseAgyProject(rawContent, defaultProject);
                                             sc.Start(ts, lineStart, MakePreview(reqText, hasMedia), false, proj);
@@ -579,6 +627,88 @@ namespace AgyUsage
             js.RecursionLimit = 512;
             DateTime firstDt = DateTime.MaxValue;
             DateTime lastDt = DateTime.MinValue;
+            bool curHadSubmitCmd = false;
+
+            Action<MemoryStream> processLine = (ln) =>
+            {
+                if (ln.Length <= 2) { return; }
+                string text = Encoding.UTF8.GetString(ln.GetBuffer(), 0, (int)ln.Length).Trim();
+                if (text.Length == 0) { return; }
+                bool maybeInteresting =
+                    text.IndexOf("PLANNER_RESPONSE", StringComparison.Ordinal) >= 0 ||
+                    text.IndexOf("USER_INPUT", StringComparison.Ordinal) >= 0 ||
+                    (curHadSubmitCmd && (text.IndexOf("GENERIC", StringComparison.Ordinal) >= 0 || text.IndexOf("SYSTEM_MESSAGE", StringComparison.Ordinal) >= 0));
+                if (!maybeInteresting) { return; }
+
+                Dictionary<string, object> o = null;
+                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
+                if (o == null) { return; }
+
+                string otype = S(o, "type");
+                string tsStr = S(o, "created_at") ?? S(o, "timestamp");
+                DateTime ts;
+                bool hasTs = DateTime.TryParse(tsStr, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts);
+
+                if (otype == "USER_INPUT")
+                {
+                    if (hasTs)
+                    {
+                        if (ts < firstDt) { firstDt = ts; }
+                        if (ts > lastDt) { lastDt = ts; }
+                    }
+                    curHadSubmitCmd = false;
+                }
+                else if (otype == "PLANNER_RESPONSE")
+                {
+                    if (hasTs)
+                    {
+                        if (ts < firstDt) { firstDt = ts; }
+                        if (ts > lastDt) { lastDt = ts; }
+                    }
+                    string model = S(o, "model") ?? "";
+                    long inp = N(o, "input_tokens");
+                    long cr = N(o, "cache_read_tokens");
+                    long outp = N(o, "output_tokens");
+                    if (inp > 0 || cr > 0 || outp > 0)
+                    {
+                        res.Calls++;
+                        res.In += inp;
+                        res.Cr += cr;
+                        res.Out += outp;
+                        AddModelTokens(res.ModelTokens, model, inp, cr, outp, 1);
+                    }
+                    IEnumerable tcs = V(o, "tool_calls") as IEnumerable;
+                    if (tcs != null)
+                    {
+                        foreach (object tcObj in tcs)
+                        {
+                            Dictionary<string, object> tc = D(tcObj);
+                            if (tc != null && S(tc, "name") == "run_command")
+                            {
+                                string cmdLine = S(D(V(tc, "args")), "CommandLine");
+                                if (cmdLine != null && cmdLine.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0)
+                                {
+                                    curHadSubmitCmd = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if ((otype == "GENERIC" || otype == "SYSTEM_MESSAGE") && curHadSubmitCmd)
+                {
+                    string content = S(o, "content") ?? "";
+                    foreach (Match sm in AgSubmitted.Matches(content.Replace("\r", "")))
+                    {
+                        string tid = sm.Groups[1].Value;
+                        if (!res.TaskIds.Contains(tid)) { res.TaskIds.Add(tid); }
+                        if (hasTs)
+                        {
+                            if (ts < firstDt) { firstDt = ts; }
+                            if (ts > lastDt) { lastDt = ts; }
+                        }
+                    }
+                }
+            };
 
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
@@ -592,42 +722,13 @@ namespace AgyUsage
                     {
                         if (buf[i] != 10) { continue; }
                         line.Write(buf, start, i - start);
-                        if (line.Length > 2)
-                        {
-                            string text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).Trim();
-                            if (text.Length > 0 && text.IndexOf("PLANNER_RESPONSE", StringComparison.Ordinal) >= 0)
-                            {
-                                Dictionary<string, object> o = null;
-                                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
-                                if (o != null && S(o, "type") == "PLANNER_RESPONSE")
-                                {
-                                    string tsStr = S(o, "created_at") ?? S(o, "timestamp");
-                                    DateTime ts;
-                                    if (DateTime.TryParse(tsStr, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts))
-                                    {
-                                        if (ts < firstDt) { firstDt = ts; }
-                                        if (ts > lastDt) { lastDt = ts; }
-                                    }
-                                    string model = S(o, "model") ?? "";
-                                    long inp = N(o, "input_tokens");
-                                    long cr = N(o, "cache_read_tokens");
-                                    long outp = N(o, "output_tokens");
-                                    if (inp > 0 || cr > 0 || outp > 0)
-                                    {
-                                        res.Calls++;
-                                        res.In += inp;
-                                        res.Cr += cr;
-                                        res.Out += outp;
-                                        AddModelTokens(res.ModelTokens, model, inp, cr, outp, 1);
-                                    }
-                                }
-                            }
-                        }
+                        processLine(line);
                         line.SetLength(0);
                         start = i + 1;
                     }
                     line.Write(buf, start, n - start);
                 }
+                processLine(line);
             }
             if (firstDt != DateTime.MaxValue) { res.FirstTs = Iso(firstDt); }
             if (lastDt != DateTime.MinValue) { res.LastTs = Iso(lastDt); }
@@ -644,6 +745,120 @@ namespace AgyUsage
             DateTime lastDt = DateTime.MinValue;
             Dictionary<string, long[]> usageMap = new Dictionary<string, long[]>();
             Dictionary<string, string> modelMap = new Dictionary<string, string>();
+            HashSet<string> submitCalls = new HashSet<string>();
+
+            Action<MemoryStream> processLine = (ln) =>
+            {
+                if (ln.Length <= 2) { return; }
+                string text = Encoding.UTF8.GetString(ln.GetBuffer(), 0, (int)ln.Length);
+                bool isAsst = text.IndexOf("\"assistant\"", StringComparison.Ordinal) >= 0 &&
+                    (text.IndexOf("\"usage\"", StringComparison.Ordinal) >= 0 || text.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0);
+                bool isUser = text.IndexOf("\"user\"", StringComparison.Ordinal) >= 0 &&
+                    (firstDt == DateTime.MaxValue || (submitCalls.Count > 0 && text.IndexOf("\"tool_result\"", StringComparison.Ordinal) >= 0));
+                if (!isAsst && !isUser) { return; }
+
+                Dictionary<string, object> o = null;
+                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
+                if (o == null) { return; }
+
+                string otype = S(o, "type");
+                if (otype == "assistant" && !B(o, "isApiErrorMessage"))
+                {
+                    Dictionary<string, object> msg = D(V(o, "message"));
+                    if (msg != null)
+                    {
+                        DateTime ts;
+                        bool hasTs = DateTime.TryParse(S(o, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts);
+                        string model = S(msg, "model");
+                        Dictionary<string, object> usage = D(V(msg, "usage"));
+                        if (!string.IsNullOrEmpty(model) && model != "<synthetic>" && usage != null)
+                        {
+                            if (hasTs)
+                            {
+                                if (ts < firstDt) { firstDt = ts; }
+                                if (ts > lastDt) { lastDt = ts; }
+                            }
+                            string id = S(msg, "id") ?? S(o, "uuid") ?? usageMap.Count.ToString();
+                            long cc = N(usage, "cache_creation_input_tokens");
+                            Dictionary<string, object> ccd = D(V(usage, "cache_creation"));
+                            long cc1h = N(ccd, "ephemeral_1h_input_tokens");
+                            if (cc == 0 && ccd != null) { cc = N(ccd, "ephemeral_5m_input_tokens") + cc1h; }
+                            long[] now = new long[] { N(usage, "input_tokens"), cc, N(usage, "cache_read_input_tokens"), N(usage, "output_tokens"), cc1h };
+                            long[] had;
+                            if (usageMap.TryGetValue(id, out had))
+                            {
+                                for (int k = 0; k < 5; k++) { if (now[k] > had[k]) { had[k] = now[k]; } }
+                            }
+                            else
+                            {
+                                usageMap[id] = now;
+                                modelMap[id] = model;
+                            }
+                        }
+                        object content = V(msg, "content");
+                        IEnumerable blocks = (content is string) ? null : content as IEnumerable;
+                        if (blocks != null)
+                        {
+                            foreach (object item in blocks)
+                            {
+                                Dictionary<string, object> b = D(item);
+                                if (b == null || S(b, "type") != "tool_use") { continue; }
+                                string name = S(b, "name");
+                                if (name == "Bash" || name == "PowerShell")
+                                {
+                                    string cmd = S(D(V(b, "input")), "command");
+                                    string tid = S(b, "id");
+                                    if (cmd != null && tid != null && cmd.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        submitCalls.Add(tid);
+                                        if (hasTs)
+                                        {
+                                            if (ts < firstDt) { firstDt = ts; }
+                                            if (ts > lastDt) { lastDt = ts; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (otype == "user")
+                {
+                    DateTime ts;
+                    bool hasTs = DateTime.TryParse(S(o, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts);
+                    if (hasTs && firstDt == DateTime.MaxValue)
+                    {
+                        firstDt = ts;
+                        if (ts > lastDt) { lastDt = ts; }
+                    }
+                    if (submitCalls.Count > 0)
+                    {
+                        Dictionary<string, object> msg = D(V(o, "message"));
+                        object content = msg != null ? V(msg, "content") : null;
+                        IEnumerable ublocks = (content is string) ? null : content as IEnumerable;
+                        if (ublocks != null)
+                        {
+                            foreach (object item in ublocks)
+                            {
+                                Dictionary<string, object> b = D(item);
+                                if (b == null || S(b, "type") != "tool_result") { continue; }
+                                string tid = S(b, "tool_use_id");
+                                if (tid == null || !submitCalls.Contains(tid)) { continue; }
+                                foreach (Match m in Submitted.Matches(FlattenText(V(b, "content")).Replace("\r", "")))
+                                {
+                                    string task = m.Groups[1].Value;
+                                    if (!res.TaskIds.Contains(task)) { res.TaskIds.Add(task); }
+                                    if (hasTs)
+                                    {
+                                        if (ts < firstDt) { firstDt = ts; }
+                                        if (ts > lastDt) { lastDt = ts; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
 
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
@@ -657,51 +872,13 @@ namespace AgyUsage
                     {
                         if (buf[i] != 10) { continue; }
                         line.Write(buf, start, i - start);
-                        if (line.Length > 2)
-                        {
-                            string text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
-                            if (text.IndexOf("\"assistant\"", StringComparison.Ordinal) >= 0 && text.IndexOf("\"usage\"", StringComparison.Ordinal) >= 0)
-                            {
-                                Dictionary<string, object> o = null;
-                                try { o = D(js.DeserializeObject(text)); } catch { o = null; }
-                                if (o != null && S(o, "type") == "assistant" && !B(o, "isApiErrorMessage"))
-                                {
-                                    Dictionary<string, object> msg = D(V(o, "message"));
-                                    string model = msg != null ? S(msg, "model") : null;
-                                    Dictionary<string, object> usage = msg != null ? D(V(msg, "usage")) : null;
-                                    if (!string.IsNullOrEmpty(model) && model != "<synthetic>" && usage != null)
-                                    {
-                                        DateTime ts;
-                                        if (DateTime.TryParse(S(o, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out ts))
-                                        {
-                                            if (ts < firstDt) { firstDt = ts; }
-                                            if (ts > lastDt) { lastDt = ts; }
-                                        }
-                                        string id = S(msg, "id") ?? S(o, "uuid") ?? usageMap.Count.ToString();
-                                        long cc = N(usage, "cache_creation_input_tokens");
-                                        Dictionary<string, object> ccd = D(V(usage, "cache_creation"));
-                                        long cc1h = N(ccd, "ephemeral_1h_input_tokens");
-                                        if (cc == 0 && ccd != null) { cc = N(ccd, "ephemeral_5m_input_tokens") + cc1h; }
-                                        long[] now = new long[] { N(usage, "input_tokens"), cc, N(usage, "cache_read_input_tokens"), N(usage, "output_tokens"), cc1h };
-                                        long[] had;
-                                        if (usageMap.TryGetValue(id, out had))
-                                        {
-                                            for (int k = 0; k < 5; k++) { if (now[k] > had[k]) { had[k] = now[k]; } }
-                                        }
-                                        else
-                                        {
-                                            usageMap[id] = now;
-                                            modelMap[id] = model;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        processLine(line);
                         line.SetLength(0);
                         start = i + 1;
                     }
                     line.Write(buf, start, n - start);
                 }
+                processLine(line);
             }
             foreach (KeyValuePair<string, long[]> kv in usageMap)
             {
@@ -724,7 +901,16 @@ namespace AgyUsage
 
         public static void MergeSubagent(Question q, SubagentScanResult sub)
         {
-            if (q == null || sub == null || sub.Calls <= 0) { return; }
+            if (q == null || sub == null) { return; }
+            if (sub.TaskIds != null && sub.TaskIds.Count > 0)
+            {
+                foreach (string tid in sub.TaskIds)
+                {
+                    if (!string.IsNullOrEmpty(tid) && !q.TaskIds.Contains(tid)) { q.TaskIds.Add(tid); }
+                }
+                q.HasTool = true;
+            }
+            if (sub.Calls <= 0) { return; }
             q.Calls += sub.Calls;
             q.In += sub.In;
             q.Cc += sub.Cc;
@@ -738,16 +924,27 @@ namespace AgyUsage
                 long cc1hVal = kv.Value.Length > 5 ? kv.Value[5] : 0;
                 AddModelTokens(q.ModelTokens, kv.Key, kv.Value[0], kv.Value[1], kv.Value[2], kv.Value[3], ccVal, cc1hVal);
             }
-            if (!string.IsNullOrEmpty(sub.LastTs) && StringComparer.Ordinal.Compare(sub.LastTs, q.EndTs) > 0)
+            if (!string.IsNullOrEmpty(sub.LastTs))
             {
-                DateTime qDt, subEndDt;
-                if (DateTime.TryParse(q.QTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out qDt) &&
-                    DateTime.TryParse(sub.LastTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out subEndDt))
+                if (string.IsNullOrEmpty(q.EndTs))
                 {
-                    double span = (subEndDt - qDt).TotalSeconds;
-                    if (span > q.DurSec && span <= 7200) { q.DurSec = (int)Math.Round(span); }
+                    q.EndTs = sub.LastTs;
                 }
-                q.EndTs = sub.LastTs;
+                else if (StringComparer.Ordinal.Compare(sub.LastTs, q.EndTs) > 0)
+                {
+                    DateTime qEndDt, subEndDt;
+                    if (DateTime.TryParse(q.EndTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out qEndDt) &&
+                        DateTime.TryParse(sub.LastTs, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out subEndDt))
+                    {
+                        double extra = (subEndDt - qEndDt).TotalSeconds;
+                        if (extra > 0)
+                        {
+                            double clamped = extra > MaxGapSec ? MaxGapSec : extra;
+                            q.DurSec += (int)Math.Round(clamped);
+                        }
+                    }
+                    q.EndTs = sub.LastTs;
+                }
             }
             q.ModelTokensJson = SerializeModelTokens(q.ModelTokens);
         }
@@ -942,7 +1139,7 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                 foreach ($sf in $subFiles) {
                     $subRes = $null
                     try { $subRes = [AgyUsage.Scanner]::ScanClaudeSubagentFile($sf.FullName) } catch { $subRes = $null }
-                    if ($null -eq $subRes -or $subRes.Calls -le 0) { continue }
+                    if ($null -eq $subRes -or ($subRes.Calls -le 0 -and $subRes.TaskIds.Count -le 0)) { continue }
                     $targetQ = $null
                     if ($subRes.FirstTs) {
                         foreach ($candQ in $res.Questions) {
@@ -996,13 +1193,80 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
             foreach ($r in $db.Query("SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''", $null)) {
                 $workerConvIds[[string]$r['session_id']] = $true
             }
+            $hasAgySessions = $false
             try {
                 foreach ($r in $db.Query("SELECT conversation_id FROM agy_sessions WHERE conversation_id IS NOT NULL AND conversation_id <> ''", $null)) {
                     $workerConvIds[[string]$r['conversation_id']] = $true
                 }
+                $hasAgySessions = $true
             } catch {}
+            if ($RuntimeDir) {
+                $runDir = Join-Path $RuntimeDir "running"
+                if (Test-Path -LiteralPath $runDir -PathType Container) {
+                    foreach ($rf in @(Get-ChildItem -LiteralPath $runDir -Filter "*.json" -File -ErrorAction SilentlyContinue)) {
+                        $fsR = $null; $srR = $null
+                        try {
+                            $fsR = New-Object System.IO.FileStream($rf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+                            $srR = New-Object System.IO.StreamReader($fsR, [System.Text.Encoding]::UTF8, $true)
+                            $rawR = $srR.ReadToEnd()
+                            if ($rawR) { $rawR = $rawR.TrimStart([char]0xFEFF) }
+                            if ($rawR -and $rawR.Trim()) {
+                                $ro = ConvertFrom-Json -InputObject $rawR -ErrorAction Stop
+                                if ($ro -and $ro.PSObject.Properties['conversation_id'] -and $ro.conversation_id) {
+                                    $rcid = ([string]$ro.conversation_id).Trim()
+                                    if ($rcid) {
+                                        $workerConvIds[$rcid] = $true
+                                        if ($rcid -notlike 'claude_*') {
+                                            [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@("agy:" + $rcid))
+                                        }
+                                    }
+                                }
+                            }
+                        } catch {} finally {
+                            if ($srR) { try { $srR.Dispose() } catch {} }
+                            if ($fsR) { try { $fsR.Dispose() } catch {} }
+                        }
+                    }
+                }
+            }
+
+            # 이미 usage_questions 에 잔존하는 워처 위임 세션 중복 행 및 과거 미추적 워처 위임 행 정리
+            $cleanupSql = if ($hasAgySessions) {
+                @"
+DELETE FROM usage_questions
+WHERE session LIKE 'agy:%'
+  AND session NOT LIKE 'agy:claude_%'
+  AND substr(session, 5) IN (
+    SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''
+    UNION
+    SELECT conversation_id FROM agy_sessions WHERE conversation_id IS NOT NULL AND conversation_id <> ''
+  )
+"@
+            } else {
+                @"
+DELETE FROM usage_questions
+WHERE session LIKE 'agy:%'
+  AND session NOT LIKE 'agy:claude_%'
+  AND substr(session, 5) IN (
+    SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''
+  )
+"@
+            }
+            [void]$db.Execute($cleanupSql, $null)
+            [void]$db.Execute(@"
+DELETE FROM usage_questions
+WHERE session LIKE 'agy:%'
+  AND session NOT LIKE 'agy:claude_%'
+  AND mode <> 'delegate'
+  AND (
+    preview LIKE '[1. Goal]%'
+    OR preview LIKE '%delegate-agy\runtime\prompts\%'
+    OR preview LIKE '%delegate-agy/runtime/prompts/%'
+  )
+"@, $null)
 
             foreach ($bDir in $brainDirsToScan) {
+                $isCliBrain = ($bDir.TrimEnd('\', '/') -match '(?i)[\\/]antigravity-cli[\\/]brain$')
                 $agProjectMap = @{}
                 $parentMap = @{}
                 $childOnlySet = @{}
@@ -1010,7 +1274,8 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                 if (Test-Path -LiteralPath $sumDb -PathType Leaf) {
                     $sdb = $null
                     try {
-                        $sdb = [AgySqlite.Db]::Open($sumDb, 2000)
+                        $openRo = [AgySqlite.Db].GetMethod("OpenReadOnly", [type[]]@([string], [int]))
+                        $sdb = if ($null -ne $openRo) { [AgySqlite.Db]::OpenReadOnly($sumDb, 2000) } else { [AgySqlite.Db]::Open($sumDb, 2000) }
                         foreach ($sr in $sdb.Query("SELECT conversation_id, workspace_uris, nesting_depth, parent_conversation_id FROM conversation_summaries", $null)) {
                             $cid = [string]$sr['conversation_id']
                             if (-not $cid) { continue }
@@ -1101,7 +1366,7 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                         foreach ($ctp in $childTps) {
                             $subRes = $null
                             try { $subRes = [AgyUsage.Scanner]::ScanAgySubagentFile($ctp) } catch { $subRes = $null }
-                            if ($null -eq $subRes -or $subRes.Calls -le 0) { continue }
+                            if ($null -eq $subRes -or ($subRes.Calls -le 0 -and $subRes.TaskIds.Count -le 0)) { continue }
                             $targetQ = $null
                             if ($subRes.FirstTs) {
                                 foreach ($candQ in $res.Questions) {
@@ -1118,6 +1383,19 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                     }
 
                     $session = "agy:" + $convId
+                    $firstPreview = if ($res.Questions.Count -gt 0) { [string]$res.Questions[0].Preview } else { "" }
+                    $hasDelegateInRes = (@($res.Questions | Where-Object { $_.TaskIds.Count -gt 0 }).Count -gt 0)
+                    if ($isCliBrain -and $res.Questions.Count -gt 0 -and -not $hasDelegateInRes -and (
+                        $res.IsDelegationWatcher -or
+                        $firstPreview -match '^\[1\.\s*Goal\]' -or
+                        $firstPreview -match '(?i)delegate-agy[\\/]runtime[\\/]prompts[\\/]prompt_'
+                    )) {
+                        Invoke-AgyDbTransaction $db {
+                            [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@($session))
+                            [void]$db.Execute("INSERT OR REPLACE INTO usage_files (path, offset, mtime) VALUES (?,?,?)", [object[]]@($tp, [long]$res.NextOffset, $stamp))
+                        } | Out-Null
+                        continue
+                    }
                     $kept = @($res.Questions | Where-Object { $_.QTs -ge $cutIso })
                     Invoke-AgyDbTransaction $db {
                         if ($offset -eq 0) { [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@($session)) }
@@ -1138,111 +1416,113 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
             }
         }
 
-        # 2) claude-meta(submit-task.ps1 이 남김): 서브에이전트가 제출해 대화 기록에서 못 찾은 위임을 세션 · 시각으로 붙이고, agy -> agy 위임 행을 만들며, @reason 사유를 넣는다
-        $metaDir = if ($RuntimeDir) { Join-Path $RuntimeDir "claude-meta" } else { "" }
-        $dbDataDir = Split-Path $DbPath -Parent
-        if ($metaDir -and (Test-Path -LiteralPath $metaDir -PathType Container)) {
-            $owner = @{}
-            $agyExisting = @{}
-            foreach ($r in $db.Query("SELECT session, q_ts, task_ids, dur_sec, agy_tokens, preview FROM usage_questions WHERE task_ids IS NOT NULL AND task_ids <> ''", $null)) {
-                $rSess = [string]$r['session']
-                $rQTs = [string]$r['q_ts']
-                if ($rSess.StartsWith('agy:')) {
-                    $agyExisting[$rSess] = @{ QTs = $rQTs; DurSec = [long]$r['dur_sec']; AgyTokens = $r['agy_tokens']; Preview = [string]$r['preview'] }
-                }
-                foreach ($tid in ([string]$r['task_ids'] -split ',')) { if ($tid) { $owner[$tid] = @{ Session = $rSess; QTs = $rQTs } } }
-            }
-            foreach ($mf in @(Get-ChildItem -LiteralPath $metaDir -Filter "claude_*.json" -File -ErrorAction SilentlyContinue)) {
-                $tid = $mf.BaseName
-                $meta = $null
-                try { $meta = [System.IO.File]::ReadAllText($mf.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { continue }
-                if (-not $meta) { continue }
-                $own = $owner[$tid]
-                $sess = ([string]$meta.session) -replace '[^A-Za-z0-9_-]', ''
-                if (-not $own -and $sess -and $tid -match '^claude_(\d{9,11})_\d+$') {
-                    $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
-                    $hit = $db.Query("SELECT q_ts, task_ids FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($sess, $subIso))
-                    if ($hit.Count -gt 0) {
-                        $ids = @(([string]$hit[0]['task_ids'] -split ',') | Where-Object { $_ }) + $tid
-                        [void]$db.Execute("UPDATE usage_questions SET mode = 'delegate', task_ids = ?, agy_tokens = NULL WHERE session = ? AND q_ts = ?", [object[]]@(($ids -join ','), $sess, [string]$hit[0]['q_ts']))
-                        $own = @{ Session = $sess; QTs = [string]$hit[0]['q_ts'] }
-                        $owner[$tid] = $own
+        # 2) claude-meta · 3) 사유 기록 · 4) agy 쪽 값 채우기를 단일 트랜잭션으로 묶어 중간 상태 노출 방지
+        Invoke-AgyDbTransaction $db {
+            $metaDir = if ($RuntimeDir) { Join-Path $RuntimeDir "claude-meta" } else { "" }
+            $dbDataDir = Split-Path $DbPath -Parent
+            if ($metaDir -and (Test-Path -LiteralPath $metaDir -PathType Container)) {
+                $owner = @{}
+                $agyExisting = @{}
+                foreach ($r in $db.Query("SELECT session, q_ts, task_ids, dur_sec, agy_tokens, preview FROM usage_questions WHERE task_ids IS NOT NULL AND task_ids <> ''", $null)) {
+                    $rSess = [string]$r['session']
+                    $rQTs = [string]$r['q_ts']
+                    if ($rSess.StartsWith('agy:')) {
+                        $agyExisting[$rSess] = @{ QTs = $rQTs; DurSec = [long]$r['dur_sec']; AgyTokens = $r['agy_tokens']; Preview = [string]$r['preview'] }
                     }
+                    foreach ($tid in ([string]$r['task_ids'] -split ',')) { if ($tid) { $owner[$tid] = @{ Session = $rSess; QTs = $rQTs } } }
                 }
-                # 비-Claude 호출자(Antigravity -> agy): 실제 agy:<src_session> 행이 있으면 거기에 붙이고, 없으면 'agy:<tid>' 질문 행을 만든다
-                $metaSrcClient = if ($meta.PSObject.Properties['src_client'] -and $meta.src_client) { ([string]$meta.src_client).Trim() } else { "" }
-                $metaSrcModel = if ($meta.PSObject.Properties['src_model'] -and $meta.src_model) { ([string]$meta.src_model).Trim() } else { "" }
-                $metaSrcSess = if ($meta.PSObject.Properties['src_session'] -and $meta.src_session) { ([string]$meta.src_session) -replace '[^A-Za-z0-9_-]', '' } else { "" }
-                if (-not $own -and -not $sess -and $metaSrcSess -and $tid -match '^claude_(\d{9,11})_\d+$') {
-                    $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
-                    $agRealSess = "agy:" + $metaSrcSess
-                    $hit = $db.Query("SELECT q_ts, task_ids, project FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($agRealSess, $subIso))
-                    if ($hit.Count -gt 0) {
-                        $ids = @(([string]$hit[0]['task_ids'] -split ',') | Where-Object { $_ })
-                        if ($ids -notcontains $tid) { $ids = @($ids) + $tid }
-                        $hitProj = if ($null -ne $hit[0]['project'] -and -not ($hit[0]['project'] -is [System.DBNull])) { [string]$hit[0]['project'] } else { "" }
-                        $fillProj = ""
-                        if (-not $hitProj) {
-                            $tMeta = Get-AgyUsageTaskMetaInfo $tid $dbDataDir $RuntimeDir $db
-                            if ($tMeta.Project) { $fillProj = [string]$tMeta.Project }
+                foreach ($mf in @(Get-ChildItem -LiteralPath $metaDir -Filter "claude_*.json" -File -ErrorAction SilentlyContinue)) {
+                    $tid = $mf.BaseName
+                    $meta = $null
+                    try { $meta = [System.IO.File]::ReadAllText($mf.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { continue }
+                    if (-not $meta) { continue }
+                    $own = $owner[$tid]
+                    $sess = ([string]$meta.session) -replace '[^A-Za-z0-9_-]', ''
+                    if (-not $own -and $sess -and $tid -match '^claude_(\d{9,11})_\d+$') {
+                        $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
+                        $hit = $db.Query("SELECT q_ts, task_ids FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($sess, $subIso))
+                        if ($hit.Count -gt 0) {
+                            $ids = @(([string]$hit[0]['task_ids'] -split ',') | Where-Object { $_ }) + $tid
+                            [void]$db.Execute("UPDATE usage_questions SET mode = 'delegate', task_ids = ?, agy_tokens = NULL WHERE session = ? AND q_ts = ?", [object[]]@(($ids -join ','), $sess, [string]$hit[0]['q_ts']))
+                            $own = @{ Session = $sess; QTs = [string]$hit[0]['q_ts'] }
+                            $owner[$tid] = $own
                         }
-                        [void]$db.Execute("UPDATE usage_questions SET mode = 'delegate', task_ids = ?, agy_tokens = NULL, project = CASE WHEN project IS NULL OR project = '' THEN ? ELSE project END WHERE session = ? AND q_ts = ?",
-                            [object[]]@(($ids -join ','), $fillProj, $agRealSess, [string]$hit[0]['q_ts']))
-                        $own = @{ Session = $agRealSess; QTs = [string]$hit[0]['q_ts'] }
-                        $owner[$tid] = $own
-                        [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@("agy:" + $tid))
-                        $agyExisting.Remove("agy:" + $tid)
                     }
-                }
-                if ((-not $own -or $own.Session -eq ("agy:" + $tid)) -and -not $sess -and ($metaSrcClient -or $metaSrcModel)) {
-                    $agySessKey = "agy:" + $tid
-                    $agEx = $agyExisting[$agySessKey]
-                    $needWrite = (-not $agEx) -or ($null -eq $agEx.AgyTokens) -or ($agEx.DurSec -le 0) -or ($agEx.Preview -like '@*')
-                    if ($needWrite) {
-                        $tMeta = Get-AgyUsageTaskMetaInfo $tid $dbDataDir $RuntimeDir $db
-                        $agQTs = if ($tMeta.QTs) { $tMeta.QTs } else { ConvertTo-AgyUsageIso $mf.CreationTimeUtc }
-                        if ($agQTs -ge $cutIso) {
-                            $agEndTs = if ($tMeta.EndTs) { $tMeta.EndTs } else { $agQTs }
-                            if (-not $agEx) {
-                                [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cc1h_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,'delegate',?,'',?,0,0,0,0,0,0,?,?,0,?,NULL,NULL)",
-                                    [object[]]@($agySessKey, $agQTs, [string]$tMeta.Project, $metaSrcModel, [long]$tMeta.DurSec, $tid, [string]$tMeta.Preview, $agEndTs))
-                                $own = @{ Session = $agySessKey; QTs = $agQTs }
-                                $owner[$tid] = $own
-                                $agyExisting[$agySessKey] = @{ QTs = $agQTs; DurSec = [long]$tMeta.DurSec; AgyTokens = $null }
-                            } elseif ($tMeta.DurSec -gt 0 -or $tMeta.EndTs -ne $agEx.QTs -or $tMeta.Project -or $tMeta.Preview) {
-                                [void]$db.Execute("UPDATE usage_questions SET dur_sec = CASE WHEN ? > 0 THEN ? ELSE dur_sec END, end_ts = CASE WHEN ? <> '' THEN ? ELSE end_ts END, project = CASE WHEN project IS NULL OR project = '' THEN ? ELSE project END, preview = CASE WHEN ? <> '' AND (preview IS NULL OR preview = '' OR preview LIKE '@%') THEN ? ELSE preview END, claude_model = CASE WHEN claude_model IS NULL OR claude_model = '' THEN ? ELSE claude_model END WHERE session = ? AND q_ts = ?",
-                                    [object[]]@([long]$tMeta.DurSec, [long]$tMeta.DurSec, $agEndTs, $agEndTs, [string]$tMeta.Project, [string]$tMeta.Preview, [string]$tMeta.Preview, $metaSrcModel, $agySessKey, $agEx.QTs))
-                                $own = @{ Session = $agySessKey; QTs = $agEx.QTs }
+                    # 비-Claude 호출자(Antigravity -> agy): 실제 agy:<src_session> 행이 있으면 거기에 붙이고, 없으면 'agy:<tid>' 질문 행을 만든다
+                    $metaSrcClient = if ($meta.PSObject.Properties['src_client'] -and $meta.src_client) { ([string]$meta.src_client).Trim() } else { "" }
+                    $metaSrcModel = if ($meta.PSObject.Properties['src_model'] -and $meta.src_model) { ([string]$meta.src_model).Trim() } else { "" }
+                    $metaSrcSess = if ($meta.PSObject.Properties['src_session'] -and $meta.src_session) { ([string]$meta.src_session) -replace '[^A-Za-z0-9_-]', '' } else { "" }
+                    if (-not $own -and -not $sess -and $metaSrcSess -and $tid -match '^claude_(\d{9,11})_\d+$') {
+                        $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
+                        $agRealSess = "agy:" + $metaSrcSess
+                        $hit = $db.Query("SELECT q_ts, task_ids, project FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($agRealSess, $subIso))
+                        if ($hit.Count -gt 0) {
+                            $ids = @(([string]$hit[0]['task_ids'] -split ',') | Where-Object { $_ })
+                            if ($ids -notcontains $tid) { $ids = @($ids) + $tid }
+                            $hitProj = if ($null -ne $hit[0]['project'] -and -not ($hit[0]['project'] -is [System.DBNull])) { [string]$hit[0]['project'] } else { "" }
+                            $fillProj = ""
+                            if (-not $hitProj) {
+                                $tMeta = Get-AgyUsageTaskMetaInfo $tid $dbDataDir $RuntimeDir $db
+                                if ($tMeta.Project) { $fillProj = [string]$tMeta.Project }
                             }
+                            [void]$db.Execute("UPDATE usage_questions SET mode = 'delegate', task_ids = ?, agy_tokens = NULL, project = CASE WHEN project IS NULL OR project = '' THEN ? ELSE project END WHERE session = ? AND q_ts = ?",
+                                [object[]]@(($ids -join ','), $fillProj, $agRealSess, [string]$hit[0]['q_ts']))
+                            $own = @{ Session = $agRealSess; QTs = [string]$hit[0]['q_ts'] }
+                            $owner[$tid] = $own
+                            [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@("agy:" + $tid))
+                            $agyExisting.Remove("agy:" + $tid)
                         }
-                    } elseif (-not $own) {
-                        $own = @{ Session = $agySessKey; QTs = $agEx.QTs }
+                    }
+                    if ((-not $own -or $own.Session -eq ("agy:" + $tid)) -and -not $sess -and ($metaSrcClient -or $metaSrcModel)) {
+                        $agySessKey = "agy:" + $tid
+                        $agEx = $agyExisting[$agySessKey]
+                        $needWrite = (-not $agEx) -or ($null -eq $agEx.AgyTokens) -or ($agEx.DurSec -le 0) -or ($agEx.Preview -like '@*')
+                        if ($needWrite) {
+                            $tMeta = Get-AgyUsageTaskMetaInfo $tid $dbDataDir $RuntimeDir $db
+                            $agQTs = if ($tMeta.QTs) { $tMeta.QTs } else { ConvertTo-AgyUsageIso $mf.CreationTimeUtc }
+                            if ($agQTs -ge $cutIso) {
+                                $agEndTs = if ($tMeta.EndTs) { $tMeta.EndTs } else { $agQTs }
+                                if (-not $agEx) {
+                                    [void]$db.Execute("INSERT OR REPLACE INTO usage_questions (session, q_ts, project, mode, claude_model, claude_effort, dur_sec, calls, in_tokens, cc_tokens, cc1h_tokens, cr_tokens, out_tokens, task_ids, preview, auto, end_ts, ctx_tokens, ctx_model) VALUES (?,?,?,'delegate',?,'',?,0,0,0,0,0,0,?,?,0,?,NULL,NULL)",
+                                        [object[]]@($agySessKey, $agQTs, [string]$tMeta.Project, $metaSrcModel, [long]$tMeta.DurSec, $tid, [string]$tMeta.Preview, $agEndTs))
+                                    $own = @{ Session = $agySessKey; QTs = $agQTs }
+                                    $owner[$tid] = $own
+                                    $agyExisting[$agySessKey] = @{ QTs = $agQTs; DurSec = [long]$tMeta.DurSec; AgyTokens = $null }
+                                } elseif ($tMeta.DurSec -gt 0 -or $tMeta.EndTs -ne $agEx.QTs -or $tMeta.Project -or $tMeta.Preview) {
+                                    [void]$db.Execute("UPDATE usage_questions SET dur_sec = CASE WHEN ? > 0 THEN ? ELSE dur_sec END, end_ts = CASE WHEN ? <> '' THEN ? ELSE end_ts END, project = CASE WHEN project IS NULL OR project = '' THEN ? ELSE project END, preview = CASE WHEN ? <> '' AND (preview IS NULL OR preview = '' OR preview LIKE '@%') THEN ? ELSE preview END, claude_model = CASE WHEN claude_model IS NULL OR claude_model = '' THEN ? ELSE claude_model END WHERE session = ? AND q_ts = ?",
+                                        [object[]]@([long]$tMeta.DurSec, [long]$tMeta.DurSec, $agEndTs, $agEndTs, [string]$tMeta.Project, [string]$tMeta.Preview, [string]$tMeta.Preview, $metaSrcModel, $agySessKey, $agEx.QTs))
+                                    $own = @{ Session = $agySessKey; QTs = $agEx.QTs }
+                                }
+                            }
+                        } elseif (-not $own) {
+                            $own = @{ Session = $agySessKey; QTs = $agEx.QTs }
+                        }
+                    }
+                    $reason = (([string]$meta.reason) -replace '\s+', ' ').Trim()
+                    if ($own -and $reason) {
+                        if ($reason.Length -gt 200) { $reason = $reason.Substring(0, 200) }
+                        [void]$db.Execute("UPDATE usage_questions SET reason = ? WHERE session = ? AND q_ts = ? AND (reason IS NULL OR reason <> ?)", [object[]]@($reason, $own.Session, $own.QTs, $reason))
+                    }
+                    # 서브에이전트가 보낸 위임이면 서브에이전트 모델 · 노력 단계도 붙인다(한 질문에 여럿이면 먼저 기록된 값을 유지)
+                    $agentModel = ([string]$meta.agent_model).Trim()
+                    if ($own -and $agentModel) {
+                        $agentEffort = ([string]$meta.agent_effort).Trim().ToLowerInvariant()
+                        [void]$db.Execute("UPDATE usage_questions SET agent_model = ?, agent_effort = ? WHERE session = ? AND q_ts = ? AND (agent_model IS NULL OR agent_model = '')", [object[]]@($agentModel, $agentEffort, $own.Session, $own.QTs))
                     }
                 }
-                $reason = (([string]$meta.reason) -replace '\s+', ' ').Trim()
-                if ($own -and $reason) {
-                    if ($reason.Length -gt 200) { $reason = $reason.Substring(0, 200) }
-                    [void]$db.Execute("UPDATE usage_questions SET reason = ? WHERE session = ? AND q_ts = ? AND (reason IS NULL OR reason <> ?)", [object[]]@($reason, $own.Session, $own.QTs, $reason))
-                }
-                # 서브에이전트가 보낸 위임이면 서브에이전트 모델 · 노력 단계도 붙인다(한 질문에 여럿이면 먼저 기록된 값을 유지)
-                $agentModel = ([string]$meta.agent_model).Trim()
-                if ($own -and $agentModel) {
-                    $agentEffort = ([string]$meta.agent_effort).Trim().ToLowerInvariant()
-                    [void]$db.Execute("UPDATE usage_questions SET agent_model = ?, agent_effort = ? WHERE session = ? AND q_ts = ? AND (agent_model IS NULL OR agent_model = '')", [object[]]@($agentModel, $agentEffort, $own.Session, $own.QTs))
-                }
             }
-        }
 
-        # 3) 사유 기록(note-choice.ps1): 같은 세션에서 "질문 시작 <= 기록 시각 < 다음 질문 시작" 인 질문에 첫 기록을 붙인다
-        [void]$db.Execute("UPDATE usage_questions SET reason = (SELECT n.reason FROM usage_notes n WHERE n.session = usage_questions.session AND n.noted_at >= usage_questions.q_ts AND n.noted_at < COALESCE((SELECT MIN(q2.q_ts) FROM usage_questions q2 WHERE q2.session = usage_questions.session AND q2.q_ts > usage_questions.q_ts), '9999') ORDER BY n.noted_at, n.id LIMIT 1) WHERE reason IS NULL AND session IN (SELECT DISTINCT session FROM usage_notes)", $null)
+            # 3) 사유 기록(note-choice.ps1): 같은 세션에서 "질문 시작 <= 기록 시각 < 다음 질문 시작" 인 질문에 첫 기록을 붙인다
+            [void]$db.Execute("UPDATE usage_questions SET reason = (SELECT n.reason FROM usage_notes n WHERE n.session = usage_questions.session AND n.noted_at >= usage_questions.q_ts AND n.noted_at < COALESCE((SELECT MIN(q2.q_ts) FROM usage_questions q2 WHERE q2.session = usage_questions.session AND q2.q_ts > usage_questions.q_ts), '9999') ORDER BY n.noted_at, n.id LIMIT 1) WHERE reason IS NULL AND session IN (SELECT DISTINCT session FROM usage_notes)", $null)
 
-        # 4) 위임 행의 agy 쪽 값: 작업이 모두 끝난 행만 채운다
-        foreach ($r in @($db.Query("SELECT session, q_ts, task_ids FROM usage_questions WHERE mode = 'delegate' AND agy_tokens IS NULL", $null))) {
-            $sum = Get-AgyUsageTaskSummary $db @(([string]$r['task_ids'] -split ',') | Where-Object { $_ })
-            if ($null -eq $sum) { continue }
-            [void]$db.Execute("UPDATE usage_questions SET agy_models = ?, agy_tokens = ?, agy_sec = ?, task_ok = ?, task_fail = ?, task_cancel = ? WHERE session = ? AND q_ts = ?",
-                [object[]]@([string]$sum.Models, [long]$sum.Tokens, [long]$sum.Sec, [long]$sum.Ok, [long]$sum.Fail, [long]$sum.Cancel, [string]$r['session'], [string]$r['q_ts']))
-        }
+            # 4) 위임 행의 agy 쪽 값: 작업이 모두 끝난 행만 채운다
+            foreach ($r in @($db.Query("SELECT session, q_ts, task_ids FROM usage_questions WHERE mode = 'delegate' AND agy_tokens IS NULL", $null))) {
+                $sum = Get-AgyUsageTaskSummary $db @(([string]$r['task_ids'] -split ',') | Where-Object { $_ })
+                if ($null -eq $sum) { continue }
+                [void]$db.Execute("UPDATE usage_questions SET agy_models = ?, agy_tokens = ?, agy_sec = ?, task_ok = ?, task_fail = ?, task_cancel = ? WHERE session = ? AND q_ts = ?",
+                    [object[]]@([string]$sum.Models, [long]$sum.Tokens, [long]$sum.Sec, [long]$sum.Ok, [long]$sum.Fail, [long]$sum.Cancel, [string]$r['session'], [string]$r['q_ts']))
+            }
+        } | Out-Null
 
         # 4.5) 끝난 위임 중 task_models 가 비어 있고 대화 기록이 아직 남아 있는 건을 한 번씩 채운다(멱등)
         try { [void](Invoke-AgyTaskModelsBackfillWithDb $db) } catch {}
@@ -1377,7 +1657,7 @@ function Invoke-AgyTaskModelsBackfill([string]$DbPath, [string]$AgyHome = "") {
     }
 }
 
-# /api/usage-stats 의 본문(JSON 글자). 기간은 UTC 기록 시각끼리 비교하고, 일별 묶음만 이 PC 의 현지 날짜로 한다.
+# /api/v2/stats 의 본문(JSON 글자). 기간은 UTC 기록 시각끼리 비교하고, 일별 묶음만 이 PC 의 현지 날짜로 한다.
 # 모델 컨텍스트 창 크기: models.json 의 context_window({claude: {키: 토큰|null}, agy: {...}}) 를 models.local.json 이 키 단위로 덮어쓴다.
 # 반환: @{ claude = @{키 = 토큰}; agy = @{키 = 토큰} } (null · 잘못된 값은 "모름" 이라 넣지 않는다)
 function Get-AgyContextWindowConfig {
@@ -1438,8 +1718,8 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
 
     if (-not (Get-Command Get-LimitsEstimateAtTime -ErrorAction SilentlyContinue)) {
         $leCands = @(
-            (Join-Path (Split-Path (Split-Path (Split-Path $script:AgyUsageScriptDir -Parent) -Parent) -Parent) "viewer\limits-estimate.ps1"),
-            (Join-Path $env:USERPROFILE ".samjil\viewer\limits-estimate.ps1")
+            (Join-Path $script:AgyUsageScriptDir "limits-estimate.ps1"),
+            (Join-Path $env:USERPROFILE ".samjil\delegate-agy\scripts\sub\limits-estimate.ps1")
         )
         foreach ($lc in $leCands) {
             if ($lc -and (Test-Path -LiteralPath $lc -PathType Leaf)) {
@@ -1467,7 +1747,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             for ($i = 0; $i -lt $allIds.Count; $i += 500) {
                 $chunk = @($allIds[$i..([math]::Min($i + 499, $allIds.Count - 1))])
                 $marks = (@($chunk | ForEach-Object { '?' }) -join ',')
-                foreach ($t in $db.Query("SELECT task_id, model, status, elapsed_sec, tried_models, input_tokens, output_tokens, total_tokens, timestamp, context_tokens, account, fallback_from FROM tasks WHERE task_id IN ($marks)", [object[]]$chunk)) {
+                foreach ($t in $db.Query("SELECT task_id, model, status, elapsed_sec, tried_models, input_tokens, output_tokens, total_tokens, timestamp, context_tokens, context_size, account, fallback_from FROM tasks WHERE task_id IN ($marks)", [object[]]$chunk)) {
                     $taskInfo[[string]$t['task_id']] = $t
                 }
             }
@@ -1765,19 +2045,32 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                     if ($null -ne $cuo.PSObject.Properties['main'] -and $null -ne $cuo.main) { [void]$tkMainList.Add($cuo.main) }
                     if ($null -ne $cuo.PSObject.Properties['sub'] -and $null -ne $cuo.sub) { [void]$tkSubList.Add($cuo.sub) }
                 }
+                $usedUqFallback = $false
                 $tkMain = if ($tkMainList.Count -eq 1) {
                     & $sumU $tkMainList
                 } elseif ($tkMainList.Count -gt 1) {
                     if (($qIn + $qCc + $qCr + $qOut) -gt 0) {
+                        $usedUqFallback = $true
                         [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_write_1h = [int64]$qCc1h; cache_read = [int64]$qCr; output = [int64]$qOut }
                     } else {
                         & $sumU @($tkMainList[0])
                     }
                 } else {
+                    $usedUqFallback = $true
                     [ordered]@{ total = [int64]($qIn + $qCc + $qOut); calls = [int64]$r['calls']; input = [int64]$qIn; cache_write = [int64]$qCc; cache_write_1h = [int64]$qCc1h; cache_read = [int64]$qCr; output = [int64]$qOut }
                 }
                 $tkSub = if ($tkSubList.Count -gt 0) { & $sumU $tkSubList } else { $null }
                 $tkHasSub = ($null -ne $tkSub -and ($tkSub.total -gt 0 -or $tkSub.calls -gt 0))
+                $hasModelTokensCol = ($r.ContainsKey('model_tokens') -and $null -ne $r['model_tokens'] -and -not ($r['model_tokens'] -is [System.DBNull]) -and -not [string]::IsNullOrWhiteSpace([string]$r['model_tokens']))
+                if ($usedUqFallback -and $hasModelTokensCol -and $tkHasSub) {
+                    $tkMain['calls'] = [Math]::Max([int64]0, [int64]($tkMain['calls'] - $tkSub['calls']))
+                    $tkMain['input'] = [Math]::Max([int64]0, [int64]($tkMain['input'] - $tkSub['input']))
+                    $tkMain['cache_write'] = [Math]::Max([int64]0, [int64]($tkMain['cache_write'] - $tkSub['cache_write']))
+                    $tkMain['cache_write_1h'] = [Math]::Max([int64]0, [int64]($tkMain['cache_write_1h'] - $tkSub['cache_write_1h']))
+                    $tkMain['cache_read'] = [Math]::Max([int64]0, [int64]($tkMain['cache_read'] - $tkSub['cache_read']))
+                    $tkMain['output'] = [Math]::Max([int64]0, [int64]($tkMain['output'] - $tkSub['output']))
+                    $tkMain['total'] = [int64]($tkMain['input'] + $tkMain['cache_write'] + $tkMain['output'])
+                }
                 # 컨텍스트: 본 세션은 수집기가 질문마다 저장한 값, 서브는 위임별 Claude 토큰 JSON 의 가장 큰 호출
                 $mkCtx = { param([int64]$Tok, [string]$Model, $WinMap)
                     if ($Tok -le 0) { return $null }
@@ -1892,22 +2185,36 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                     }
                 }
                 # 컨텍스트 = 이 질문의 위임들 가운데 가장 컸던 값(없으면 null)
-                $tkAgyCtx = $null; $tkAgyCtxModel = ""
+                $tkAgyCtx = $null; $tkAgyCtxModel = ""; $tkAgyCtxSize = $null
                 foreach ($tid in $rowTaskIds) {
                     $ti = $taskInfo[$tid]; if (-not $ti) { continue }
                     $cv = $ti['context_tokens']
                     if ($null -ne $cv -and -not ($cv -is [System.DBNull])) {
                         $cl = [int64]0
-                        if ([int64]::TryParse([string]$cv, [ref]$cl) -and $cl -gt 0 -and ($null -eq $tkAgyCtx -or $cl -gt $tkAgyCtx)) { $tkAgyCtx = $cl; $tkAgyCtxModel = [string]$ti['model'] }
+                        if ([int64]::TryParse([string]$cv, [ref]$cl) -and $cl -gt 0 -and ($null -eq $tkAgyCtx -or $cl -gt $tkAgyCtx)) {
+                            $tkAgyCtx = $cl
+                            $tkAgyCtxModel = [string]$ti['model']
+                            $tkAgyCtxSize = $null
+                            $csv = if ($ti.ContainsKey('context_size')) { $ti['context_size'] } else { $null }
+                            if ($null -ne $csv -and -not ($csv -is [System.DBNull])) {
+                                $csl = [int64]0
+                                if ([int64]::TryParse([string]$csv, [ref]$csl) -and $csl -gt 0) { $tkAgyCtxSize = $csl }
+                            }
+                        }
                     }
                 }
                 if ($isAgyCaller -and $qCallerTok -gt 0) {
                     $tkAgyIn += $qIn; $tkAgyCache += $qCr; $tkAgyOut += $qOut
                 }
+                $tkAgyCtxWindow = if ($null -ne $tkAgyCtx) {
+                    if ($null -ne $tkAgyCtxSize -and $tkAgyCtxSize -gt 0) { $tkAgyCtxSize } else { Resolve-AgyContextWindow $ctxWinCfg.agy $tkAgyCtxModel }
+                } else {
+                    $null
+                }
                 $tkAgy = [ordered]@{
                     total = [int64]($tkAgyIn + $tkAgyOut); input = $tkAgyIn; cache = $tkAgyCache; output = $tkAgyOut; thinking = $tkAgyThink
                     context = $tkAgyCtx; context_model = $(if ($null -ne $tkAgyCtx) { $tkAgyCtxModel } else { $null })
-                    context_window = $(if ($null -ne $tkAgyCtx) { Resolve-AgyContextWindow $ctxWinCfg.agy $tkAgyCtxModel } else { $null })
+                    context_window = $tkAgyCtxWindow
                     models = [object[]]$tkAgyModels
                 }
                 if ($isAgyCaller -and $qCallerTok -gt 0) {

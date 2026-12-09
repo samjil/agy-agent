@@ -16,6 +16,12 @@
 #
 # 형식 이름의 V2: Add-Type 형식은 한 세션에서 다시 정의할 수 없어, 같은 세션에 예전 정의가 먼저 로드돼 있으면 새 멤버가 없습니다.
 # C# 정의를 바꾸면 이름 끝의 버전(V2)을 올리고, 확인도 실제로 쓰는 형식 이름으로 합니다.
+#
+# 자동 업데이트 끔: 이 헬퍼를 불러오는 프로세스(워처 · 한도 작업자 등)가 띄우는 agy 는 자동 업데이트를 하지 않습니다.
+# agy 는 마지막 확인 뒤 15분이 지나면 실행될 때마다 `agy --bg-updater` 를 따로 띄우고, 그 프로세스가 부르는
+# `agy --version` 이 SW_HIDE 와 상관없이 새 콘솔 창(Windows Terminal)을 잠깐 띄웁니다. 값은 "true" 여야 합니다("1" 은 무시, agy 1.5.23 확인).
+# 업데이트는 주 워처가 일이 없을 때 숨김 `agy update` 로 대신 합니다(watch-agy.ps1 Invoke-AgyCliUpdateIfDue).
+$env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"
 
 function Format-AgyCmdArg([string]$Arg) {
     if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }

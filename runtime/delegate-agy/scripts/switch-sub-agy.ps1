@@ -176,16 +176,31 @@ function Invoke-SubAccountSwitch {
         }
     }
 
-    New-Item -ItemType Directory -Force -Path (Split-Path $layout.RefreshSignal -Parent) | Out-Null
-    [System.IO.File]::WriteAllText($layout.RefreshSignal, ([datetime]::UtcNow.ToString("o") + "`r`n"), $utf8NoBom)
+    # 쿨다운을 먼저 초기화해 sub-state.json 의 updated_at 보다 refresh/quota-refresh 신호 시각이 항상 최신이 되게 한다.
     [void](Clear-AgySubSlotCooldown -BridgeRoot $bridgeRoot -SlotId $slotObj.Id)
+    New-Item -ItemType Directory -Force -Path (Split-Path $layout.RefreshSignal -Parent) | Out-Null
+    $signalStamp = ([datetime]::UtcNow.ToString("o") + "`r`n")
+    [System.IO.File]::WriteAllText($layout.RefreshSignal, $signalStamp, $utf8NoBom)
+    [System.IO.File]::WriteAllText($layout.QuotaRefreshSignal, $signalStamp, $utf8NoBom)
 
-    Write-Host ("[+] 부계정 [{0}] ({1}) 갱신 완료: refresh.signal 기록 및 쿨다운 초기화" -f $slotObj.Id, $slotObj.WindowsUser) -ForegroundColor Green
+    # 감시 래퍼(예약 작업) 자체가 꺼져 있는 경우에만 best-effort 로 깨운다(테스트용 -BridgeDir/-InteractiveRunner 에서는 건드리지 않음).
+    $taskWoken = $false
+    if ([string]::IsNullOrWhiteSpace($BridgeDir) -and $null -eq $InteractiveRunner -and (Get-Command Start-AgySubWatcherTask -ErrorAction SilentlyContinue)) {
+        $slotAlive = $false
+        try { $slotAlive = [bool](Test-AgySubSlotAlive $layout ([datetime]::UtcNow)) } catch { $slotAlive = $false }
+        if (-not $slotAlive) {
+            try { $taskWoken = [bool](Start-AgySubWatcherTask $slotObj.Id) } catch { $taskWoken = $false }
+        }
+    }
+
+    Write-Host ("[+] 부계정 [{0}] ({1}) 갱신 완료: refresh.signal / quota-refresh.signal 기록 및 쿨다운 초기화" -f $slotObj.Id, $slotObj.WindowsUser) -ForegroundColor Green
     return [pscustomobject]@{
-        SlotId          = $slotObj.Id
-        WindowsUser     = $slotObj.WindowsUser
-        RefreshSignal   = $layout.RefreshSignal
-        CooldownCleared = $true
+        SlotId             = $slotObj.Id
+        WindowsUser        = $slotObj.WindowsUser
+        RefreshSignal      = $layout.RefreshSignal
+        QuotaRefreshSignal = $layout.QuotaRefreshSignal
+        CooldownCleared    = $true
+        WatcherTaskWoken   = $taskWoken
     }
 }
 

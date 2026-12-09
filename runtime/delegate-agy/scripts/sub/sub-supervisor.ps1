@@ -47,6 +47,7 @@ if (-not (Test-Path -LiteralPath $WatcherPath -PathType Leaf)) {
 
 $stopFlag = Join-Path $layout.StatusDir "stop.flag"
 $waitSleepMs = [Math]::Max(500, [Math]::Min(2000, $PollSeconds * 1000))
+$idlePollMs = $waitSleepMs
 
 function ConvertTo-SupervisorArg([string]$Arg) {
     if ($null -eq $Arg) { return '""' }
@@ -54,14 +55,62 @@ function ConvertTo-SupervisorArg([string]$Arg) {
     return ('"' + ($Arg -replace '(\\*)"', '$1$1\"') + '"')
 }
 
+$script:LastLaunchUtc = [datetime]::MinValue
+$script:LastSupHbUtc = [datetime]::MinValue
+function Write-SupervisorHeartbeat {
+    $now = [datetime]::UtcNow
+    if (($now - $script:LastSupHbUtc).TotalSeconds -lt 10) { return }
+    $script:LastSupHbUtc = $now
+    try { [System.IO.File]::WriteAllText($layout.SupervisorHeartbeatFile, $now.ToString("o")) } catch {}
+}
+function Write-SupervisorLog([string]$Text) {
+    try {
+        $lp = Join-Path $layout.StatusDir "sub-supervisor.log"
+        if ((Test-Path -LiteralPath $lp -PathType Leaf) -and (Get-Item -LiteralPath $lp).Length -gt 204800) { Remove-Item -LiteralPath $lp -Force -ErrorAction SilentlyContinue }
+        [System.IO.File]::AppendAllText($lp, ("[{0}] {1}`r`n" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Text), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+}
+
+Write-SupervisorHeartbeat
+$script:InitialAuthWaitChecked = $false
+
 while ($true) {
     if (Test-Path -LiteralPath $stopFlag) { break }
 
     while (Test-Path -LiteralPath $layout.PauseFlag) {
         if (Test-Path -LiteralPath $stopFlag) { break }
+        Write-SupervisorHeartbeat
         Start-Sleep -Milliseconds $waitSleepMs
     }
     if (Test-Path -LiteralPath $stopFlag) { break }
+
+    if (-not $script:InitialAuthWaitChecked) {
+        $script:InitialAuthWaitChecked = $true
+        $initState = Read-BridgeJson $layout.StateFile
+        $initAuthReq = ($null -ne $initState -and [bool](Get-AgySubObjProp $initState "auth_required" $false))
+        if ($initAuthReq) {
+            $initWake = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
+            if (-not $initWake) {
+                if (([string](Get-AgySubObjProp $initState "watcher_state" "")) -ne "idle_stopped") {
+                    try { [void](Set-AgySubSlotWatcherState $bridgeRoot $layout.SlotId "idle_stopped") } catch {}
+                }
+                Write-SupervisorLog "기동 시 로그아웃 상태(auth_required=true) 확인 -> 워처 미기동 대기 진입"
+                $wakeReason = ""
+                while ($true) {
+                    if (Test-Path -LiteralPath $stopFlag) { break }
+                    Write-SupervisorHeartbeat
+                    if (-not (Test-Path -LiteralPath $layout.PauseFlag)) {
+                        $wakeReason = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
+                        if ($wakeReason) { break }
+                    }
+                    Start-Sleep -Milliseconds $idlePollMs
+                }
+                if (Test-Path -LiteralPath $stopFlag) { break }
+                if ($wakeReason -eq "restart") { try { Remove-Item -LiteralPath $layout.RestartSignal -Force -ErrorAction Stop } catch {} }
+                Write-SupervisorLog "깨움: $wakeReason"
+            }
+        }
+    }
 
     $childArgs = @(
         "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -80,8 +129,10 @@ while ($true) {
     $proc = $null
     $exitCode = 0
     try {
+        $script:LastLaunchUtc = [datetime]::UtcNow
         $proc = [System.Diagnostics.Process]::Start($psi)
         while (-not $proc.WaitForExit(1000)) {
+            Write-SupervisorHeartbeat
             if (Test-Path -LiteralPath $stopFlag) {
                 try { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null } catch {}
                 try { $null = $proc.WaitForExit(3000) } catch {}
@@ -98,6 +149,23 @@ while ($true) {
     if ($exitCode -eq 42) {
         # restart.signal 정상 재시작 요청: 바로 새 워처를 띄운다
         Start-Sleep -Milliseconds 200
+        continue
+    }
+    if ($exitCode -eq 43) {
+        # 유휴 종료: 일이 생기면(inbox · 신호) 다시 띄운다. 종료 직후 바로 한 번 확인하므로 종료 중에 도착한 작업을 놓치지 않는다.
+        $wakeReason = ""
+        while ($true) {
+            if (Test-Path -LiteralPath $stopFlag) { break }
+            Write-SupervisorHeartbeat
+            if (-not (Test-Path -LiteralPath $layout.PauseFlag)) {
+                $wakeReason = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
+                if ($wakeReason) { break }
+            }
+            Start-Sleep -Milliseconds $idlePollMs
+        }
+        if (Test-Path -LiteralPath $stopFlag) { break }
+        if ($wakeReason -eq "restart") { try { Remove-Item -LiteralPath $layout.RestartSignal -Force -ErrorAction Stop } catch {} }
+        Write-SupervisorLog "깨움: $wakeReason"
         continue
     }
     if ($Once) { break }

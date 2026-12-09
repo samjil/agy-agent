@@ -52,10 +52,12 @@ function Read-HookInput {
     try {
         $text = Read-HookStdinText 2000
         if (-not $text.Trim()) { return $null }
-        # 필요한 칸(transcript_path)만 정규식으로 꺼낸다(ConvertFrom-Json 은 PowerShell 5.1 에서 처음 쓸 때 0.2초쯤 든다). JSON 이스케이프는 [regex]::Unescape 로 푼다.
+        # 필요한 칸(transcript_path · session_id)만 정규식으로 꺼낸다(ConvertFrom-Json 은 PowerShell 5.1 에서 처음 쓸 때 0.2초쯤 든다). JSON 이스케이프는 [regex]::Unescape 로 푼다.
         $m = [regex]::Match($text, '"transcript_path"\s*:\s*"((?:[^"\\]|\\.)*)"')
         $path = if ($m.Success) { [regex]::Unescape($m.Groups[1].Value) } else { "" }
-        return [PSCustomObject]@{ transcript_path = $path }
+        $mSid = [regex]::Match($text, '"session_id"\s*:\s*"((?:[^"\\]|\\.)*)"')
+        $sid = if ($mSid.Success) { [regex]::Unescape($mSid.Groups[1].Value) } else { "" }
+        return [PSCustomObject]@{ transcript_path = $path; session_id = $sid }
     } catch { return $null }
 }
 
@@ -161,6 +163,44 @@ try {
         if (-not $TranscriptPath -and $hookInput -and $hookInput.PSObject.Properties["transcript_path"]) { $TranscriptPath = [string]$hookInput.transcript_path }
         $outLines = New-Object System.Collections.Generic.List[string]
         foreach ($o in @(Write-ContextLine $TranscriptPath)) { if ($o -is [string]) { $outLines.Add($o) } }
+        # 새 버전 안내(세션·버전마다 한 번)와 백그라운드 확인 예약
+        try {
+            $effectiveInstallRoot = if ($InstallRoot) { $InstallRoot } elseif ($env:SAMJIL_INSTALL_ROOT) { $env:SAMJIL_INSTALL_ROOT } else { Join-Path $home_ ".samjil" }
+            $updateLib = Join-Path $PSScriptRoot "update-check.ps1"
+            if (Test-Path -LiteralPath $updateLib -PathType Leaf) {
+                . $updateLib
+                $notice = Get-SamjilUpdateNotice -InstallRoot $effectiveInstallRoot
+                if ($notice -and $notice.Available) {
+                    $noticeLine = ("agy-agent 새 버전 {0} 이 나왔다(설치본 {1}). 이번 답변에서 사용자에게 한 번만 짧게 알리고 업데이트 방법을 안내한다: PowerShell 에서 irm https://raw.githubusercontent.com/samjil/agy-agent/main/install.ps1 | iex, 또는 새 압축 팩의 Install.cmd. 확인을 끄려면 설치 때 -NoUpdateCheck." -f $notice.Latest, $notice.Installed)
+                    $rawSid = if ($hookInput -and $hookInput.PSObject.Properties["session_id"]) { [string]$hookInput.session_id } else { "" }
+                    $sid = $rawSid -replace '[^A-Za-z0-9_-]', ''
+                    if (-not $sid) {
+                        $outLines.Add($noticeLine)
+                    } else {
+                        $noticeDir = if ($env:AGY_UPDATE_NOTICE_DIR) { $env:AGY_UPDATE_NOTICE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) "samjil-update-notice" }
+                        $noticeMarker = Join-Path $noticeDir $sid
+                        $seen = ""
+                        if (Test-Path -LiteralPath $noticeMarker -PathType Leaf) {
+                            try { $seen = [System.IO.File]::ReadAllText($noticeMarker, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF).Trim() } catch {}
+                        }
+                        if ($seen -ne $notice.Latest) {
+                            try {
+                                if (-not (Test-Path -LiteralPath $noticeDir)) { New-Item -ItemType Directory -Force -Path $noticeDir | Out-Null }
+                                $cutoff = (Get-Date).AddDays(-7)
+                                foreach ($f in @(Get-ChildItem -LiteralPath $noticeDir -File -ErrorAction SilentlyContinue)) {
+                                    if ($f.LastWriteTime -lt $cutoff) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+                                }
+                                [System.IO.File]::WriteAllText($noticeMarker, $notice.Latest, (New-Object System.Text.UTF8Encoding($false)))
+                            } catch {}
+                            $outLines.Add($noticeLine)
+                        }
+                    }
+                }
+                if ($env:AGY_TEST_NO_UPDATE_FETCH -ne "1") {
+                    Start-SamjilUpdateFetchBackground -InstallRoot $effectiveInstallRoot
+                }
+            }
+        } catch {}
         if ($outLines.Count -gt 0) {
             $bytes = [System.Text.Encoding]::UTF8.GetBytes((($outLines.ToArray()) -join "`n") + "`n")
             $stdout = [Console]::OpenStandardOutput()

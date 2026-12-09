@@ -67,6 +67,7 @@ function New-QaRecord([System.Collections.IDictionary]$Values) {
         if (-not $Values.Contains($k)) { continue }
         $v = $Values[$k]
         if ($k -eq 'process') { $rec[$k] = $v }
+        elseif ($k -eq 'runner') { $rec[$k] = $(if ($null -eq $v -or [string]::IsNullOrWhiteSpace([string]$v)) { $null } else { ([string]$v).Trim() }) }
         elseif ($k -eq 'question' -or $k -eq 'answer') { $rec[$k] = (Truncate-Text ([string]$v) 20000) }
         else { $rec[$k] = [string]$v }
     }
@@ -99,7 +100,8 @@ function Read-Session([string]$Name) {
 
 # @cwd(작업 폴더) 값을 폴더 경로 배열로 바꿉니다. 문자열 하나(예전 세션 파일이나 @cwd 한 줄)든 배열(여러 폴더)이든 받고,
 # 비어 있는 값과 중복(대소문자, 끝의 \ 또는 / 무시)은 뺍니다. 줄 순서는 유지합니다. 읽을 수 없는 값은 빈 배열.
-# (뷰어의 serve-viewer.ps1 에 같은 규칙의 사본이 있습니다 - tests\delegate-agy\cwd-list.tests.ps1 이 둘이 같은지 확인합니다.)
+# (뷰어에는 TS 이식본이 있습니다 - tests\viewer-v2\parity-cwdlist.tests.ps1 이 둘이 같은지 확인합니다.)
+# TS 이식본: viewer-src/server/src/domain/cwd-list.ts
 function ConvertTo-CwdList($Value) {
     $out = New-Object System.Collections.ArrayList
     $seen = @{}
