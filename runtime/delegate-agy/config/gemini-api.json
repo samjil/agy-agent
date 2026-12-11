@@ -1,0 +1,19 @@
+{
+  "translateModel": "gemini-3.5-flash-lite",
+  "agentRouting": true,
+  "agentCliPath": "%USERPROFILE%\\.samjil\\delegate-agy\\bin\\gemini-api.exe",
+  "maxTotalTokens": 200000,
+  "tierDecision": true,
+  "tierDecisionMinConfidence": 0.5,
+  "limits": {
+    "antigravity-preview-09-2026": { "rpd": 100, "rpm": 60, "tpm": 100000 },
+    "gemini-3.5-flash-lite": { "rpd": 500 },
+    "gemini-decision-1": { "rpd": 10000 }
+  },
+  "watchModels": [
+    { "id": "gemini-3.5-flash-lite", "use": "과정 번역" },
+    { "id": "gemini-4-hydrogen", "use": "예비" },
+    { "id": "antigravity-preview-09-2026", "use": "예비 위임 에이전트", "kind": "agent" },
+    { "id": "gemini-decision-1", "use": "위임 단계 판정" }
+  ]
+}

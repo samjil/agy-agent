@@ -71,8 +71,20 @@ function Write-SupervisorLog([string]$Text) {
     } catch {}
 }
 
+$script:LastAuthStatusUtc = [datetime]::MinValue
+# 로그인 상태 파일(auth-status.json)을 갱신한다. -Force 가 아니면 30분에 한 번만. 실패해도 감시 래퍼는 멈추지 않는다.
+function Update-SubAuthStatus([switch]$Force) {
+    try {
+        $now = [datetime]::UtcNow
+        if (-not $Force -and ($now - $script:LastAuthStatusUtc).TotalMinutes -lt 30) { return }
+        $script:LastAuthStatusUtc = $now
+        [void](Write-AgySubAuthStatus $layout)
+    } catch {}
+}
+
 Write-SupervisorHeartbeat
 $script:InitialAuthWaitChecked = $false
+Update-SubAuthStatus -Force
 
 while ($true) {
     if (Test-Path -LiteralPath $stopFlag) { break }
@@ -80,6 +92,7 @@ while ($true) {
     while (Test-Path -LiteralPath $layout.PauseFlag) {
         if (Test-Path -LiteralPath $stopFlag) { break }
         Write-SupervisorHeartbeat
+        Update-SubAuthStatus
         Start-Sleep -Milliseconds $waitSleepMs
     }
     if (Test-Path -LiteralPath $stopFlag) { break }
@@ -99,6 +112,7 @@ while ($true) {
                 while ($true) {
                     if (Test-Path -LiteralPath $stopFlag) { break }
                     Write-SupervisorHeartbeat
+                    Update-SubAuthStatus
                     if (-not (Test-Path -LiteralPath $layout.PauseFlag)) {
                         $wakeReason = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
                         if ($wakeReason) { break }
@@ -108,6 +122,7 @@ while ($true) {
                 if (Test-Path -LiteralPath $stopFlag) { break }
                 if ($wakeReason -eq "restart") { try { Remove-Item -LiteralPath $layout.RestartSignal -Force -ErrorAction Stop } catch {} }
                 Write-SupervisorLog "깨움: $wakeReason"
+                if ($wakeReason -eq "refresh" -or $wakeReason -eq "restart") { Update-SubAuthStatus -Force }
             }
         }
     }
@@ -157,6 +172,7 @@ while ($true) {
         while ($true) {
             if (Test-Path -LiteralPath $stopFlag) { break }
             Write-SupervisorHeartbeat
+            Update-SubAuthStatus
             if (-not (Test-Path -LiteralPath $layout.PauseFlag)) {
                 $wakeReason = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
                 if ($wakeReason) { break }
@@ -166,6 +182,7 @@ while ($true) {
         if (Test-Path -LiteralPath $stopFlag) { break }
         if ($wakeReason -eq "restart") { try { Remove-Item -LiteralPath $layout.RestartSignal -Force -ErrorAction Stop } catch {} }
         Write-SupervisorLog "깨움: $wakeReason"
+        if ($wakeReason -eq "refresh" -or $wakeReason -eq "restart") { Update-SubAuthStatus -Force }
         continue
     }
     if ($Once) { break }

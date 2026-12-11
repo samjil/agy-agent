@@ -118,6 +118,7 @@ if (-not (Test-Path $modelsLibFile)) { $modelsLibFile = Join-Path (Split-Path $P
 $subBridgeLibFile = Join-Path $PSScriptRoot "agy-sub-bridge.ps1"
 if (-not (Test-Path $subBridgeLibFile)) { $subBridgeLibFile = Join-Path (Split-Path $PSScriptRoot -Parent) "agy-sub-bridge.ps1" }
 if (Test-Path $subBridgeLibFile) { . $subBridgeLibFile }
+$acctPowerLibFile = Join-Path $PSScriptRoot "agy-account-power.ps1"; if (Test-Path $acctPowerLibFile) { . $acctPowerLibFile }
 $AvailableModelsFile = if ($RuntimeDir) { Join-Path $RuntimeDir "agy-models-available.json" } else { "" }
 
 function Get-WatcherModelConfig { return (Get-AgyModelConfig) }
@@ -250,6 +251,8 @@ if ($script:IsSubWatcher) {
     $script:SubBridgeRoot = if (-not [string]::IsNullOrWhiteSpace($SubBridgeDir)) { $SubBridgeDir.Trim() } else { Get-AgySubBridgeRoot $null }
     $script:SubLayout     = Get-AgySubSlotLayout $script:SubBridgeRoot $SubSlot $ComputerName
     Initialize-AgySubSlotDirectories $script:SubLayout | Out-Null
+    # 뷰어 인증 패널용 로그인 상태 파일(전체 이메일은 쓰지 않음). 실패해도 워처 기동에 영향 없음.
+    try { [void](Write-AgySubAuthStatus $script:SubLayout) } catch {}
     $RuntimeDir   = $script:SubLayout.SlotRoot
     $Layout       = @{
         DataDir         = $script:SubLayout.SlotRoot
@@ -505,6 +508,22 @@ if (Test-Path $usageHistLibFile) { . $usageHistLibFile }
 
 $doctorLib = Join-Path $PSScriptRoot "agy-failure-doctor.ps1"
 if (Test-Path -LiteralPath $doctorLib) { try { . $doctorLib } catch {} }
+
+$geminiKeyLib = Join-Path $PSScriptRoot "gemini-api-key.ps1"
+if (-not (Test-Path -LiteralPath $geminiKeyLib)) { $geminiKeyLib = Join-Path (Split-Path $PSScriptRoot -Parent) "gemini-api-key.ps1" }
+if (Test-Path -LiteralPath $geminiKeyLib) { try { . $geminiKeyLib } catch {} }
+
+$geminiUsageLib = Join-Path $PSScriptRoot "gemini-api-usage.ps1"
+if (-not (Test-Path -LiteralPath $geminiUsageLib)) { $geminiUsageLib = Join-Path (Split-Path $PSScriptRoot -Parent) "gemini-api-usage.ps1" }
+if (Test-Path -LiteralPath $geminiUsageLib) { try { . $geminiUsageLib } catch {} }
+
+$geminiAgentLib = Join-Path $PSScriptRoot "gemini-agent-runner.ps1"
+if (-not (Test-Path -LiteralPath $geminiAgentLib)) { $geminiAgentLib = Join-Path (Split-Path $PSScriptRoot -Parent) "gemini-agent-runner.ps1" }
+if (Test-Path -LiteralPath $geminiAgentLib) { try { . $geminiAgentLib } catch {} }
+
+$geminiDecisionLib = Join-Path $PSScriptRoot "gemini-decision.ps1"
+if (-not (Test-Path -LiteralPath $geminiDecisionLib)) { $geminiDecisionLib = Join-Path (Split-Path $PSScriptRoot -Parent) "gemini-decision.ps1" }
+if (Test-Path -LiteralPath $geminiDecisionLib) { try { . $geminiDecisionLib } catch {} }
 
 $script:LastFailureDoctorAt = [datetime]::MinValue
 
@@ -3511,6 +3530,24 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
             }
         }
 
+        # agy 를 띄우기 전에 부계정 사용자 권한으로 작업 폴더 · 추가 폴더를 실제로 열어 본다(사용자 Temp · AppData 같은 곳은 거부됨).
+        # 한도와 무관한 실패라 fallback_eligible 은 false 로 둔다(주 계정으로 자동 재시도하지 않고 사용자에게 알린다).
+        $blockedCwd = Get-AgySubInaccessibleCwd $cwds
+        if ($blockedCwd) {
+            $errMsg = "부계정($($script:SubLayout.SlotId)) 사용자가 작업 폴더에 접근할 수 없습니다: $blockedCwd. 사용자 Temp · AppData 처럼 부계정 권한이 없는 폴더 대신 저장소 폴더를 쓰거나 주 계정으로 보내세요"
+            Log "작업 폴더 접근 거부: task=$baseName slot=$($script:SubLayout.SlotId) path=$blockedCwd"
+            [System.IO.File]::WriteAllText($outFile, $errMsg, (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::WriteAllText($errFile, "", (New-Object System.Text.UTF8Encoding($true)))
+            [void](Write-BridgeJsonAtomic $resFile ([ordered]@{
+                task_id = $baseName; slot_id = $script:SubLayout.SlotId; status = "ERROR"; fallback_eligible = $false;
+                error_message = $errMsg; response_file = $outFile; raw_file = ""; error_log_file = $errFile;
+                model_used = ""; attempts = 0; tried_models = ($modelChain -join ' -> '); conversation_id = "";
+                in_tokens = $null; out_tokens = $null; thinking_tokens = $null; total_tokens = $null; agy_duration = $null;
+                models = @(); context_tokens = $null; timed_out_reason = ""; cancelled_work_text = ""
+            }))
+            return
+        }
+
         $safePrompt = $promptText -replace '"', '\"'
         $origEnvSubSlot = $env:AGY_SUB_SLOT
         $env:AGY_SUB_SLOT = $script:SubLayout.SlotId
@@ -3728,7 +3765,8 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
                     $fallbackEligible = $true
                 }
             }
-            $errMsgOut = "Agy 실행 실패 (시도한 모델: $recTried) - $($agyResult.ErrorMessage)"
+            $recTriedLabel = if ([string]::IsNullOrWhiteSpace([string]$recTried)) { "없음 · 실행 전 중단" } else { $recTried }
+            $errMsgOut = "Agy 실행 실패 (시도한 모델: $recTriedLabel) - $($agyResult.ErrorMessage)"
             $respBodyToWrite = $errMsgOut
         }
 
@@ -3842,7 +3880,20 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
         }))
         [void](Remove-AgyFileSafe $cancelMarker)
     } catch {
-        $exMsg = "부계정 작업자 오류: $($_.Exception.Message)"
+        # 어느 동작에서 났는지 남긴다: 사용자 문구에는 파일명:줄만, 로그에는 명령까지.
+        $exWhere = ""; $exWhereFull = ""
+        try {
+            $ii = $_.InvocationInfo
+            if ($null -ne $ii) {
+                $exFile = if ($ii.ScriptName) { Split-Path -Leaf $ii.ScriptName } else { "" }
+                $exWhere = if ($exFile) { " ($($exFile):$($ii.ScriptLineNumber))" } else { "" }
+                $exCmd = if ($ii.Line) { ([string]$ii.Line).Trim() } else { "" }
+                if ($exCmd.Length -gt 200) { $exCmd = $exCmd.Substring(0, 200) }
+                $exWhereFull = "$($exFile):$($ii.ScriptLineNumber) 명령: $exCmd"
+            }
+        } catch {}
+        $exMsg = "부계정 작업자 오류: $($_.Exception.Message)$exWhere"
+        try { Log "부계정 작업자 오류: task=$baseName $($_.Exception.GetType().Name): $($_.Exception.Message) @ $exWhereFull" } catch {}
         try { [System.IO.File]::WriteAllText($outFile, $exMsg, (New-Object System.Text.UTF8Encoding($false))) } catch {}
         [void](Write-BridgeJsonAtomic $resFile ([ordered]@{
             task_id = $baseName; slot_id = $script:SubLayout.SlotId; status = "ERROR"; fallback_eligible = $false;
@@ -4042,16 +4093,17 @@ function Invoke-BridgeSubAccountPool {
             if (-not $subCfg -or -not $subCfg.Enabled -or @($subCfg.Slots).Count -eq 0) {
                 return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = $reqAcct; AccountNote = "sub_disabled"; SubSlotsLabel = $reqAcct; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = $slotReasons }
             }
-            $hChain = @($ModelChain | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            $hChain = @($ModelChain | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() })
             if ($hChain.Count -eq 0) {
-                $hChain = @("gemini-4-hydrogen-medium")
+                $buildModel = if ($cfgNow -and $cfgNow.Tiers -and $cfgNow.Tiers.Contains("build") -and $cfgNow.Tiers["build"].Model) { [string]$cfgNow.Tiers["build"].Model } else { "gemini-4-hydrogen-medium" }
+                $hChain = @($buildModel)
             }
         } else {
             $firstModel = [string](@($ModelChain) | Select-Object -First 1)
             $candCheck = Test-AgySubAccountCandidate $subCfg $firstModel $SlashCmd $Cwds $ExistingSession $Upgrade
             if (-not $candCheck.Eligible) { return $noRoute }
 
-            $hChain = @(Get-AgyHydrogenPrefixChain $ModelChain ([string]$subCfg.ModelPattern))
+            $hChain = @($ModelChain | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() })
             if ($hChain.Count -eq 0) { return $noRoute }
         }
     }
@@ -4612,6 +4664,11 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
 
     # (@model: <ID> 는 이번 호출에 쓸 모델 하나를 지정합니다 - ConvertFrom-TaskDirectives 참고)
     $directives     = ConvertFrom-TaskDirectives $rawText
+    $rawRequestedAccount = [string]$directives.Account
+    if (-not $script:IsSubWatcher -and (Get-Command Test-AgyPrimaryPowerOff -ErrorAction SilentlyContinue) -and (Test-AgyPrimaryPowerOff $RuntimeDir) -and ([string]::IsNullOrWhiteSpace([string]$directives.Account) -or ([string]$directives.Account).Trim() -ieq 'primary')) {
+        $directives.Account = 'sub-auto'
+        Log "[$baseName] 주계정 위임이 꺼져 있어 부계정으로 보냅니다"
+    }
     if ($null -eq $directives.Runner) {
         foreach ($dLine in ($rawText -split "`r?`n")) {
             if ($dLine -match '^\s*$') { continue }
@@ -4732,16 +4789,40 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         Log "  -> 모델 승격(@upgrade): 세션 '$sessionName' 의 대화(ID: $oldConversation)를 이어가지 않고 $requestedModel 로 새 대화를 시작합니다(이전 질문·답 $($history.Count)쌍을 지시문에 붙임)"
     }
 
-    # 모델을 지정하지 않았고 새 대화(@session 없음)면 요청 내용으로 단계를 자동 선택한다(agy-autotier.ps1).
-    # 자동 선택은 quick(읽기만 하는 짧은 일) / build(파일을 바꾸는 일)만 고른다. build-hard · feature · feature-carbon · think · think-carbon · deep 은 Claude 가 @model 로 적는다.
+    # 모델을 지정하지 않았고 새 대화(@session 없음)면 Gemini Decision 1 판정을 먼저 시도하고, 안 되면 규칙(agy-autotier.ps1)으로 단계를 자동 선택한다.
+    # 규칙 선택은 quick(읽기만 하는 짧은 일) / build(파일을 바꾸는 일)만 고른다.
     # 이어가는 세션은 시작할 때의 모델을 유지한다.
     if (-not $requestedModel -and -not $sessionName -and (Test-AgyAutoTierEnabled)) {
-        $autoTier = Get-AgyAutoTier $promptText (@($targetCwds).Count -gt 0)
-        $modelTier = [string]$autoTier.Tier
+        $hasFolderA = (@($targetCwds).Count -gt 0)
         $cfgA = Get-WatcherModelConfig
         $availA = @(Get-WatcherAvailableModels)
-        $modelChain = @(Get-AgyTierChain $cfgA $modelTier $availA)
-        Log "  -> 모델 자동 선택: $modelTier ($($autoTier.Reason)) -> $($modelChain -join ' -> ')"
+        $decRes = $null
+        if (-not $script:IsSubWatcher -and (Get-Command Invoke-GeminiTierDecision -ErrorAction SilentlyContinue)) {
+            try {
+                $tierNamesA = if ($cfgA -and $cfgA.Tiers) { @($cfgA.Tiers.Keys) } else { @() }
+                $decRes = Invoke-GeminiTierDecision -Text $promptText -HasFolder $hasFolderA -TierNames $tierNamesA -DataDir $Layout.DataDir
+            } catch {
+                $decRes = [ordered]@{ Ok = $false; Tier = ""; Confidence = 0.0; Probabilities = @{}; Reason = "exception"; HttpCode = 0; Error = [string]$_.Exception.Message; TotalTokens = $null }
+            }
+        }
+        if ($null -ne $decRes -and $decRes.Ok -and $decRes.Tier) {
+            $modelTier = [string]$decRes.Tier
+            $modelChain = @(Get-AgyTierChain $cfgA $modelTier $availA)
+            $confStr = ([double]$decRes.Confidence).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+            Log ("  -> 모델 자동 선택(Decision 1): {0} (확신 {1}) -> {2}" -f $modelTier, $confStr, ($modelChain -join ' -> '))
+            if (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue) {
+                Write-GeminiTierDecisionRecord -TaskId $baseName -Requested "" -Result $decRes -Mode "auto" -RuntimeDir $RuntimeDir
+            }
+        } else {
+            $autoTier = Get-AgyAutoTier $promptText $hasFolderA
+            $modelTier = [string]$autoTier.Tier
+            $modelChain = @(Get-AgyTierChain $cfgA $modelTier $availA)
+            $decSkipNote = if ($null -ne $decRes) { " (Decision 1 안 씀: $([string]$decRes.Reason))" } else { "" }
+            Log ("  -> 모델 자동 선택: {0} ({1}) -> {2}{3}" -f $modelTier, $autoTier.Reason, ($modelChain -join ' -> '), $decSkipNote)
+            if ($null -ne $decRes -and ([string]$decRes.Reason -notin @("disabled", "no_api_key")) -and (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue)) {
+                Write-GeminiTierDecisionRecord -TaskId $baseName -Requested "" -Result $decRes -Mode "auto" -RuntimeDir $RuntimeDir
+            }
+        }
     } elseif (-not $requestedModel -and -not $conversationId) {
         $cfgD = Get-WatcherModelConfig
         $availD = @(Get-WatcherAvailableModels)
@@ -4749,6 +4830,29 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         $modelChain = @(Get-AgyTierChain $cfgD $modelTier $availD)
     } elseif (-not $requestedModel -and $conversationId -and $knownModel) {
         $modelChain = @($knownModel)
+    }
+
+    if (-not $script:IsSubWatcher -and $requestedModel -and -not $conversationId -and ($modelCheck.Kind -eq "tier" -or $modelCheck.Kind -eq "model") -and (Get-Command Invoke-GeminiTierDecision -ErrorAction SilentlyContinue)) {
+        try {
+            $cfgS = Get-WatcherModelConfig
+            $tierNamesS = if ($cfgS -and $cfgS.Tiers) { @($cfgS.Tiers.Keys) } else { @() }
+            $requestedLabelS = if ($modelCheck.Kind -eq "model") { [string]$requestedModel } elseif ($modelTier) { [string]$modelTier } else { ([string]$directives.Model).Trim() }
+            $secRes = Invoke-GeminiTierDecision -Text $promptText -HasFolder (@($targetCwds).Count -gt 0) -TierNames $tierNamesS -DataDir $Layout.DataDir
+            if ($null -ne $secRes -and $secRes.Ok -and $secRes.Tier) {
+                $confStrS = ([double]$secRes.Confidence).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
+                Log ("  -> Decision 1 제2의견: {0} (확신 {1}) / 지정: {2}" -f [string]$secRes.Tier, $confStrS, $requestedLabelS)
+                if (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue) {
+                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "second_opinion" -RuntimeDir $RuntimeDir
+                }
+            } elseif ($null -ne $secRes) {
+                Log ("  -> Decision 1 제2의견 안 씀: {0}" -f [string]$secRes.Reason)
+                if (([string]$secRes.Reason -notin @("disabled", "no_api_key")) -and (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue)) {
+                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "second_opinion" -RuntimeDir $RuntimeDir
+                }
+            }
+        } catch {
+            Log "  -> Decision 1 제2의견 안 씀: exception"
+        }
     }
 
     $callerMetaObj = $null
@@ -4853,7 +4957,229 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         [System.IO.File]::WriteAllText($tempPromptFile, $promptForAgy, (New-Object System.Text.UTF8Encoding($false)))
         $safePrompt = $promptForAgy -replace '"', '\"'
 
-        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $modelChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account) -Runner ([string]$directives.Runner)
+        $apiHandled = $false
+        $apiFallbackNote = ""
+        $apiFailedTried = @()
+        $effectiveFirstModel = if (@($modelChain).Count -gt 0) {
+            [string]$modelChain[0]
+        } else {
+            $defChain = @(Get-WatcherDefaultChain)
+            if ($defChain.Count -gt 0) { [string]$defChain[0] } else { "" }
+        }
+        if (-not $script:IsSubWatcher -and (Get-Command Test-GeminiApiAgentRoutingEligible -ErrorAction SilentlyContinue) -and (Get-Command Invoke-GeminiAgentTask -ErrorAction SilentlyContinue)) {
+            $apiElig = Test-GeminiApiAgentRoutingEligible `
+                -FirstModel $effectiveFirstModel `
+                -RequestedAccount $rawRequestedAccount `
+                -Cmd ([string]$directives.Cmd) `
+                -EffectiveSlashCmd $effectiveSlashCmd `
+                -Mode ([string]$directives.Mode) `
+                -EffectiveMode $effectiveMode `
+                -ConversationId $conversationId `
+                -IsSubWatcher $false `
+                -BriefChars ([string]$promptForAgy).Length `
+                -DataDir $Layout.DataDir
+            if (-not $apiElig.Eligible -and [string]$apiElig.Reason -ne "non_hydrogen_model") {
+                Log ("  -> Gemini API 건너뜀: {0} ({1})" -f [string]$apiElig.Reason, $effectiveFirstModel)
+            }
+            if ($apiElig.Eligible) {
+                $apiWaitSec = 480
+                try {
+                    $apiTierCfg = Get-WatcherModelConfig
+                    if ($modelTier -and $apiTierCfg -and $apiTierCfg.Tiers -and $apiTierCfg.Tiers.Contains($modelTier) -and $apiTierCfg.Tiers[$modelTier].WaitSec -gt 0) {
+                        $apiWaitSec = [int]$apiTierCfg.Tiers[$modelTier].WaitSec
+                    }
+                } catch {}
+                $apiCwd = if (@($targetCwds).Count -gt 0) { [string]$targetCwds[0] } else { "" }
+                $apiCancelMarker = Join-Path $RunningDir ("{0}.cancel" -f $baseName)
+                if ($baseName) {
+                    try {
+                        Write-RunningClaim $baseName @{
+                            model      = "gemini-4-hydrogen (API)"
+                            tier       = [string]$modelTier
+                            account    = "api"
+                            attempt    = 1
+                            tried      = "gemini-4-hydrogen (API)"
+                            started_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+                        }
+                    } catch {}
+                }
+                Log ("  -> Gemini API 에이전트 실행 시도: {0} -> gemini-4-hydrogen (API) (대기 한도 {1}초)" -f $effectiveFirstModel, $apiWaitSec)
+                $apiSw = [Diagnostics.Stopwatch]::StartNew()
+                $apiRes = $null
+                # 같은 API 모델(에이전트)의 작업은 한 번에 하나씩 보낸다. 다른 모델(번역 · 판단 1 등)은 막지 않는다.
+                $apiSlotModel = "antigravity-preview-09-2026"
+                $apiSlotHeld = $false
+                $apiRunWaitSec = $apiWaitSec
+                try {
+                    $slotWait = $null
+                    if (Get-Command Wait-GeminiApiSlot -ErrorAction SilentlyContinue) {
+                        try {
+                            $slotWait = Wait-GeminiApiSlot -RuntimeDir $RuntimeDir -Model $apiSlotModel -TaskId $baseName `
+                                -MaxWaitSec $apiWaitSec -CancelFile $apiCancelMarker -OnWait {
+                                    param($holderTask, $holderPid)
+                                    Log ("  -> Gemini API 순서 대기: {0} 을(를) 다른 작업({1})이 쓰는 중" -f $apiSlotModel, $holderTask)
+                                    if ($baseName) {
+                                        try { Write-RunningClaim $baseName @{ account_note = "Antigravity 순서 대기 중(앞 작업 끝나면 시작)"; api_wait = "Antigravity 순서 대기 중(앞 작업 끝나면 시작)" } } catch {}
+                                    }
+                                }
+                        } catch {
+                            Log ("  -> Gemini API 순서 대기 실패, 순서 없이 진행: {0}" -f $_.Exception.Message)
+                            $slotWait = $null
+                        }
+                    }
+                    if ($null -ne $slotWait) {
+                        if ($slotWait.Acquired) {
+                            $apiSlotHeld = $true
+                            if ($slotWait.WaitedSec -gt 0.5) {
+                                Log ("  -> Gemini API 순서 도착: {0}초 기다림" -f $slotWait.WaitedSec)
+                                if ($baseName) { try { Write-RunningClaim $baseName @{ account_note = ""; api_wait = "" } } catch {} }
+                            }
+                            # 기다린 시간은 API 대기 한도에서 뺀다.
+                            $apiRunWaitSec = [int][math]::Max(1, [math]::Floor($apiWaitSec - $slotWait.WaitedSec))
+                        } else {
+                            $slotReason = if ($slotWait.Cancelled) { "user" } else { "timeout" }
+                            $slotError = if ($slotWait.Cancelled) { "취소됨" } else { "API 순서 대기 한도 초과" }
+                            $apiRes = [ordered]@{
+                                Ok            = $false
+                                Status        = "cancelled"
+                                Text          = ""
+                                TotalTokens   = $null
+                                HttpCode      = 0
+                                Error         = $slotError
+                                InteractionId = ""
+                                CancelReason  = $slotReason
+                            }
+                            if (-not $slotWait.Cancelled) { Log ("  -> Gemini API 순서 대기 한도 초과({0}초)" -f $apiWaitSec) }
+                        }
+                    }
+                    if ($null -eq $apiRes) {
+                        $apiRes = Invoke-GeminiAgentTask `
+                            -Brief $promptForAgy `
+                            -Cwd $apiCwd `
+                            -Model $effectiveFirstModel `
+                            -WaitSec $apiRunWaitSec `
+                            -CancelFile $apiCancelMarker `
+                            -DataDir $Layout.DataDir
+                    }
+                } catch {
+                    $apiRes = [ordered]@{
+                        Ok            = $false
+                        Status        = "error"
+                        Text          = ""
+                        TotalTokens   = $null
+                        HttpCode      = 0
+                        Error         = [string]$_.Exception.Message
+                        InteractionId = ""
+                        CancelReason  = ""
+                    }
+                } finally {
+                    # 성공 · 실패 · 취소 어느 쪽이든 순서를 반납한다.
+                    if ($apiSlotHeld) { try { [void](Exit-GeminiApiSlot $RuntimeDir $apiSlotModel $baseName) } catch {} }
+                }
+                $apiSw.Stop()
+                $apiElapsed = [math]::Round($apiSw.Elapsed.TotalSeconds, 1)
+
+                if ($null -ne $apiRes -and $apiRes.Ok -and ([string]$apiRes.Status -ieq "completed")) {
+                    $apiHandled = $true
+                    $taskAccount = "api"
+                    $apiTok = if ($null -ne $apiRes.TotalTokens) { [int64]$apiRes.TotalTokens } else { $null }
+                    $apiResponseText = [string]$apiRes.Text
+                    if ($apiCwd -and ([string]$modelTier -ine "quick")) {
+                        $apiResponseText = "> [미검증: Gemini API 경로는 셸이 꺼져 있어 테스트 · 빌드를 실행하지 않았습니다. 검토할 때 테스트를 한 번 직접 실행하세요.]`r`n`r`n" + $apiResponseText
+                        Log "  -> API 결과에 미검증 표시를 붙였습니다(셸 꺼짐)"
+                    }
+                    $agyResult = [ordered]@{
+                        Success        = $true
+                        Response       = $apiResponseText
+                        RawJson        = ""
+                        ModelUsed      = "gemini-4-hydrogen (API)"
+                        Attempts       = 1
+                        TriedModels    = @("gemini-4-hydrogen (API)")
+                        InTok          = $null
+                        OutTok         = $null
+                        ThinkTok       = $null
+                        TotTok         = $apiTok
+                        AgyDuration    = $apiElapsed
+                        ElapsedSec     = $apiElapsed
+                        ErrorMessage   = $null
+                        ConversationId = ""
+                        SessionRenewed = $false
+                        StdErr         = ""
+                        Tier           = $modelTier
+                        AskCount       = 0
+                        Blocked        = $false
+                        TimedOutReason = ""
+                        Runner         = ""
+                    }
+                } elseif ($null -ne $apiRes -and ([string]$apiRes.Status -ieq "cancelled") -and (([string]$apiRes.CancelReason -eq "user") -or (Test-Path -LiteralPath $apiCancelMarker))) {
+                    $apiHandled = $true
+                    $taskAccount = "api"
+                    $cancelReasonText = ""
+                    if (Test-Path -LiteralPath $apiCancelMarker) {
+                        try { $cancelReasonText = ([System.IO.File]::ReadAllText($apiCancelMarker, [System.Text.Encoding]::UTF8)).Trim() } catch {}
+                    }
+                    $cancelMsg = "취소됨(CANCELLED): " + $(if ($cancelReasonText) { $cancelReasonText } else { "사용자 요청으로 취소되었습니다." })
+                    $agyResult = [ordered]@{
+                        Success        = $false
+                        Response       = $cancelMsg
+                        RawJson        = ""
+                        ModelUsed      = "gemini-4-hydrogen (API)"
+                        Attempts       = 1
+                        TriedModels    = @("gemini-4-hydrogen (API)")
+                        InTok          = $null
+                        OutTok         = $null
+                        ThinkTok       = $null
+                        TotTok         = $null
+                        AgyDuration    = $apiElapsed
+                        ElapsedSec     = $apiElapsed
+                        ErrorMessage   = $cancelMsg
+                        ConversationId = ""
+                        SessionRenewed = $false
+                        StdErr         = ""
+                        Tier           = $modelTier
+                        AskCount       = 0
+                        Blocked        = $false
+                        TimedOutReason = "cancel"
+                        Runner         = ""
+                    }
+                } else {
+                    $fbReason = if (Get-Command Format-GeminiApiFallbackReason -ErrorAction SilentlyContinue) {
+                        Format-GeminiApiFallbackReason $apiRes
+                    } else {
+                        "error"
+                    }
+                    $apiFallbackNote = "api_fallback:$fbReason"
+                    # 실패한 API 모델도 시도한 모델에 남긴다(부계정 경로까지 실패해 모델을 하나도 못 띄워도 기록에 보이도록).
+                    $apiFailedTried = @("gemini-4-hydrogen (API)")
+                    Log ("  -> Gemini API 실패($fbReason)로 Agy 계정 경로로 폴백합니다")
+                    if ($baseName) {
+                        try {
+                            Write-RunningClaim $baseName @{
+                                account      = "primary"
+                                account_note = $apiFallbackNote
+                            }
+                        } catch {}
+                    }
+                }
+            }
+        }
+
+        if (-not $apiHandled) {
+        # 부계정에는 주계정의 사용 가능 모델 목록으로 줄이기 전의 단계 체인을 넘긴다. 부계정 워처가 자기 목록으로 다시 거른다.
+        # (주계정 주간 한도 소진으로 Neon · Carbon 이 목록에서 빠졌을 때 build-hard 가 hydrogen-xhigh 만 남아 부계정으로 가던 문제)
+        $bridgeChain = @($modelChain)
+        if ($modelTier -and -not $conversationId -and ([string]$modelCheck.Kind -ne 'model')) {
+            try {
+                $fullChain = @(Get-AgyTierChain (Get-WatcherModelConfig) $modelTier @())
+                # 주계정 목록으로 거른 결과(체인의 부분집합)일 때만 바꾼다. 호출 모델 동급 맞춤 등으로 일부러 정한 체인은 그대로 둔다.
+                $isFilteredSubset = (@($modelChain | Where-Object { $fullChain -inotcontains [string]$_ }).Count -eq 0)
+                if ($isFilteredSubset -and $fullChain.Count -gt $modelChain.Count) {
+                    $bridgeChain = $fullChain
+                    Log ("  -> 부계정에는 줄이지 않은 단계 체인을 넘깁니다: {0}" -f ($bridgeChain -join ' -> '))
+                }
+            } catch {}
+        }
+        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account) -Runner ([string]$directives.Runner)
         if ($bridgeCall.Handled) {
             $conv = Convert-SubBridgeCallToAgyResult $bridgeCall $modelTier $conversationId
             $agyResult = $conv.AgyResult
@@ -5208,6 +5534,15 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 $accountFallbackBanner = "> [경고: 부계정($($bridgeCall.SubSlotsLabel)) 한도 소진/미응답으로 주 계정($fbModel)으로 폴백 실행했습니다. 다음 턴 전에 부계정을 다른 Google 계정으로 로그인하면 다음 위임부터 다시 부계정으로 실행합니다.]`r`n`r`n"
             }
         }
+        }
+
+        if (@($apiFailedTried).Count -gt 0 -and $null -ne $agyResult) {
+            Merge-AgyApiFailedTriedModels $agyResult $apiFailedTried
+        }
+
+        if ($apiFallbackNote) {
+            $taskAccountNote = if ([string]::IsNullOrWhiteSpace($taskAccountNote)) { $apiFallbackNote } else { "$apiFallbackNote; $taskAccountNote" }
+        }
 
         $agyStderr = [string]$agyResult.StdErr
         $taskRunnerDb = Resolve-TaskRunnerDbValue `
@@ -5435,7 +5770,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             Write-UsageRow $baseName $recModel $recAttempts $recTried $recInTok $recOutTok $recThinkTok $recTotTok $recElapsed "ERROR" $sessionName $effectiveSessionId $cumInTok $cumOutTok $cumThinkTok $cumTotTok $usageBasis $taskAccount $taskFallbackFrom $taskAccountNote $taskRunnerDb
             Set-Content -Path $outFile -Value ($accountFallbackBanner + $guardBanner + $blockedResp) -Encoding UTF8
         } else {
-            $failMsg = "Agy 실행 실패 (시도한 모델: $triedStr) - $($agyResult.ErrorMessage)"
+            # 부계정 한도 소진 · 폴백 비활성처럼 모델을 하나도 띄우지 못하고 끝나면 "시도한 모델: " 이 비어 원인을 헷갈리게 하므로 밝혀 적는다.
+            $triedLabel = if ([string]::IsNullOrWhiteSpace([string]$triedStr)) { "없음 · 실행 전 중단" } else { $triedStr }
+            $failMsg = "Agy 실행 실패 (시도한 모델: $triedLabel) - $($agyResult.ErrorMessage)"
             if ($modelCheck.Kind -eq "model" -and -not $conversationId) { $failMsg += " [@model 로 지정한 모델이라 다른 모델로 자동 전환하지 않았습니다]" }
             if (Test-AgyAccountVerificationError ([string]$agyResult.ErrorMessage)) {
                 $failMsg += " [계정 확인 필요: 다시 보내지 말고, 사용자가 터미널에서 agy 를 실행해 본인 확인을 마쳐야 합니다]"

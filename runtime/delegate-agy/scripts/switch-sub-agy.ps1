@@ -6,6 +6,7 @@
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1            # 쿨다운 걸린 슬롯 자동 추천
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1 -RefreshOnly
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1 -Logout   # agy 로그아웃만
 
 param(
     [string]$Slot = "",
@@ -13,6 +14,7 @@ param(
     [string]$BridgeDir = "",
     [string]$ComputerName = $env:COMPUTERNAME,
     [switch]$RefreshOnly,
+    [switch]$Logout,
     [scriptblock]$InteractiveRunner = $null,
     [scriptblock]$ConfirmPrompt = $null
 )
@@ -25,7 +27,9 @@ function New-SubLoginCommandContent {
     param(
         [Parameter(Mandatory = $true)][string]$SlotId,
         [Parameter(Mandatory = $true)][string]$TargetAccount,
-        [string]$AgyBinDir = ""
+        [string]$AgyBinDir = "",
+        [string]$StatusDir = "",
+        [switch]$Logout
     )
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add("@echo off")
@@ -34,10 +38,19 @@ function New-SubLoginCommandContent {
         [void]$lines.Add(('set "PATH={0};%PATH%"' -f $AgyBinDir.Trim()))
     }
     [void]$lines.Add('cd /d "%USERPROFILE%"')
-    [void]$lines.Add("echo [samjil] Starting agy login session for $SlotId ($TargetAccount)...")
-    [void]$lines.Add("echo [samjil] Please sign in with a DIFFERENT Google account in this session.")
-    [void]$lines.Add("call agy")
+    if ($Logout) {
+        [void]$lines.Add("echo [samjil] Signing out agy for $SlotId ($TargetAccount)...")
+        [void]$lines.Add("call agy logout")
+    } else {
+        [void]$lines.Add("echo [samjil] Starting agy login session for $SlotId ($TargetAccount)...")
+        [void]$lines.Add("echo [samjil] Please sign in with a DIFFERENT Google account in this session.")
+        [void]$lines.Add("call agy")
+    }
     [void]$lines.Add('set "AGY_EC=%ERRORLEVEL%"')
+    # 뷰어 인증 카드가 이메일을 보이도록 로그인 상태 출력을 슬롯 status 폴더에 남긴다(ASCII 경로, 따옴표로 감싼다).
+    if (-not [string]::IsNullOrWhiteSpace($StatusDir)) {
+        [void]$lines.Add(('call agy login --status > "{0}" 2>&1' -f (Join-Path $StatusDir.Trim() "auth-status.txt")))
+    }
     [void]$lines.Add("echo.")
     [void]$lines.Add('if not "%AGY_EC%"=="0" (')
     [void]$lines.Add('    echo [!] agy exited with code %AGY_EC%.')
@@ -120,6 +133,7 @@ function Invoke-SubAccountSwitch {
         [string]$BridgeDir = "",
         [string]$ComputerName = $env:COMPUTERNAME,
         [switch]$RefreshOnly,
+        [switch]$Logout,
         [scriptblock]$InteractiveRunner = $null,
         [scriptblock]$ConfirmPrompt = $null
     )
@@ -144,7 +158,11 @@ function Invoke-SubAccountSwitch {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     if (-not $RefreshOnly) {
-        Write-Host ("[i] 부계정 [{0}] ({1}\{2}) 로 Agy 로그인 세션을 엽니다. 다른 Google 계정으로 로그인한 뒤 창을 닫아 주세요..." -f $slotObj.Id, $ComputerName, $slotObj.WindowsUser) -ForegroundColor Cyan
+        if ($Logout) {
+            Write-Host ("[i] 부계정 [{0}] ({1}\{2}) 에서 Agy 로그아웃 창을 엽니다..." -f $slotObj.Id, $ComputerName, $slotObj.WindowsUser) -ForegroundColor Cyan
+        } else {
+            Write-Host ("[i] 부계정 [{0}] ({1}\{2}) 로 Agy 로그인 세션을 엽니다. 다른 Google 계정으로 로그인한 뒤 창을 닫아 주세요..." -f $slotObj.Id, $ComputerName, $slotObj.WindowsUser) -ForegroundColor Cyan
+        }
         if ($null -ne $InteractiveRunner) {
             & $InteractiveRunner $slotObj.WindowsUser $ComputerName
         } else {
@@ -155,7 +173,7 @@ function Invoke-SubAccountSwitch {
                 if ($agyFound -and $agyFound.Source) { $agyBin = Split-Path $agyFound.Source -Parent }
             }
             $loginCmdPath = Join-Path $layout.StatusDir "login.cmd"
-            $loginCmdText = New-SubLoginCommandContent -SlotId $slotObj.Id -TargetAccount $targetAccount -AgyBinDir $agyBin
+            $loginCmdText = New-SubLoginCommandContent -SlotId $slotObj.Id -TargetAccount $targetAccount -AgyBinDir $agyBin -StatusDir $layout.StatusDir -Logout:$Logout
             [System.IO.File]::WriteAllText($loginCmdPath, $loginCmdText, $utf8NoBom)
             try {
                 $runasArgs = @(Get-SubRunasArguments -TargetAccount $targetAccount -LoginCmdPath $loginCmdPath)
@@ -168,7 +186,8 @@ function Invoke-SubAccountSwitch {
                 if ($null -ne $ConfirmPrompt) {
                     & $ConfirmPrompt $slotObj.WindowsUser $ComputerName
                 } else {
-                    [void](Read-Host "새 창($targetAccount)에서 Google 계정 로그인을 마친 뒤 Enter 를 누르세요 (취소: Ctrl+C)")
+                    $promptText = if ($Logout) { "새 창($targetAccount)에서 로그아웃이 끝난 뒤 Enter 를 누르세요 (취소: Ctrl+C)" } else { "새 창($targetAccount)에서 Google 계정 로그인을 마친 뒤 Enter 를 누르세요 (취소: Ctrl+C)" }
+                    [void](Read-Host $promptText)
                 }
             } finally {
                 Remove-Item -LiteralPath $loginCmdPath -Force -ErrorAction SilentlyContinue
@@ -209,4 +228,11 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 . (Join-Path $PSScriptRoot "sub\agy-models.ps1")
 . (Join-Path $PSScriptRoot "sub\agy-sub-bridge.ps1")
 
-[void](Invoke-SubAccountSwitch -Slot $Slot -ModelsConfigDir $ModelsConfigDir -BridgeDir $BridgeDir -ComputerName $ComputerName -RefreshOnly:$RefreshOnly -InteractiveRunner $InteractiveRunner -ConfirmPrompt $ConfirmPrompt)
+# 뷰어가 띄운 창은 끝나면 닫히므로, 오류가 나면 메시지를 읽을 수 있게 Enter 를 기다린다.
+try {
+    [void](Invoke-SubAccountSwitch -Slot $Slot -ModelsConfigDir $ModelsConfigDir -BridgeDir $BridgeDir -ComputerName $ComputerName -RefreshOnly:$RefreshOnly -Logout:$Logout -InteractiveRunner $InteractiveRunner -ConfirmPrompt $ConfirmPrompt)
+} catch {
+    Write-Host ("[!] " + $_.Exception.Message) -ForegroundColor Red
+    [void](Read-Host "Enter 를 누르면 창을 닫습니다")
+    exit 1
+}

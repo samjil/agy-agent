@@ -108,7 +108,6 @@ function Merge-SubAccountsModelsLocalJson {
         })
     }
 
-    $modelPattern = if ($existingSub -and $existingSub["model_pattern"]) { [string]$existingSub["model_pattern"] } else { "^gemini-4-hydrogen-" }
     $ackTimeout = if ($existingSub -and $null -ne $existingSub["ack_timeout_sec"]) { [int]$existingSub["ack_timeout_sec"] } else { 12 }
     $cooldownSec = if ($existingSub -and $null -ne $existingSub["cooldown_sec"]) { [int]$existingSub["cooldown_sec"] } else { 60 }
     $fallbackPri = if ($existingSub -and $null -ne $existingSub["fallback_to_primary"]) { [bool]$existingSub["fallback_to_primary"] } else { $true }
@@ -120,7 +119,6 @@ function Merge-SubAccountsModelsLocalJson {
         enabled             = $true
         bridge_dir          = $BridgeDir
         shared_delegate_dir = $SharedDelegateDir
-        model_pattern       = $modelPattern
         ack_timeout_sec     = $ackTimeout
         cooldown_sec        = $cooldownSec
         fallback_to_primary = $fallbackPri

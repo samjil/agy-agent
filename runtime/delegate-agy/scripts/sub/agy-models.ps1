@@ -236,7 +236,6 @@ function Resolve-AgySubAccountsConfig($Main, $Local, [System.Collections.ArrayLi
         BridgeDir         = "C:\ProgramData\samjil\sub-bridge"
         SharedDelegateDir = "C:\ProgramData\samjil\delegate-agy"
         AgyBinDir         = ""
-        ModelPattern      = "^gemini-4-hydrogen-"
         AckTimeoutSec     = 12
         CooldownSec       = 60
         IdleStopMinutes   = 10
@@ -272,15 +271,6 @@ function Resolve-AgySubAccountsConfig($Main, $Local, [System.Collections.ArrayLi
         }
         if ($raw.Contains("agy_bin_dir") -and -not [string]::IsNullOrWhiteSpace([string]$raw["agy_bin_dir"])) {
             $cfg.AgyBinDir = ([string]$raw["agy_bin_dir"]).Trim()
-        }
-        if ($raw.Contains("model_pattern") -and -not [string]::IsNullOrWhiteSpace([string]$raw["model_pattern"])) {
-            $pat = ([string]$raw["model_pattern"]).Trim()
-            try {
-                [void][regex]::new($pat)
-                $cfg.ModelPattern = $pat
-            } catch {
-                if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 sub_accounts.model_pattern 정규식이 잘못되어 기본값을 씁니다: $pat") }
-            }
         }
         if ($raw.Contains("ack_timeout_sec") -and $null -ne $raw["ack_timeout_sec"]) {
             $n = 0
@@ -587,19 +577,24 @@ function Get-AgyMissingTierModels($Config, [string[]]$Available) {
     return $missing
 }
 
-# 화면 · 로그용 짧은 이름: gemini-4-hydrogen-xhigh -> hydrogen-extra, gemini-4-neon-xhigh -> neon-extra,
-# gemini-4-carbon-high -> carbon-high, gemini-4-neon-medium -> neon-medium,
+# 화면 · 로그용 짧은 이름(gemini- 접두사만 뺀다): gemini-4-hydrogen-xhigh -> 4-hydrogen-extra, gemini-4-neon-xhigh -> 4-neon-extra,
+# gemini-4-carbon-high -> 4-carbon-high, gemini-4-neon-medium -> 4-neon-medium, gemini-4-hydrogen (API) · antigravity-preview-09-2026 -> 4-hydrogen (API),
+# gemini-decision-1 -> decision-1 (API), gemini-3.5-flash-lite -> 3.5-flash-lite (API),
 # gemini-pro-orchestrator-neon -> orchestrator-neon, gemini-pro-orchestrator -> orchestrator-carbon,
-# gemini-pro-orchestrator-argon -> orchestrator-argon (예전 g1-pro -> orchestrator, 3.8-flash-medium -> flash-medium). 모르는 이름은 그대로.
+# gemini-pro-orchestrator-argon -> orchestrator-argon (예전 g1-pro -> orchestrator, gemini-3.8-flash-medium -> 3.8-flash-medium). 모르는 이름은 그대로.
 function Get-AgyModelShortName([string]$Model) {
     $m = ([string]$Model).Trim()
-    if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$') { return ("{0}-extra" -f $Matches[1].ToLowerInvariant()) }
-    if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-(\w+)$') { return ("{0}-{1}" -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()) }
+    # Google AI Studio 한도 표의 이름. 기록에는 예전 문자열(gemini-4-hydrogen (API))이 그대로 남으므로 표시에서만 바꾼다.
+    if ($m -match '^(?i)(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-09-2026(?:\s*\(API\))?)$') { return "4-hydrogen (API)" }
+    if ($m -match '^(?i)gemini-(decision-1|3\.5-flash-lite)$') { return ("{0} (API)" -f $Matches[1].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$') { return ("4-{0}-extra" -f $Matches[1].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-(\w+)$') { return ("4-{0}-{1}" -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$') { return ("4-{0}{1}" -f $Matches[1].ToLowerInvariant(), $(if ($Matches[2]) { " (API)" } else { "" })) }
     if ($m -match '^(?i)gemini-pro-orchestrator-neon$') { return "orchestrator-neon" }
     if ($m -match '^(?i)gemini-pro-orchestrator$') { return "orchestrator-carbon" }
     if ($m -match '^(?i)gemini-pro-orchestrator-argon$') { return "orchestrator-argon" }
     if ($m -match '^(?i)gemini-pro-orchestrator') { return "orchestrator" }
-    if ($m -match '^(?i)gemini-\d+(?:\.\d+)?-(flash|pro|lite)-(\w+)$') { return ("{0}-{1}" -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-(\d+(?:\.\d+)?)-(flash|pro|lite)-(\w+)$') { return ("{0}-{1}-{2}" -f $Matches[1], $Matches[2].ToLowerInvariant(), $Matches[3].ToLowerInvariant()) }
     return $m
 }
 

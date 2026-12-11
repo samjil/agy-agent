@@ -62,7 +62,7 @@ Pick a tier and write it as `@model: <tier>` (details and fallbacks: `references
 |---|---|---|---|
 | `quick` | lookups, summaries, translation, format conversion, short questions | Hydrogen low | 3 min |
 | `build` | boilerplate, unit tests, simple UI, clearly specified repeated edits (**default for code**) | Hydrogen medium | 8 min |
-| `build-high` | multi-file/higher-reasoning Hydrogen implementation & same-level `agy-sub` delegation from a `high` session | Hydrogen high | 10 min |
+| `build-high` | multi-file/higher-reasoning Hydrogen implementation | Hydrogen high | 10 min |
 | `build-hard` | multi-file edits, refactors, debugging, or `build` with many edge cases / failed once | Neon medium | 12 min |
 | `feature` | a multi-file feature where Agy must also split the work and plan the steps (Neon plans/reviews + Hydrogen executes) | Orchestrator (Neon) | 20 min |
 | `feature-carbon` | hard architecture/initial design across multiple files (Carbon designs read-only + Hydrogen implements) | Orchestrator (Carbon) | 20 min |
@@ -70,12 +70,12 @@ Pick a tier and write it as `@model: <tier>` (details and fallbacks: `references
 | `think-carbon` | architecture/initial design, unexplained multi-service bug, hard legacy logic, final review before big changes — problems Neon could not solve | Carbon high | 20 min |
 | `deep` | few files but extreme logic: algorithms, concurrency or races, parsers or state machines, numeric precision, a measured performance target, fixing a bug whose cause `think`/`think-carbon` found, re-sending a failed `build-hard` | Neon Extra (xhigh) | 20 min |
 
-- **Antigravity callers delegate to `Sub1` / `Sub2` only**: when running as an Antigravity primary session (never inside `AGY_SUB_SLOT`), run `submit-task.ps1 -SubStatus` **once per session** and remember the authenticated sub-account models (`SUB_READY | sub1: ...`). If `SUB_NONE` (no authenticated sub-accounts), ignore delegation for the session and handle work directly. When `SUB_READY`, pass `@account: sub-auto` with a remembered model ID (`gemini-4-hydrogen-low/medium/high`, or `neon` if supported) so primary quota is never burned. Claude sessions are never raised by their effort level: pick the tier yourself.
+- **Antigravity callers delegate to `Sub1` / `Sub2` only**: when running as an Antigravity primary session (never inside `AGY_SUB_SLOT`), run `submit-task.ps1 -SubStatus` **once per session** and remember the authenticated sub-account models (`SUB_READY | sub1: ...`). If `SUB_NONE` (no authenticated sub-accounts), ignore delegation for the session and handle work directly. When `SUB_READY`, pass `@account: sub-auto` with any remembered model ID supported by the sub-account so primary quota is never burned. Claude sessions are never raised by their effort level: pick the tier yourself.
 
 - Choose `deep` yourself whenever its conditions hold; the user does not have to ask. Do not use it for clearly specified ordinary logic (slower and higher token cost for the same result). If `xhigh` returns an effort/thinking-level HTTP 400 on an account, the watcher falls back to `neon-high`.
 - `build` vs `build-hard` vs `feature`/`feature-carbon`: clear boilerplate/tests/simple UI/spec on a few files -> `build`; multi-file edits, refactors, debugging or retry -> `build-hard` (Neon medium); use `feature` (Orchestrator Neon) or `feature-carbon` (Orchestrator Carbon) when Agy should plan the split itself.
 - **Neon by default (80%+ of work); Carbon (`think-carbon` / `feature-carbon`) only for architecture, unexplained multi-module bugs, hard legacy logic, final review, or when Neon failed; Carbon costs the most quota; Hydrogen for clear repetitive work.**
-- Without `@model` the watcher picks only `quick` (short read-only) or `build` (changes files). It never picks a higher tier.
+- Without `@model` the watcher asks Gemini Decision 1 (Gemini API key, free) to pick any tier; without a key or when it fails it falls back to the keyword rule, which picks only `quick` or `build`. With `@model`, Decision 1 only logs a second opinion (`runtime/logs/tier-decisions.jsonl`) and never changes your tier.
 
 If the user asks to delegate and the job belongs on the "keep" side, say so in one line and offer to do it directly; follow the user's choice. Agy has no web search. Never trust factual claims from Agy without checking.
 
@@ -171,7 +171,7 @@ Nothing enforces this; a missing reason shows as "기록 없음". When you answe
 - Remove the skills, tools and the session hook: run `uninstall.ps1` from the same repository (`powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/samjil/agy-agent/main/uninstall.ps1 | iex"` or the local file). Task history under `~/.samjil` is kept; delete it by hand to remove that too.
 - Models and tiers live in `~/.samjil/delegate-agy/config/models.json` (overwritten on update). Put your own changes in `models.local.json` next to it.
 - Dashboard of delegated tasks: `http://127.0.0.1:8787` (start it with `viewer/ensure-viewer-running.ps1` under `~/.samjil`).
-- Multi-account Hydrogen pool (optional): when `sub_accounts.enabled` is `true` in `models.local.json`, `gemini-4-hydrogen-*` tasks auto-route to configured Windows sub-accounts (`sub1`, `sub2`, ...), fall back to remaining slots or primary with a stderr warning, and switch/reset cooldown via `switch-sub-agy.ps1` (one-time admin setup: `setup-sub-accounts.ps1`). When disabled or omitted, single-account behavior is unchanged.
+- Multi-account pool (optional): when `sub_accounts.enabled` is `true` in `models.local.json`, tasks auto-route across configured Windows sub-accounts (`sub1`, `sub2`, ...) regardless of model using the same selection rules (enabled state, quota/cooldown, slot order, path access, `primary_only_cmds`, and existing session account), fall back to remaining slots or primary with a stderr warning, and switch/reset cooldown via `switch-sub-agy.ps1` (one-time admin setup: `setup-sub-accounts.ps1`). When disabled or omitted, single-account behavior is unchanged.
 - Troubleshooting, logs, stuck tasks: `references/watcher.md`.
 - The same rules in Korean, with more detail: `references/full-rules-ko.md`. Read only when a case above does not cover it.
 

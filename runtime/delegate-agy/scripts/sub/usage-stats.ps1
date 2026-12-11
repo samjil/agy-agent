@@ -1057,7 +1057,7 @@ function Get-AgyUsageTaskMetaInfo([string]$TaskId, [string]$DataDir, [string]$Ru
         } catch {}
     }
     $qTs = ""
-    if ($TaskId -match '^claude_(\d{9,11})_\d+') {
+    if ($TaskId -match '^(?:claude|agy)_(\d{9,11})_\d+') {
         $qTs = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime)
     }
     $endTs = ""
@@ -1216,7 +1216,7 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                                     $rcid = ([string]$ro.conversation_id).Trim()
                                     if ($rcid) {
                                         $workerConvIds[$rcid] = $true
-                                        if ($rcid -notlike 'claude_*') {
+                                        if (($rcid -notlike 'claude_*' -and $rcid -notlike 'agy_*')) {
                                             [void]$db.Execute("DELETE FROM usage_questions WHERE session = ?", [object[]]@("agy:" + $rcid))
                                         }
                                     }
@@ -1235,7 +1235,7 @@ function Invoke-AgyUsageCollect([string]$DbPath, [string]$ProjectsDir, [string]$
                 @"
 DELETE FROM usage_questions
 WHERE session LIKE 'agy:%'
-  AND session NOT LIKE 'agy:claude_%'
+  AND session NOT LIKE 'agy:claude_%'  AND session NOT LIKE 'agy:agy\_%' ESCAPE '\'
   AND substr(session, 5) IN (
     SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''
     UNION
@@ -1246,7 +1246,7 @@ WHERE session LIKE 'agy:%'
                 @"
 DELETE FROM usage_questions
 WHERE session LIKE 'agy:%'
-  AND session NOT LIKE 'agy:claude_%'
+  AND session NOT LIKE 'agy:claude_%'  AND session NOT LIKE 'agy:agy\_%' ESCAPE '\'
   AND substr(session, 5) IN (
     SELECT session_id FROM tasks WHERE session_id IS NOT NULL AND session_id <> ''
   )
@@ -1256,7 +1256,7 @@ WHERE session LIKE 'agy:%'
             [void]$db.Execute(@"
 DELETE FROM usage_questions
 WHERE session LIKE 'agy:%'
-  AND session NOT LIKE 'agy:claude_%'
+  AND session NOT LIKE 'agy:claude_%'  AND session NOT LIKE 'agy:agy\_%' ESCAPE '\'
   AND mode <> 'delegate'
   AND (
     preview LIKE '[1. Goal]%'
@@ -1431,14 +1431,14 @@ WHERE session LIKE 'agy:%'
                     }
                     foreach ($tid in ([string]$r['task_ids'] -split ',')) { if ($tid) { $owner[$tid] = @{ Session = $rSess; QTs = $rQTs } } }
                 }
-                foreach ($mf in @(Get-ChildItem -LiteralPath $metaDir -Filter "claude_*.json" -File -ErrorAction SilentlyContinue)) {
+                foreach ($mf in @(Get-ChildItem -LiteralPath $metaDir -Filter "*.json" -File -ErrorAction SilentlyContinue | Where-Object { $_.BaseName -like 'claude_*' -or $_.BaseName -like 'agy_*' })) {
                     $tid = $mf.BaseName
                     $meta = $null
                     try { $meta = [System.IO.File]::ReadAllText($mf.FullName, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { continue }
                     if (-not $meta) { continue }
                     $own = $owner[$tid]
                     $sess = ([string]$meta.session) -replace '[^A-Za-z0-9_-]', ''
-                    if (-not $own -and $sess -and $tid -match '^claude_(\d{9,11})_\d+$') {
+                    if (-not $own -and $sess -and $tid -match '^(?:claude|agy)_(\d{9,11})_\d+$') {
                         $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
                         $hit = $db.Query("SELECT q_ts, task_ids FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($sess, $subIso))
                         if ($hit.Count -gt 0) {
@@ -1452,7 +1452,7 @@ WHERE session LIKE 'agy:%'
                     $metaSrcClient = if ($meta.PSObject.Properties['src_client'] -and $meta.src_client) { ([string]$meta.src_client).Trim() } else { "" }
                     $metaSrcModel = if ($meta.PSObject.Properties['src_model'] -and $meta.src_model) { ([string]$meta.src_model).Trim() } else { "" }
                     $metaSrcSess = if ($meta.PSObject.Properties['src_session'] -and $meta.src_session) { ([string]$meta.src_session) -replace '[^A-Za-z0-9_-]', '' } else { "" }
-                    if (-not $own -and -not $sess -and $metaSrcSess -and $tid -match '^claude_(\d{9,11})_\d+$') {
+                    if (-not $own -and -not $sess -and $metaSrcSess -and $tid -match '^(?:claude|agy)_(\d{9,11})_\d+$') {
                         $subIso = ConvertTo-AgyUsageIso ([DateTimeOffset]::FromUnixTimeSeconds([long]$Matches[1]).UtcDateTime.AddSeconds(1))
                         $agRealSess = "agy:" + $metaSrcSess
                         $hit = $db.Query("SELECT q_ts, task_ids, project FROM usage_questions WHERE session = ? AND q_ts <= ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($agRealSess, $subIso))
@@ -1565,7 +1565,7 @@ function ConvertTo-AgyUsageClaudeLabel([string]$ShortModel, [string]$Effort) {
     return $ShortModel
 }
 
-# agy 모델 목록("gemini-4-hydrogen-medium, gemini-4-carbon-high")을 짧은 이름으로: "hydrogen-medium, carbon-high"(agy-models.ps1 의 Get-AgyModelShortName)
+# agy 모델 목록("gemini-4-hydrogen-medium, gemini-4-carbon-high")을 짧은 이름으로: "4-hydrogen-medium, 4-carbon-high"(agy-models.ps1 의 Get-AgyModelShortName)
 function ConvertTo-AgyUsageAgyShort([string]$Models) {
     if (-not $Models) { return "" }
     if (-not (Get-Command Get-AgyModelShortName -ErrorAction SilentlyContinue)) {

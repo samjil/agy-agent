@@ -77,7 +77,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 |---|---|---|---|
 | `quick` | 조회 · 요약 · 번역 · 형식 변환 · 짧은 질문 (가장 빠르고 한도 최소) | Hydrogen low | 3분 |
 | `build` | 보일러플레이트 · 단위 테스트 · 단순 UI · 명세가 분명한 반복 수정 (**코드 작업 기본**, Carbon 대비 한도 50%+ 절감) | Hydrogen medium | 8분 |
-| `build-high` | Hydrogen 상위 추론 구현 · `high` 세션(Orchestrator 실행기 포함)의 `agy-sub` 동급 위임 | Hydrogen high | 10분 |
+| `build-high` | Hydrogen 상위 추론 구현 · 다중 파일 수정 | Hydrogen high | 10분 |
 | `build-hard` | 다중 파일 수정 · 리팩터링 · 디버깅 · 경계 조건이 많은 일반 실무 구현 · build 실패 재시도 (Carbon 대비 한도 ~30% 절감) | Neon medium | 12분 |
 | `feature` | 여러 파일 새 기능에서 작업 나누기 · 하위 계획까지 Agy 에 맡길 때 (Neon 계획/검토 + Hydrogen 실행) | Orchestrator (Neon) | 20분 |
 | `feature-carbon` | 아키텍처·초기 설계가 까다로운 다중 파일 기능 (Carbon 읽기 전용 설계 + Hydrogen 실행, 단독 Carbon 대비 한도 ~24% 절감·~19% 빠름) | Orchestrator (Carbon) | 20분 |
@@ -88,7 +88,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 - **`deep` 은 Claude 가 스스로 고른다.** 사용자가 말하지 않아도 위 조건이면 쓴다. 명세가 분명하고 논리가 평범한 일에는 쓰지 않는다(느리고 토큰 소모가 크다). 계정에서 `xhigh` 가 effort/thinking-level 관련 HTTP 400 을 돌려주면 워처가 `neon-high` 로 폴백한다.
 - **`build` vs `build-hard` vs `feature`/`feature-carbon` 의 구분:** 보일러플레이트·단위 테스트·단순 UI·명세가 분명한 소규모 수정이면 `build`, 다중 파일 수정·리팩터링·디버깅·경계 조건이 많거나 재시도면 `build-hard`(Neon medium), 작업 나누기·하위 계획까지 맡길 때만 `feature`(Orchestrator Neon) 또는 `feature-carbon`(Orchestrator Carbon).
 - **기본은 Neon(80%+), Carbon(`think-carbon`/`feature-carbon`)은 예외적으로만:** 한도 소모가 가장 크므로 아키텍처·초기 설계, 원인 불명 다중 서비스 버그, 난해한 레거시, 대규모 변경 최종 검토, 또는 Neon 이 실패한 문제에만 쓰고, 명세가 분명한 반복 작업은 Hydrogen 을 쓴다.
-- `@model` 을 빼면 워처가 `quick`(읽기만 하는 짧은 일) 또는 `build`(파일을 바꾸는 일)만 고른다. 더 높은 단계는 자동으로 고르지 않는다.
+- `@model` 을 빼면 워처가 Gemini Decision 1(Gemini API 키 필요, 무료)에게 전체 단계 중 알맞은 단계를 묻고, 키가 없거나 실패하면 키워드 규칙으로 물러나 `quick` 또는 `build` 만 고른다. `@model` 을 쓰면 Decision 1 은 제2의견(`runtime/logs/tier-decisions.jsonl`)만 기록하고 지정한 단계는 바꾸지 않는다.
 - 폴백(한도 · 과부하 오류 또는 `-xhigh` 의 effort 관련 HTTP 400)과 모델 이름은 `references/models.md`, 설정 파일은 `~/.samjil/delegate-agy/config/models.json`(바꿀 값은 같은 폴더 `models.local.json`).
 
 ### 2-1. 실행 슬래시 명령어·모드 최적화 (`@cmd` / `@mode`)
@@ -493,7 +493,7 @@ $S -Poll <ID1>,<ID2>
 - 정식 모델 이름: `gemini-4-hydrogen-low|medium|high|xhigh`, `gemini-4-neon-low|medium|high|xhigh`, `gemini-4-carbon-low|medium|high`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`(Orchestrator Carbon).
 - **모델 이름으로 지정하면** 그 모델 **하나**만 쓰고 폴백하지 않는다. 막히면 실패로 돌려준다(`... [@model 로 지정한 모델이라 다른 모델로 자동 전환하지 않았습니다]`). 다른 모델로 몰래 다시 보내지 말고 단계 이름으로 보내거나 직접 처리한다.
 - 옛 별칭도 받는다: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
-- **자동 선택은 `quick` · `build` 만 고른다.** `@model:` 을 생략하면 워처가 요청 내용으로 고른다(`agy-autotier.ps1`, 규칙 기반이라 틀릴 수 있다).
+- **`@model:` 을 생략하면 Gemini Decision 1 로 전체 단계를 자동 판정하고, 키가 없거나 실패하면 키워드 규칙(`agy-autotier.ps1`)으로 물러나 `quick` · `build` 만 고른다.** `@model:` 을 적으면 Decision 1 은 제2의견(`runtime/logs/tier-decisions.jsonl`)만 기록하고 단계는 바꾸지 않는다.
   판정 이유는 `watcher.log` 의 `모델 자동 선택:` 줄에 남는다. 자동 선택을 하지 않는 경우: `@model:` 로 직접 골랐을 때, `@session` 으로 대화를 이어갈 때(대화는 시작할 때의 모델을 유지한다), `AGY_AUTO_MODEL=off` 일 때(이때는 `build`).
 - 단계 · 모델 · 대기 한도는 설정 파일 `~/.samjil/delegate-agy/config/models.json`(저장소 `runtime/delegate-agy/config/models.json`)에 있다. 동기화 · 설치가 항상 덮어쓰므로 이 PC 에서만 바꿀 값은 같은 폴더의 `models.local.json` 에 그 단계 · 그 항목만 쓴다(예: `{ "tiers": { "build": { "wait_sec": 600 } } }`). 워처는 작업마다 설정을 다시 읽는다.
 - 워처는 켜질 때 `agy models` 를 한 번(20초 제한) 불러 설정의 모델이 실제로 있는지 본다. 없는 모델은 `watcher.log` 에 경고하고 그 단계의 다음 모델로 대신한다. 확인에 실패해도 워처는 뜬다.
@@ -518,7 +518,7 @@ $S -Poll <ID1>,<ID2>
 - `models.local.json` 에 `sub_accounts.enabled = true` 를 넣지 않으면(또는 `false` 이면) **기존 단일 계정 동작과 100% 동일**하게 본계정 하나만 사용한다.
 - **초기 구성 (관리자 PowerShell 최초 1회):** `setup-sub-accounts.ps1 -Slots sub1,sub2` 로 로컬 Windows 부계정(`agy-sub1`, `agy-sub2`), 비비밀 `settings.json`(`mcp_config.json` 은 복사하지 않음), 스킬 읽기 전용 정션(`.agents\skills` · `.gemini\config\rules`), `C:\ProgramData\samjil\sub-bridge` 브리지 및 `C:\ProgramData\samjil\delegate-agy` 공용 스크립트, `LogonType=Password` 스케줄 작업(`samjil-agy-sub-*` -> `sub-supervisor.ps1`)을 구성한다. 구성 뒤 각 슬롯에서 `switch-sub-agy.ps1 -Slot <slot>` 으로 최초 `agy` Google 로그인을 마친다.
 - **자동 라우팅 및 폴백:**
-  - `model_pattern` (기본 `^gemini-4-hydrogen-`) 과 일치하는 작업(예: `quick` / `build` / `gemini-4-hydrogen-*`)만 부계정 슬롯(`running` 가장 적고 쿨다운이 없는 슬롯)으로 전달한다. `@cmd: browser` 및 MCP가 필요한 작업(`primary_only_cmds`)은 항상 본계정이 맡는다.
+  - 모델과 상관없이 켜짐 여부 · 한도 · 슬롯 순서(`running` 가장 적고 쿨다운이 없는 슬롯) · 경로 접근 · `primary_only_cmds` · 기존 세션 계정 규칙에 따라 부계정 슬롯으로 전달한다. `@cmd: browser` 및 MCP가 필요한 작업(`primary_only_cmds`)은 항상 본계정이 맡는다.
   - 한도 초과(`quota_exceeded`) 또는 ACK 타임아웃이 나면 해당 슬롯을 `cooldown_sec`(기본 60초, `models.local.json` 으로 조정 가능) 동안 쿨다운하고 **남은 건강한 부계정 -> 모두 소진되면 본계정** 순으로 자동 폴백한다. 폴백이 일어나면 결과 stderr 에 `[계정 폴백 경고]` 를 출력한다.
 - **한도 · 뷰어 격리:** 부계정 작업의 사후 `/usage` 는 `sub_quota` 와 `usage-history.jsonl` (`src = "agy-sub:<slot>"`) 에 별도로 쌓이며 본계정 Gemini 한도 추정과 `limits_at.gemini` 를 오염시키지 않는다.
 - **수명주기 및 계정 전환:**

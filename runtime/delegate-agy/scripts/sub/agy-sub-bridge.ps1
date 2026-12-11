@@ -47,6 +47,51 @@ function Test-AgySubPathUnderRoot([string]$CandidatePath, [string]$AllowedRootDi
     }
 }
 
+# 현재 사용자 권한으로 폴더를 실제로 열거해 접근 가능한지 본다(Test-Path 는 거부돼도 false 만 줘서 쓰지 않는다).
+# 반환: Ok(접근 가능 또는 판단 불가) · Kind(ok | denied | missing | other) · Message.
+# Kind 가 denied 일 때만 호출자가 위임을 막는다. 없는 경로 · 파일 · 기타 오류는 기존 흐름에 맡기려고 Ok 로 둔다.
+# -Probe 는 시험용 주입 지점이다(경로를 받아 열거하는 스크립트블록, 던진 예외로 결과를 가른다).
+function Test-AgySubDirAccess([string]$Path, [scriptblock]$Probe = $null) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @{ Ok = $true; Kind = "other"; Message = "" } }
+    try {
+        if ($null -ne $Probe) {
+            [void](& $Probe $Path)
+        } else {
+            $en = [System.IO.Directory]::EnumerateFileSystemEntries($Path).GetEnumerator()
+            try { [void]$en.MoveNext() } finally { $en.Dispose() }
+        }
+        return @{ Ok = $true; Kind = "ok"; Message = "" }
+    } catch {
+        $ex = $_.Exception
+        while ($null -ne $ex.InnerException -and $ex -isnot [System.UnauthorizedAccessException]) { $ex = $ex.InnerException }
+        if ($ex -is [System.UnauthorizedAccessException]) { return @{ Ok = $false; Kind = "denied"; Message = $ex.Message } }
+        if ($ex -is [System.IO.DirectoryNotFoundException] -or $ex -is [System.IO.FileNotFoundException]) { return @{ Ok = $true; Kind = "missing"; Message = $ex.Message } }
+        return @{ Ok = $true; Kind = "other"; Message = $ex.Message }
+    }
+}
+
+# 경로가 사용자 프로필 Temp(%TEMP% · %LOCALAPPDATA%\Temp) 아래인지 본다. 부계정 사용자는 이 폴더 권한이 없는 경우가 많다.
+function Test-AgyPathUnderUserTemp([string]$Path, [string[]]$TempRoots = $null) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ($null -eq $TempRoots) {
+        $TempRoots = @($env:TEMP, $env:TMP)
+        if ($env:LOCALAPPDATA) { $TempRoots += (Join-Path $env:LOCALAPPDATA "Temp") }
+    }
+    foreach ($r in @($TempRoots | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        if (Test-AgySubPathUnderRoot $Path $r) { return $true }
+    }
+    return $false
+}
+
+# 부계정 작업자가 agy 를 띄우기 전에 작업 폴더 · 추가 폴더 접근을 시험한다. 막힌 첫 경로를 돌려주고, 모두 괜찮으면 $null.
+function Get-AgySubInaccessibleCwd([string[]]$Paths, [scriptblock]$Probe = $null) {
+    foreach ($p in @($Paths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $r = Test-AgySubDirAccess $p $Probe
+        if (-not $r.Ok) { return [string]$p }
+    }
+    return $null
+}
+
 function Get-AgySubSlotLayout([string]$BridgeRoot, [string]$SlotId, [string]$ComputerName = $env:COMPUTERNAME) {
     $safeRoot = if ([string]::IsNullOrWhiteSpace($BridgeRoot)) { "C:\ProgramData\samjil\sub-bridge" } else { $BridgeRoot.Trim().TrimEnd('\') }
     $rawSlot = ([string]$SlotId).Trim()
@@ -150,6 +195,73 @@ function Read-BridgeJson([string]$Path) {
     return $null
 }
 
+# `agy login --status` 출력(예: "Signed in as someone@example.com (Google OAuth).")에서 이메일을 뽑는다.
+# 로그나 콘솔에는 출력하지 않는다(상태 파일에만 쓴다). 이메일이 없으면 $null.
+function Get-AgyEmailFromLoginStatus([string]$Text) {
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $m = [regex]::Match($Text, '(?i)Signed in as\s+([^\s@()]+)@([^\s()]+)')
+    if (-not $m.Success) { return $null }
+    $local = $m.Groups[1].Value
+    $domain = $m.Groups[2].Value.TrimEnd('.', ',', ';')
+    if (-not $local -or -not $domain) { return $null }
+    return ("{0}@{1}" -f $local, $domain)
+}
+
+# 현재 사용자로 `agy login --status` 를 실행한다. 반환: @{ ExitCode; Stdout; TimedOut }.
+function Invoke-AgyLoginStatusCommand([int]$TimeoutSec = 20) {
+    $cmd = Get-Command agy -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $cmd -or [string]::IsNullOrWhiteSpace([string]$cmd.Source)) { throw "agy 를 찾을 수 없습니다" }
+    $src = [string]$cmd.Source
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    if ($src -match '(?i)\.(cmd|bat)$') {
+        $psi.FileName = "cmd.exe"
+        $psi.Arguments = '/d /c ""' + $src + '" login --status"'
+    } else {
+        $psi.FileName = $src
+        $psi.Arguments = "login --status"
+    }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit([Math]::Max(1, $TimeoutSec) * 1000)) {
+            try { & taskkill /PID $proc.Id /T /F 2>$null | Out-Null } catch {}
+            return @{ ExitCode = $null; Stdout = ""; TimedOut = $true }
+        }
+        $proc.WaitForExit()
+        return @{ ExitCode = [int]$proc.ExitCode; Stdout = [string]$outTask.Result; TimedOut = $false }
+    } finally {
+        $proc.Dispose()
+    }
+}
+
+# 부계정(다른 Windows 사용자) 로그인 상태를 뷰어가 읽을 수 있게 <status>\auth-status.json 으로 남긴다.
+# 내용: { signed_in, email(전체 이메일 또는 null), checked_at(UTC ISO) }. 이메일은 이 파일에만 쓰고 로그 · 콘솔에는 남기지 않는다.
+# $Runner 는 시험용 주입점(인자 없음, @{ ExitCode; Stdout; TimedOut } 반환). 확인 못 하면(시간 초과 · 실행 실패) 파일을 건드리지 않고 $false.
+function Write-AgySubAuthStatus([hashtable]$Layout, [scriptblock]$Runner = $null, [int]$TimeoutSec = 20) {
+    if ($null -eq $Layout -or [string]::IsNullOrWhiteSpace([string]$Layout["StatusDir"])) { return $false }
+    try {
+        $res = if ($null -ne $Runner) { & $Runner } else { Invoke-AgyLoginStatusCommand $TimeoutSec }
+        if ($null -eq $res -or [bool](Get-AgySubObjProp $res "TimedOut" $false)) { return $false }
+        $codeRaw = Get-AgySubObjProp $res "ExitCode" $null
+        if ($null -eq $codeRaw) { return $false }
+        $signedIn = ([int]$codeRaw -eq 0)
+        $emailValue = if ($signedIn) { Get-AgyEmailFromLoginStatus ([string](Get-AgySubObjProp $res "Stdout" "")) } else { $null }
+        $payload = [ordered]@{
+            signed_in  = $signedIn
+            email      = $emailValue
+            checked_at = [datetime]::UtcNow.ToString("o")
+        }
+        return (Write-BridgeJsonAtomic (Join-Path ([string]$Layout["StatusDir"]) "auth-status.json") $payload)
+    } catch {
+        return $false
+    }
+}
+
 function ConvertTo-NormalizedSubPath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
     $clean = $Path.Trim().Replace('/', '\')
@@ -190,21 +302,12 @@ function Test-AgySubPathAccessible([string[]]$Cwds, [string]$PrimaryUserProfile 
     return $true
 }
 
-function Test-AgySubAccountCandidate($SubCfg, [string]$FirstModel, [string]$SlashCmd = "", [string[]]$Cwds = @(), $ExistingSession = $null, [bool]$Upgrade = $false, [bool]$SkipModelPattern = $false) {
+function Test-AgySubAccountCandidate($SubCfg, [string]$FirstModel, [string]$SlashCmd = "", [string[]]$Cwds = @(), $ExistingSession = $null, [bool]$Upgrade = $false) {
     if ($null -eq $SubCfg) { return @{ Eligible = $false; Reason = "disabled" } }
     $enabled = [bool](Get-AgySubObjProp $SubCfg "Enabled" $false)
     $slots = @(Get-AgySubObjProp $SubCfg "Slots" @())
     if (-not $enabled -or $slots.Count -eq 0) {
         return @{ Eligible = $false; Reason = "disabled" }
-    }
-
-    if (-not $SkipModelPattern) {
-        $pattern = [string](Get-AgySubObjProp $SubCfg "ModelPattern" "^gemini-4-hydrogen-")
-        if ([string]::IsNullOrWhiteSpace($pattern)) { $pattern = "^gemini-4-hydrogen-" }
-        $m = ([string]$FirstModel).Trim()
-        if ([string]::IsNullOrWhiteSpace($m) -or ($m -notmatch $pattern)) {
-            return @{ Eligible = $false; Reason = "model_mismatch" }
-        }
     }
 
     $cmdNorm = ([string]$SlashCmd).Trim().TrimStart('/').ToLowerInvariant()
@@ -235,18 +338,6 @@ function Test-AgySubAccountCandidate($SubCfg, [string]$FirstModel, [string]$Slas
     }
 
     return @{ Eligible = $true; Reason = "ok" }
-}
-
-function Get-AgyHydrogenPrefixChain([string[]]$ModelChain, [string]$Pattern = "^gemini-4-hydrogen-") {
-    $pat = if ([string]::IsNullOrWhiteSpace($Pattern)) { "^gemini-4-hydrogen-" } else { $Pattern }
-    $list = New-Object System.Collections.Generic.List[string]
-    foreach ($m in @($ModelChain)) {
-        $ms = ([string]$m).Trim()
-        if (-not $ms) { continue }
-        if ($ms -match $pat) { [void]$list.Add($ms) }
-        else { break }
-    }
-    return @($list.ToArray())
 }
 
 function Get-AgyModelFamilyList([string]$Model) {
@@ -374,6 +465,20 @@ function Get-AgyAccountFailureLabel([string]$Kind) {
     }
 }
 
+function Merge-AgyApiFailedTriedModels($AgyResult, [string[]]$ApiTried) {
+    # Gemini API 시도가 실패해 Agy 계정 경로로 넘어간 작업: API 모델을 시도한 모델 목록 맨 앞에 넣는다(기록 · 실패 문구용).
+    # 이미 들어 있으면 다시 넣지 않는다. 시도 횟수에도 한 번 더한다.
+    if ($null -eq $AgyResult) { return }
+    $api = @($ApiTried | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($api.Count -eq 0) { return }
+    $cur = @(@($AgyResult.TriedModels) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $add = @($api | Where-Object { $cur -notcontains $_ })
+    if ($add.Count -eq 0) { return }
+    $AgyResult.TriedModels = @(@($add) + @($cur))
+    $att = if ($null -ne $AgyResult.Attempts) { [int]$AgyResult.Attempts } else { 0 }
+    $AgyResult.Attempts = $att + $add.Count
+}
+
 function Get-AgySubFailureReasonCode([string]$Message) {
     if ([string]::IsNullOrWhiteSpace($Message)) { return "other" }
     $m = [string]$Message
@@ -478,7 +583,7 @@ function Get-AgySubSlotSkipInfo($SlotObj, [string]$BridgeRoot, [datetime]$NowUtc
 }
 
 function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantModel, [string[]]$Cwds = @(), [string]$SlashCmd = "", $ExistingSession = $null, [bool]$Upgrade = $false, [string]$TaskId = "", [datetime]$NowUtc = [datetime]::UtcNow, $PrimaryQuota = $null) {
-    $cand = Test-AgySubAccountCandidate $SubCfg $WantModel $SlashCmd $Cwds $ExistingSession $Upgrade $true
+    $cand = Test-AgySubAccountCandidate $SubCfg $WantModel $SlashCmd $Cwds $ExistingSession $Upgrade
     if (-not $cand.Eligible) {
         $reasonText = switch ([string]$cand.Reason) {
             "disabled"         { "부계정 사용 안 함" }

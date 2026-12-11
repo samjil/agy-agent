@@ -782,7 +782,7 @@ function Invoke-AgyFailureDiagnostics {
         $tsStr = if ($r['timestamp']) { [string]$r['timestamp'] } else { '' }
         $durSec = ConvertTo-AgyDoctorDouble $r['elapsed_sec'] 0
         $waitSec = 0
-        if ($tId -match '^claude_(\d{9,11})_\d+' -and $tsStr) {
+        if ($tId -match '^(?:claude|agy)_(\d{9,11})_\d+' -and $tsStr) {
             try {
                 $createdEpoch = [double]$Matches[1]
                 $endEpoch = [double]([DateTimeOffset][datetime]::Parse($tsStr, [System.Globalization.CultureInfo]::InvariantCulture)).ToUnixTimeSeconds()

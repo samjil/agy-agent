@@ -17,7 +17,7 @@
       "model": "gemini-4-hydrogen-high",
       "fallback": ["gemini-4-hydrogen-medium", "gemini-4-neon-medium"],
       "wait_sec": 600,
-      "use": "Hydrogen 상위 추론 구현 · 다중 파일 수정 · Orchestrator 실행기(hydrogen-high)와 동급 부계정(agy-sub) 위임"
+      "use": "Hydrogen 상위 추론 구현 · 다중 파일 수정"
     },
     "build-hard": {
       "model": "gemini-4-neon-medium",

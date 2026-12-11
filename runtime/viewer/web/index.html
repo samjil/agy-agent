@@ -9,39 +9,11 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-    <script id="theme-init">
-      (function () {
-        var pref = 'system';
-        try {
-          var v = localStorage.getItem('samjil.v2.theme');
-          if (!v && localStorage.getItem('samjil.v2.legacyMigrated') !== '1') {
-            v = localStorage.getItem('samjil-viewer-theme');
-          }
-          if (v === 'light' || v === 'dark') {
-            pref = v;
-          }
-        } catch (e) {}
-        var light = false;
-        try {
-          light = Boolean(
-            window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches,
-          );
-        } catch (e) {}
-        var theme = pref === 'system' ? (light ? 'light' : 'dark') : pref;
-        var root = document.documentElement;
-        root.classList.toggle('dark', theme === 'dark');
-        root.setAttribute('data-theme', theme);
-        root.setAttribute('data-theme-pref', pref);
-        if (root.style) {
-          root.style.colorScheme = theme;
-        }
-      })();
-    </script>
-    <script type="module" crossorigin src="/assets/index-CjTs_WaT.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-vOpvinv-.css">
+    <script id="theme-init" src="/theme-init.js"></script>
+    <script type="module" crossorigin src="/assets/index-1Zk19N_5.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DE7ANjU_.css">
   </head>
   <body>
     <div id="root"></div>
-
   </body>
 </html>

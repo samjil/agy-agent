@@ -513,7 +513,7 @@ function Get-TaskStartTime([string]$Id, [datetime]$Fallback) {
             }
         } catch {}
     }
-    if ($Id -match '^claude_(\d{9,11})_\d+$') {
+    if ($Id -match '^(?:claude|agy)_(\d{9,11})_\d+$') {
         try {
             return [DateTimeOffset]::FromUnixTimeSeconds([int64]$Matches[1]).LocalDateTime
         } catch {}
@@ -836,7 +836,32 @@ function Get-BriefTierInfo([string]$Text, $CallerMeta = $null) {
     if ($cmdName -in @('swarm', 'run-workflow', 'boost')) {
         $waitSec = [Math]::Max($waitSec, 1200)
     }
-    return @{ Tier = $tier; Model = $resolvedModel; WaitSec = $waitSec; Cmd = $cmdDisplay; Mode = $modeName }
+    return @{ Tier = $tier; Model = $resolvedModel; WaitSec = $waitSec; Cmd = $cmdDisplay; Mode = $modeName; Session = $session; HasModel = (-not [string]::IsNullOrWhiteSpace($model)) }
+}
+
+# 주계정이 꺼져 있고 부계정도 없을 때 이 지시문을 Gemini API 에이전트가 받을 수 있는지 본다.
+# 워처는 계정 상태와 상관없이 API 를 먼저 시도하므로, 제출 단계에서도 같은 판정(Test-GeminiApiAgentRoutingEligible)을 쓴다.
+function Test-SubmitApiOnlyEligible([string]$Text) {
+    try {
+        $info = Get-BriefTierInfo $Text $null
+        if (-not $info -or -not $info.Model) { return @{ Eligible = $false; Reason = "no_tier" } }
+        $acct = ""
+        foreach ($hLine in @($Text -split "`r?`n")) {
+            if ($hLine -match '^\s*$') { continue }
+            $mAcct = [regex]::Match($hLine, '^\ufeff?\s*@([A-Za-z]+)\s*:(.*)$')
+            if (-not $mAcct.Success) { break }
+            if ($mAcct.Groups[1].Value -ieq 'account' -and -not $acct) { $acct = $mAcct.Groups[2].Value.Trim() }
+        }
+        $runnerLib = Join-Path $PSScriptRoot "sub\gemini-agent-runner.ps1"
+        if (-not (Test-Path -LiteralPath $runnerLib -PathType Leaf)) { return @{ Eligible = $false; Reason = "no_runner_lib" } }
+        . $runnerLib
+        # @session 은 이어 갈 대화가 있을 수 있어 API(새 대화만 가능)로 보내지 않는다.
+        $elig = Test-GeminiApiAgentRoutingEligible -FirstModel ([string]$info.Model) -RequestedAccount $acct -Cmd ([string]$info.Cmd) -Mode ([string]$info.Mode) -ConversationId ([string]$info.Session)
+        $elig['Model'] = [string]$info.Model
+        return $elig
+    } catch {
+        return @{ Eligible = $false; Reason = "check_failed" }
+    }
 }
 
 # 작업 하나의 대기 한도(초). 실행 표시 파일의 단계(워처가 정한 것) > inbox/processed 지시문에서 짐작한 단계 > 0(모름)
@@ -1359,6 +1384,39 @@ if ($ids.Count -eq 0) {
     $split = Split-TaskReason $text
     if ($split.Reason) { $taskReason = $split.Reason; $text = $split.Text }
     if (-not $text.Trim()) { Stop-WithCode 3 "지시문이 비었습니다. @reason 줄 말고 지시문 본문을 주세요." }
+    # 주계정 위임이 꺼져 있으면(primary-pause.flag) 부계정으로만 보낸다: 쓸 수 있는 부계정이 없으면 제출하지 않는다.
+    $primaryOffNoSub = $false
+    if ([string]::IsNullOrWhiteSpace($env:AGY_SUB_SLOT)) {
+        try {
+            $acctPowerLibGate = Join-Path $PSScriptRoot "sub\agy-account-power.ps1"
+            $bridgeLibPower = Join-Path $PSScriptRoot "sub\agy-sub-bridge.ps1"
+            if ((Test-Path -LiteralPath $acctPowerLibGate -PathType Leaf) -and (Test-Path -LiteralPath $bridgeLibPower -PathType Leaf)) {
+                . $acctPowerLibGate
+                if (Test-AgyPrimaryPowerOff $script:RuntimeDirResolved) {
+                    . $bridgeLibPower
+                    $cfgPower = if ($script:ModelsReady) { Get-AgyModelConfig } else { $null }
+                    $subCfgPower = if ($cfgPower) { $cfgPower.SubAccounts } else { $null }
+                    $bRootPower = if ($subCfgPower) { Get-AgySubBridgeRoot $subCfgPower } else { "" }
+                    $priQPower = Get-SubmitPrimaryQuotaSnapshot $script:RuntimeDirResolved
+                    if (-not (Test-AgyAnySubAvailable $subCfgPower $bRootPower $priQPower ([datetime]::UtcNow))) { $primaryOffNoSub = $true }
+                }
+            }
+        } catch {}
+    }
+    if ($primaryOffNoSub) {
+        $apiOnly = Test-SubmitApiOnlyEligible $text
+        if ($apiOnly.Eligible) {
+            Write-SubmitErrorLine ("[계정] 주계정 위임이 꺼져 있고 쓸 수 있는 부계정이 없어 Gemini API 에이전트로만 실행합니다({0}). API 가 실패하면 워처의 기존 폴백 규칙을 따릅니다." -f [string]$apiOnly.Model)
+            $primaryOffNoSub = $false
+        }
+    }
+    if ($primaryOffNoSub) {
+        $offMsg = "주계정 위임이 꺼져 있고 쓸 수 있는 부계정이 없어 위임하지 않습니다. 현재 세션에서 직접 수행하세요."
+        Write-Output $offMsg
+        Write-SubmitErrorLine $offMsg
+        $script:LastSubmitExitCode = 1
+        return
+    }
     # 주계정 == 부계정 동일 계정(same_as_primary) 위임 사전 차단: 같은 계정끼리 위임해 한도만 중복 소모하는 것을 막는다.
     $reqSubmitAcct = ""
     foreach ($hLine in @($text -split "`r?`n")) {
@@ -1374,6 +1432,12 @@ if ($ids.Count -eq 0) {
             $bridgeLibGate = Join-Path $PSScriptRoot "sub\agy-sub-bridge.ps1"
             if (Test-Path -LiteralPath $bridgeLibGate -PathType Leaf) {
                 . $bridgeLibGate
+                # 부계정 사용자는 보낸 사용자의 Temp 폴더 권한이 없는 경우가 많다. 막지는 않고 경고만 낸다.
+                foreach ($tmpCwd in @(Get-TaskCwdsFromText $text)) {
+                    if (Test-AgyPathUnderUserTemp $tmpCwd) {
+                        Write-SubmitErrorLine "[경고] @cwd($tmpCwd)가 사용자 Temp 아래라 부계정 사용자가 접근하지 못할 수 있습니다. 저장소 폴더를 쓰거나 주 계정으로 보내세요."
+                    }
+                }
                 $cfgGate = if ($script:ModelsReady) { Get-AgyModelConfig } else { $null }
                 if ($cfgGate -and $cfgGate.SubAccounts -and $cfgGate.SubAccounts.Enabled -and @($cfgGate.SubAccounts.Slots).Count -gt 0) {
                     $priQGate = Get-SubmitPrimaryQuotaSnapshot $script:RuntimeDirResolved
@@ -1505,6 +1569,10 @@ if ($ids.Count -eq 0) {
             }
         }
     } catch {}
+    # Antigravity 호출자(위 Get-AntigravityCallerMeta 판정)가 낸 작업은 접두사를 agy_ 로 바꾼다. Claude 호출자는 claude_ 그대로.
+    if ($metaObj.Contains('src_client') -and [string]$metaObj['src_client'] -eq 'antigravity') {
+        $id = $id -replace '^claude_', 'agy_'
+    }
     # 메타 파일: Claude 모델을 알았거나 사유(@reason)가 있을 때 남긴다. 사유는 실측 통계가 나중에 읽으므로 통계 보관 기간(90일)만큼 둔다.
     try {
         if ($taskReason) { $metaObj['reason'] = $taskReason }
@@ -1536,7 +1604,28 @@ if ($ids.Count -eq 0) {
             $extraInfo = ""
             if ($tierInfo.Cmd) { $extraInfo += " · 명령 $($tierInfo.Cmd)" }
             if ($tierInfo.Mode) { $extraInfo += " · 모드 $($tierInfo.Mode)" }
-            Write-SubmitErrorLine ("[단계] {0} ({1}){2} · 대기 한도 {3}초(-CancelOnTimeout 의 기본값)" -f $(if ($tierInfo.Tier) { $tierInfo.Tier } else { "모델 지정" }), $tierInfo.Model, $extraInfo, $tierInfo.WaitSec)
+            $tierDisplay = if ($tierInfo.Tier) { $tierInfo.Tier } else { "모델 지정" }
+            $autoEnabledForSubmit = (-not (Get-Command Test-AgyAutoTierEnabled -ErrorAction SilentlyContinue)) -or (Test-AgyAutoTierEnabled)
+            if (-not $tierInfo.HasModel -and -not $tierInfo.Session -and $autoEnabledForSubmit -and $tierInfo.Tier) {
+                try {
+                    if (-not (Get-Command Test-GeminiApiKeySet -ErrorAction SilentlyContinue)) {
+                        $gkLib = Join-Path $PSScriptRoot "sub\gemini-api-key.ps1"
+                        if (Test-Path -LiteralPath $gkLib -PathType Leaf) { . $gkLib }
+                    }
+                    if (-not (Get-Command Get-GeminiApiConfig -ErrorAction SilentlyContinue)) {
+                        $guLib = Join-Path $PSScriptRoot "sub\gemini-api-usage.ps1"
+                        if (Test-Path -LiteralPath $guLib -PathType Leaf) { . $guLib }
+                    }
+                    if ((Get-Command Get-GeminiApiConfig -ErrorAction SilentlyContinue) -and (Get-Command Test-GeminiApiKeySet -ErrorAction SilentlyContinue)) {
+                        $submitApiCfg = Get-GeminiApiConfig
+                        $submitDataDir = (Get-AgyLayout $script:RuntimeDirResolved).DataDir
+                        if ($submitApiCfg -and [bool]$submitApiCfg.TierDecision -and (Test-GeminiApiKeySet -DataDir $submitDataDir)) {
+                            $tierDisplay = "자동(Decision 1 판정, 규칙 판정 {0})" -f $tierInfo.Tier
+                        }
+                    }
+                } catch {}
+            }
+            Write-SubmitErrorLine ("[단계] {0} ({1}){2} · 대기 한도 {3}초(-CancelOnTimeout 의 기본값)" -f $tierDisplay, $tierInfo.Model, $extraInfo, $tierInfo.WaitSec)
         }
     } catch {}
     $script:SubmittedRecoverTried = $false

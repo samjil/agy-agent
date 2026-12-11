@@ -6,7 +6,7 @@ Write `@model: <tier>` in the directive lines. The tiers, their models, fallback
 |---|---|---|---|
 | `quick` | lookups, summaries, translation, format conversion, short questions (fastest, lowest quota) | hydrogen-low -> hydrogen-medium -> neon-low | 3 min |
 | `build` | boilerplate, unit tests, simple UI, clearly specified repeated edits (50%+ less quota than Carbon) | hydrogen-medium -> hydrogen-high -> neon-low | 8 min |
-| `build-high` | higher-reasoning Hydrogen implementation & same-level `agy-sub` delegation from a `high` session | hydrogen-high -> hydrogen-medium -> neon-medium | 10 min |
+| `build-high` | higher-reasoning Hydrogen implementation | hydrogen-high -> hydrogen-medium -> neon-medium | 10 min |
 | `build-hard` | multi-file edits, refactors, debugging, many edge cases, or failed `build` (~30% less quota than Carbon) | neon-medium -> neon-high -> hydrogen-xhigh -> carbon-medium | 12 min |
 | `feature` | multi-file feature where Agy also plans the split and the steps (Neon plans/reviews + Hydrogen executes) | orchestrator-neon -> neon-high -> orchestrator-carbon -> hydrogen-high | 20 min |
 | `feature-carbon` | hard architecture/initial design across multiple files (Carbon reads/designs read-only + Hydrogen executes; ~24% less quota and ~19% faster than Carbon alone) | orchestrator-carbon -> carbon-high -> orchestrator-neon -> neon-high | 20 min |

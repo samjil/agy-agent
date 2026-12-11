@@ -394,8 +394,8 @@ function ConvertFrom-ClaudeUsageOutput([string]$RawOutput, [datetime]$NowUtc = [
     }
     $text = [regex]::Replace($text, '\x1b\[[0-9;]*[A-Za-z]', '')
 
-    $mSess = [regex]::Match($text, '(?im)^\s*Current\s+session\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*[^\w\r\n]+\s*resets\s+([^\r\n]+))?')
-    $mWeek = [regex]::Match($text, '(?im)^\s*Current\s+week(?:\s*\([^)]*\))?\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:\s*[^\w\r\n]+\s*resets\s+([^\r\n]+))?')
+    $mSess = [regex]::Match($text, '(?im)^\s*Current\s+session\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:[^\r\n]*?\bresets\s+([^\r\n]+))?')
+    $mWeek = [regex]::Match($text, '(?im)^\s*Current\s+week(?:\s*\([^)]*\))?\s*:\s*(\d+(?:\.\d+)?)%\s*used(?:[^\r\n]*?\bresets\s+([^\r\n]+))?')
     if (-not $mSess.Success -and -not $mWeek.Success) { return $null }
 
     $payload = [ordered]@{
