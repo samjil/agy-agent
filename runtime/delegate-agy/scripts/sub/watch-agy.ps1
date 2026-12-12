@@ -170,10 +170,10 @@ function Test-AgyFallbackError([string]$ErrorText, [string]$Model) {
 #   @raw:     true 면 워처가 표준 규칙(DO NOT COMMIT 등, agy-rules.ps1)을 프롬프트에 자동으로 붙이지 않는다
 #   @upgrade: true 면 @session 으로 이어가는 대화에 다른 @model 을 줘도 오류 대신 "모델 승격"을 한다: 새 대화를 시작하고 이전 질문·답 글을 지시문 위에 붙인다(Resolve-RequestedModel)
 #   @account: 실행 계정을 명시적으로 지정한다(primary · sub-auto · sub1 · sub2 등). primary 지정 시 부계정으로 라우팅하지 않고 주 계정에서 직접 실행하며, 부계정 지정 시 모델 계열 제한 없이 해당 부계정으로만 실행하고 주 계정으로 폴백하지 않는다
-#   @runner:  실행기 지정(print · acp, 미지정/그 외는 기본 print 경로)
-# 반환: @{ Cwd; Session; Model; Cmd; Mode; Raw; Upgrade; Account; Runner; Prompt }  (Cwd 는 폴더 배열이고 없으면 빈 배열, Session/Model/Cmd/Mode/Account/Runner 는 없으면 $null, Raw/Upgrade 는 $true/$false)
+#   @runner:  (폐지) 이전 버전 호환용으로 줄만 읽어 버리고 프롬프트에는 넣지 않는다(값은 무시)
+# 반환: @{ Cwd; Session; Model; Cmd; Mode; Raw; Upgrade; Account; Prompt }  (Cwd 는 폴더 배열이고 없으면 빈 배열, Session/Model/Cmd/Mode/Account 는 없으면 $null, Raw/Upgrade 는 $true/$false)
 function ConvertFrom-TaskDirectives([string]$rawText) {
-    $cwdRaw = New-Object System.Collections.ArrayList; $session = $null; $model = $null; $cmd = $null; $mode = $null; $raw = $false; $upgrade = $false; $account = $null; $runner = $null
+    $cwdRaw = New-Object System.Collections.ArrayList; $session = $null; $model = $null; $cmd = $null; $mode = $null; $raw = $false; $upgrade = $false; $account = $null
     $prompt = $rawText
     while ($prompt.Length -gt 0) {
         $firstLine = ($prompt -split "`r?`n", 2)[0]
@@ -196,15 +196,14 @@ function ConvertFrom-TaskDirectives([string]$rawText) {
         } elseif ($firstLine -match '^\ufeff?@account:\s*(.+)$') {
             $account = $Matches[1].Trim().ToLowerInvariant()
         } elseif ($firstLine -match '^\ufeff?@runner:\s*(.+)$') {
-            $rVal = $Matches[1].Trim().ToLowerInvariant()
-            $runner = if ($rVal -eq "print" -or $rVal -eq "acp") { $rVal } else { $null }
+            # 폐지된 지시어: 줄만 버리고 값은 쓰지 않는다
         } else {
             break
         }
         $rest = ($prompt -split "`r?`n", 2)
         $prompt = if ($rest.Length -gt 1) { $rest[1] } else { "" }
     }
-    return @{ Cwd = @(ConvertTo-CwdList $cwdRaw.ToArray()); Session = $session; Model = $model; Cmd = $cmd; Mode = $mode; Raw = $raw; Upgrade = $upgrade; Account = $account; Runner = $runner; Prompt = $prompt }
+    return @{ Cwd = @(ConvertTo-CwdList $cwdRaw.ToArray()); Session = $session; Model = $model; Cmd = $cmd; Mode = $mode; Raw = $raw; Upgrade = $upgrade; Account = $account; Prompt = $prompt }
 }
 
 # 요청한 @model 을 확인합니다.
@@ -479,13 +478,6 @@ if (-not (Test-Path $spawnFile)) {
     $spawnFile = Join-Path (Split-Path $PSScriptRoot -Parent) "agy-spawn.ps1"
 }
 if (Test-Path $spawnFile) { . $spawnFile }
-
-# 부계정 채팅용 ACP(Agent Client Protocol) 호스트 · 턴 클라이언트 헬퍼(agy-acp.ps1). 테스트: tests\delegate-agy\agy-acp.tests.ps1
-$acpFile = Join-Path $PSScriptRoot "agy-acp.ps1"
-if (-not (Test-Path $acpFile)) {
-    $acpFile = Join-Path (Split-Path $PSScriptRoot -Parent) "agy-acp.ps1"
-}
-if (Test-Path $acpFile) { . $acpFile }
 
 # 위임 작업 파일(processed · outbox · 스크린샷 등) 보관 기간 정리(agy-retention.ps1). 테스트: tests\delegate-agy\agy-retention.tests.ps1
 $retentionFile = Join-Path $PSScriptRoot "agy-retention.ps1"
@@ -2309,11 +2301,9 @@ function Test-SpaceOverlap($CwdsA, $CwdsB) {
 
 # 두 작업을 동시에 돌리면 안 되는가:
 # - 기본(print): 세션 이름이 같고(비어 있지 않고) 공간이 겹칠 때만 그렇다.
-# - ACP 후보 작업이 포함되면: 같은 @session 이면 @cwd 가 달라도 직렬화한다(AgyAcpHostV1 -32001 same session busy 방지).
-function Test-TaskConflict([string]$SessionA, $CwdsA, [string]$SessionB, $CwdsB, [bool]$AcpA = $false, [bool]$AcpB = $false) {
+function Test-TaskConflict([string]$SessionA, $CwdsA, [string]$SessionB, $CwdsB) {
     if (-not $SessionA -or -not $SessionB) { return $false }
     if ($SessionA -ne $SessionB) { return $false }
-    if ($AcpA -or $AcpB) { return $true }
     return (Test-SpaceOverlap $CwdsA $CwdsB)
 }
 
@@ -2795,250 +2785,6 @@ function Write-SubCancelledResult([string]$TaskId, [string]$ReasonText = "", $Cl
     }
 }
 
-function New-AgyAcpProgressState {
-    param([string]$TaskId = "")
-    return @{
-        TaskId            = $TaskId
-        State             = "running"
-        CurrentAction     = ""
-        Thinking          = ""
-        Steps             = (New-Object System.Collections.ArrayList)
-        ToolStepById      = @{}
-        ContextBefore     = $null
-        ContextAfter      = $null
-        ContextSize       = $null
-        PermissionDenials = (New-Object System.Collections.ArrayList)
-        Dirty             = $false
-        LastWriteUtc      = [datetime]::MinValue
-    }
-}
-
-function Update-AgyAcpProgressState {
-    param(
-        $State,
-        $Event
-    )
-    if ($null -eq $State -or $null -eq $Event) { return }
-    $kind = if ($Event.Kind) { [string]$Event.Kind } else { "" }
-
-    $addStep = {
-        param($st)
-        while ($State.Steps.Count -ge 200) {
-            $State.Steps.RemoveAt(0)
-        }
-        [void]$State.Steps.Add($st)
-    }
-
-    $closeThinkingStep = {
-        if ($State.Steps.Count -gt 0) {
-            $last = $State.Steps[$State.Steps.Count - 1]
-            if ($last['kind'] -eq 'thinking' -and $last['status'] -eq 'running') {
-                $last['status'] = 'done'
-            }
-        }
-    }
-
-    switch ($kind) {
-        "agent_thought_chunk" {
-            $State.State = "thinking"
-            $chunk = if ($null -ne $Event.Text) { [string]$Event.Text } else { "" }
-            if ($chunk.Length -gt 0) {
-                $newThink = $State.Thinking + $chunk
-                if ($newThink.Length -gt 8000) {
-                    $newThink = $newThink.Substring($newThink.Length - 8000)
-                }
-                $State.Thinking = $newThink
-                if ($State.Steps.Count -gt 0 -and $State.Steps[$State.Steps.Count - 1]['kind'] -eq 'thinking') {
-                    $lastStep = $State.Steps[$State.Steps.Count - 1]
-                    $curTxt = [string]$lastStep['text']
-                    if ($curTxt.Length -lt 1200) {
-                        $remain = 1200 - $curTxt.Length
-                        $lastStep['text'] = $curTxt + $(if ($chunk.Length -gt $remain) { $chunk.Substring(0, $remain) } else { $chunk })
-                    }
-                    $lastStep['status'] = "running"
-                } else {
-                    $initTxt = if ($chunk.Length -gt 1200) { $chunk.Substring(0, 1200) } else { $chunk }
-                    & $addStep ([ordered]@{
-                        kind   = "thinking"
-                        tool   = ""
-                        text   = $initTxt
-                        detail = ""
-                        status = "running"
-                    })
-                }
-            }
-            $State.Dirty = $true
-        }
-
-        "tool_call" {
-            & $closeThinkingStep
-            $tcId = if ($Event.ToolCallId) { [string]$Event.ToolCallId } else { "" }
-            $tKind = if ($Event.ToolKind) { [string]$Event.ToolKind } else { "도구" }
-            $tTitle = if ($null -ne $Event.Title) { [string]$Event.Title } else { "" }
-            $tStatusRaw = if ($Event.Status) { ([string]$Event.Status).ToLowerInvariant() } else { "" }
-            $stStatus = if ($tStatusRaw -eq "completed") { "done" } elseif ($tStatusRaw -eq "failed") { "failed" } else { "running" }
-
-            if ($tcId -and $State.ToolStepById.ContainsKey($tcId)) {
-                $existing = $State.ToolStepById[$tcId]
-                $existing['tool'] = $tKind
-                if ($tTitle) { $existing['text'] = $tTitle }
-                $existing['status'] = $stStatus
-            } else {
-                $step = [ordered]@{
-                    kind   = "tool"
-                    tool   = $tKind
-                    text   = $tTitle
-                    detail = ""
-                    status = $stStatus
-                }
-                & $addStep $step
-                if ($tcId) { $State.ToolStepById[$tcId] = $step }
-            }
-            $State.State = "tool"
-            $State.CurrentAction = if ($tTitle) { $tTitle } else { $tKind }
-            $State.Dirty = $true
-        }
-
-        "tool_call_update" {
-            $tcId = if ($Event.ToolCallId) { [string]$Event.ToolCallId } else { "" }
-            $tStatusRaw = if ($Event.Status) { ([string]$Event.Status).ToLowerInvariant() } else { "" }
-            $mappedStatus = if ($tStatusRaw -eq "completed") { "done" } elseif ($tStatusRaw -eq "failed") { "failed" } else { "running" }
-            $tTitle = if ($null -ne $Event.Title) { [string]$Event.Title } else { "" }
-            $tKind = if ($Event.ToolKind) { [string]$Event.ToolKind } else { "" }
-
-            if ($tcId -and $State.ToolStepById.ContainsKey($tcId)) {
-                $existing = $State.ToolStepById[$tcId]
-                $existing['status'] = $mappedStatus
-                if ($tTitle) { $existing['text'] = $tTitle }
-                if ($tKind) { $existing['tool'] = $tKind }
-            }
-            if ($mappedStatus -eq "running") {
-                $State.State = "tool"
-                if ($tTitle) { $State.CurrentAction = $tTitle }
-            }
-            $State.Dirty = $true
-        }
-
-        "agent_message_chunk" {
-            & $closeThinkingStep
-            $State.State = "writing"
-            $State.CurrentAction = "답 작성 중"
-            $State.Dirty = $true
-        }
-
-        "permission_denied" {
-            & $closeThinkingStep
-            $pKind = if ($Event.ToolKind) { [string]$Event.ToolKind } else { "" }
-            $pTitle = if ($null -ne $Event.Title) { [string]$Event.Title } else { "" }
-            $pOutcome = if ($Event.Outcome) { [string]$Event.Outcome } else { "" }
-            $cleanTitle = ($pTitle -replace '\r?\n', ' ').Trim()
-            if ($cleanTitle.Length -gt 120) { $cleanTitle = $cleanTitle.Substring(0, 120) }
-            $pText = "권한 요청 거부: " + $pKind + $(if ($cleanTitle) { " · " + $cleanTitle } else { "" })
-            $pDetail = if ($pOutcome -eq "cancelled") { "거부 옵션이 없어 요청을 취소했습니다" } else { "Agy 가 권한 없이 계속 진행합니다" }
-            & $addStep ([ordered]@{
-                kind   = "system"
-                tool   = ""
-                text   = $pText
-                detail = $pDetail
-                status = "done"
-            })
-            [void]$State.PermissionDenials.Add([ordered]@{
-                tool_kind = $pKind
-                title     = $pTitle
-                outcome   = $pOutcome
-            })
-            $State.Dirty = $true
-        }
-
-        "usage" {
-            $uPhase = if ($Event.Phase) { [string]$Event.Phase } else { "" }
-            if ($null -ne $Event.Used) {
-                $uVal = [int64]$Event.Used
-                if ($uPhase -eq "before") {
-                    if ($null -eq $State.ContextBefore) { $State.ContextBefore = $uVal }
-                } elseif ($uPhase -eq "turn") {
-                    $State.ContextAfter = $uVal
-                }
-            }
-            if ($null -ne $Event.Size) {
-                $State.ContextSize = [int64]$Event.Size
-            }
-            $State.Dirty = $true
-        }
-
-        "done" {
-            foreach ($st in $State.Steps) {
-                if ($st['status'] -eq 'running') { $st['status'] = 'done' }
-            }
-            $State.State = "done"
-            $State.Dirty = $true
-        }
-
-        "started" {
-            if ([string]::IsNullOrWhiteSpace([string]$State.State)) { $State.State = "running" }
-            $State.Dirty = $true
-        }
-    }
-}
-
-function Write-AgyAcpProgressFile {
-    param(
-        $State,
-        [string]$Path,
-        [switch]$Force,
-        [datetime]$NowUtc = ([datetime]::UtcNow)
-    )
-    if ($null -eq $State -or [string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if (-not $Force) {
-        if (-not $State.Dirty) { return $false }
-        if ($State.LastWriteUtc -ne [datetime]::MinValue -and (($NowUtc - $State.LastWriteUtc).TotalMilliseconds -lt 400)) {
-            return $false
-        }
-    }
-
-    $tmp = ""
-    try {
-        $dir = Split-Path -Path $Path -Parent
-        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
-            [void][System.IO.Directory]::CreateDirectory($dir)
-        }
-        $payload = [ordered]@{
-            task_id            = [string]$State.TaskId
-            updated_at         = $NowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
-            state              = [string]$State.State
-            current_action     = [string]$State.CurrentAction
-            thinking           = [string]$State.Thinking
-            steps              = @($State.Steps)
-            context_before     = $State.ContextBefore
-            context_after      = $State.ContextAfter
-            context_size       = $State.ContextSize
-            permission_denials = @($State.PermissionDenials)
-        }
-        $json = ConvertTo-Json -InputObject $payload -Depth 6 -Compress
-        $tmp = "{0}.tmp.{1}" -f $Path, ([Guid]::NewGuid().ToString("N").Substring(0, 8))
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($tmp, $json, $utf8NoBom)
-        if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            try {
-                [System.IO.File]::Replace($tmp, $Path, $null, $true)
-            } catch {
-                [System.IO.File]::Copy($tmp, $Path, $true)
-                [System.IO.File]::Delete($tmp)
-            }
-        } else {
-            [System.IO.File]::Move($tmp, $Path)
-        }
-        $State.LastWriteUtc = $NowUtc
-        $State.Dirty = $false
-        return $true
-    } catch {
-        if ($tmp -and (Test-Path -LiteralPath $tmp -PathType Leaf)) {
-            try { [System.IO.File]::Delete($tmp) } catch {}
-        }
-        return $false
-    }
-}
-
 function Set-SubSlotAuthRequired([bool]$AuthRequired = $true) {
     if (-not $script:IsSubWatcher -or $null -eq $script:SubLayout -or [string]::IsNullOrWhiteSpace([string]$script:SubLayout.StateFile)) { return }
     if (-not (Get-Command Read-BridgeJson -ErrorAction SilentlyContinue) -or -not (Get-Command Write-BridgeJsonAtomic -ErrorAction SilentlyContinue)) { return }
@@ -3051,18 +2797,7 @@ function Set-SubSlotAuthRequired([bool]$AuthRequired = $true) {
     } catch {}
 }
 
-$script:AcpHostBusyWaitMaxMs = 15000
-$script:AcpHostBusyPollMs    = 500
-
-# 일반 위임(task_id 가 subchat_ 로 시작하지 않음)에서 예약된 세션 접두어(subchat_) 사용 여부를 판정한다.
-function Test-DelegateReservedSessionName([string]$TaskId = "", [string]$SessionName = "") {
-    $isSubchat = (-not [string]::IsNullOrWhiteSpace($TaskId)) -and $TaskId.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)
-    if ($isSubchat) { return $false }
-    if ([string]::IsNullOrWhiteSpace($SessionName)) { return $false }
-    return $SessionName.Trim().StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)
-}
-
-# tasks.runner 열에 저장할 값을 결정한다 ("acp" | "print" | "acp->print" | $null).
+# tasks.runner 열에 저장할 값을 결정한다 ("print" | $null). 옛 기록의 "acp" · "acp->print" 는 그대로 둔다.
 function Resolve-TaskRunnerDbValue {
     param(
         [string]$ActualRunner = "",
@@ -3072,379 +2807,7 @@ function Resolve-TaskRunnerDbValue {
     $act = if ([string]::IsNullOrWhiteSpace($ActualRunner)) { "" } else { $ActualRunner.Trim().ToLowerInvariant() }
     $req = if ([string]::IsNullOrWhiteSpace($RequestedRunner)) { "" } else { $RequestedRunner.Trim().ToLowerInvariant() }
     if (-not $act) { return $null }
-    if ($req -eq "acp" -and $act -eq "print") { return "acp->print" }
     return $act
-}
-
-# 위임/채팅 턴의 실행기(print | acp)를 결정하는 순수 함수 (설계 문서 7.1 · 7.3 · 5.1 결정 반영).
-# 반환: @{ Runner = 'print'|'acp'; Requested = 'print'|'acp'; Explicit = [bool]; Reason = [string]; Error = [string] }
-function Resolve-DelegateRunner {
-    param(
-        [bool]$IsSubchatTask = $false,
-        [string]$DirectiveRunner = "",
-        [string]$ConfigRunner = "print",
-        [string]$SessionName = "",
-        [bool]$HasConversationId = $false,
-        [bool]$SameAccount = $true,
-        [string]$Cmd = "",
-        [string]$Mode = "",
-        [int]$CwdCount = 0,
-        [bool]$IsMainAccountExecution = $false,
-        [string]$FirstPromptLine = ""
-    )
-
-    $dir = if ([string]::IsNullOrWhiteSpace($DirectiveRunner)) { "" } else { $DirectiveRunner.Trim().ToLowerInvariant() }
-    if ($dir -ne "print" -and $dir -ne "acp") { $dir = "" }
-
-    $cfg = if ([string]::IsNullOrWhiteSpace($ConfigRunner)) { "print" } else { $ConfigRunner.Trim().ToLowerInvariant() }
-    if ($cfg -ne "print" -and $cfg -ne "acp") { $cfg = "print" }
-
-    $isSlash = if (Get-Command Test-AgyAcpSlashPrompt -ErrorAction SilentlyContinue) {
-        [bool](Test-AgyAcpSlashPrompt $FirstPromptLine)
-    } else {
-        (-not [string]::IsNullOrWhiteSpace($FirstPromptLine)) -and ($FirstPromptLine.TrimStart() -match '^/[A-Za-z]')
-    }
-
-    # 채팅(subchat_)은 기존 동작 그대로 지시어 @runner 를 존중한다.
-    if ($IsSubchatTask) {
-        $chatRunner = if ($dir -eq "acp") { "acp" } else { "print" }
-        return @{
-            Runner    = $chatRunner
-            Requested = $chatRunner
-            Explicit  = ($dir -ne "")
-            Reason    = "subchat"
-            Error     = ""
-        }
-    }
-
-    # 1순위: 지시어 @runner: print
-    if ($dir -eq "print") {
-        return @{
-            Runner    = "print"
-            Requested = "print"
-            Explicit  = $true
-            Reason    = "directive_print"
-            Error     = ""
-        }
-    }
-
-    $explicit = ($dir -eq "acp")
-    $requested = if ($explicit) { "acp" } else { $cfg }
-
-    # 설정도 print 이고 지시어도 없으면 print (기존 동작 유지)
-    if ($requested -ne "acp") {
-        return @{
-            Runner    = "print"
-            Requested = "print"
-            Explicit  = $false
-            Reason    = "config_print"
-            Error     = ""
-        }
-    }
-
-    # ACP 요청(지시어 명시 또는 delegate.runner=acp)에 대해 7.1 호환성 · 적용 범위 검사
-    $bypassReason = ""
-    if (-not [string]::IsNullOrWhiteSpace($Cmd)) {
-        $bypassReason = "cmd"
-    } elseif (-not [string]::IsNullOrWhiteSpace($Mode)) {
-        $bypassReason = "mode"
-    } elseif ($CwdCount -ge 2) {
-        $bypassReason = "multi_cwd"
-    } elseif ($IsMainAccountExecution) {
-        $bypassReason = "main_account"
-    } elseif ([string]::IsNullOrWhiteSpace($SessionName)) {
-        $bypassReason = "no_session"
-    } elseif (-not $SameAccount) {
-        $bypassReason = "account_switch"
-    } elseif (-not $HasConversationId) {
-        $bypassReason = "first_turn"
-    }
-
-    if ($bypassReason) {
-        if ($isSlash) {
-            return @{
-                Runner    = "acp"
-                Requested = "acp"
-                Explicit  = $explicit
-                Reason    = "slash_requires_acp"
-                Error     = "이 명령은 ACP 실행기에서만 됩니다(우회 불가 사유: $bypassReason)"
-            }
-        }
-        return @{
-            Runner    = "print"
-            Requested = "acp"
-            Explicit  = $explicit
-            Reason    = $bypassReason
-            Error     = ""
-        }
-    }
-
-    return @{
-        Runner    = "acp"
-        Requested = "acp"
-        Explicit  = $explicit
-        Reason    = $(if ($explicit) { "directive_acp" } else { "config_acp" })
-        Error     = ""
-    }
-}
-
-function Invoke-SubAcpTurnOrFallback {
-    param(
-        $Payload,
-        [string]$PromptText = "",
-        [string[]]$Cwds = @(),
-        [string[]]$ModelChain = @(),
-        [string]$ConvId = "",
-        [string]$BaseName = "",
-        [Parameter(Mandatory = $true)][scriptblock]$PrintRunner,
-        [Parameter(Mandatory = $true)][scriptblock]$AcpRunner,
-        [int]$BusyWaitMaxMs = -1,
-        [int]$BusyPollMs = -1
-    )
-
-    $getPayloadVal = {
-        param($obj, [string]$key)
-        if ($null -eq $obj) { return $null }
-        if ($obj -is [System.Collections.IDictionary]) {
-            if ($obj.Contains($key)) { return $obj[$key] }
-            return $null
-        }
-        if ($null -ne $obj.PSObject.Properties[$key]) { return $obj.PSObject.Properties[$key].Value }
-        return $null
-    }
-
-    $reqRunner = "print"
-    $rawRunner = & $getPayloadVal $Payload "runner"
-    if ($null -ne $rawRunner -and -not [string]::IsNullOrWhiteSpace([string]$rawRunner)) {
-        $reqRunner = ([string]$rawRunner).Trim().ToLowerInvariant()
-    }
-
-    $rawRequested = & $getPayloadVal $Payload "runner_requested"
-    $runnerRequested = if ($null -ne $rawRequested -and -not [string]::IsNullOrWhiteSpace([string]$rawRequested)) {
-        ([string]$rawRequested).Trim().ToLowerInvariant()
-    } else {
-        $reqRunner
-    }
-
-    $rawReason = & $getPayloadVal $Payload "runner_reason"
-    $runnerReason = if ($null -ne $rawReason) { [string]$rawReason } else { "" }
-
-    $effectiveTaskId = $BaseName
-    if ([string]::IsNullOrWhiteSpace($effectiveTaskId)) {
-        $rawTid = & $getPayloadVal $Payload "task_id"
-        if ($null -ne $rawTid) { $effectiveTaskId = [string]$rawTid }
-    }
-    $acpOrigin = if (-not [string]::IsNullOrWhiteSpace($effectiveTaskId) -and $effectiveTaskId.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)) {
-        "chat"
-    } else {
-        "delegate"
-    }
-
-    $rawExplicit = & $getPayloadVal $Payload "runner_explicit"
-    $runnerExplicit = if ($null -ne $rawExplicit) {
-        [bool]$rawExplicit
-    } else {
-        ($acpOrigin -eq "chat")
-    }
-
-    if ($reqRunner -ne "acp") {
-        $printDirect = & $PrintRunner $PromptText $ConvId
-        if ($null -ne $printDirect) {
-            $printDirect.Runner = "print"
-            $printDirect.RunnerRequested = $runnerRequested
-            $printDirect.RunnerFallbackReason = if ($runnerRequested -eq "acp") { $runnerReason } else { "" }
-        }
-        return $printDirect
-    }
-
-    $attachRoot = if ($script:SubBridgeRoot) { Join-Path $script:SubBridgeRoot "attachments" } else { "" }
-    $split = Split-AgyAcpPromptAttachments $PromptText $attachRoot
-    $cleanPrompt = [string]$split.Text
-    $imagePaths = @($split.ImagePaths)
-    $isSlashTurn = [bool](Test-AgyAcpSlashPrompt $cleanPrompt)
-
-    $acpRes = & $AcpRunner $cleanPrompt $imagePaths $acpOrigin
-    if ($null -eq $acpRes) {
-        $acpRes = @{
-            Success         = $false
-            HostUnavailable = $true
-            HostBusy        = $false
-            ErrorMessage    = "ACP 실행기가 빈 결과를 반환했습니다."
-        }
-    }
-
-    $isHostBusy = ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("HostBusy") -and [bool]$acpRes["HostBusy"]) -or
-                  ($null -ne $acpRes.PSObject.Properties["HostBusy"] -and [bool]$acpRes.HostBusy)
-    if ($isHostBusy) {
-        if (-not $runnerExplicit -and -not $isSlashTurn) {
-            $busyDetail = if ($acpRes.ErrorMessage) { [string]$acpRes.ErrorMessage } else { "acp host busy" }
-            Log ("runner={0}->print reason=acp_busy task={1} ({2})" -f $runnerRequested, $BaseName, $busyDetail)
-            $printBusyRes = & $PrintRunner $PromptText $ConvId
-            if ($null -ne $printBusyRes) {
-                $printBusyRes.Runner = "print"
-                $printBusyRes.RunnerRequested = $runnerRequested
-                $printBusyRes.RunnerFallbackReason = "acp_busy"
-            }
-            return $printBusyRes
-        }
-
-        $effWaitMaxMs = if ($BusyWaitMaxMs -ge 0) {
-            $BusyWaitMaxMs
-        } elseif ($null -ne $script:AcpHostBusyWaitMaxMs) {
-            [int]$script:AcpHostBusyWaitMaxMs
-        } else {
-            15000
-        }
-        $effPollMs = if ($BusyPollMs -gt 0) {
-            $BusyPollMs
-        } elseif ($null -ne $script:AcpHostBusyPollMs -and [int]$script:AcpHostBusyPollMs -gt 0) {
-            [int]$script:AcpHostBusyPollMs
-        } else {
-            500
-        }
-
-        $busySw = [Diagnostics.Stopwatch]::StartNew()
-        while ($isHostBusy -and $busySw.ElapsedMilliseconds -lt $effWaitMaxMs) {
-            $remainMs = [int]($effWaitMaxMs - $busySw.ElapsedMilliseconds)
-            if ($remainMs -le 0) { break }
-            Start-Sleep -Milliseconds ([Math]::Min($effPollMs, $remainMs))
-            $acpRes = & $AcpRunner $cleanPrompt $imagePaths $acpOrigin
-            if ($null -eq $acpRes) {
-                $acpRes = @{
-                    Success         = $false
-                    HostUnavailable = $true
-                    HostBusy        = $false
-                    ErrorMessage    = "ACP 실행기가 빈 결과를 반환했습니다."
-                }
-                $isHostBusy = $false
-                break
-            }
-            $isHostBusy = ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("HostBusy") -and [bool]$acpRes["HostBusy"]) -or
-                          ($null -ne $acpRes.PSObject.Properties["HostBusy"] -and [bool]$acpRes.HostBusy)
-        }
-        $busySw.Stop()
-
-        if ($isHostBusy) {
-            $waitSecDisp = [math]::Round($effWaitMaxMs / 1000.0, 1)
-            $busyDetail = if ($acpRes.ErrorMessage) { [string]$acpRes.ErrorMessage } else { "acp host busy" }
-            Log ("runner={0}->acp reason=acp_busy task={1} ({2})" -f $runnerRequested, $BaseName, $busyDetail)
-            $acpRes.Success = $false
-            $acpRes.HostUnavailable = $false
-            $acpRes.HostBusy = $true
-            $acpRes.FallbackEligible = $false
-            $acpRes.Runner = "acp"
-            $acpRes.RunnerRequested = $runnerRequested
-            $acpRes.RunnerFallbackReason = "acp_busy"
-            $acpRes.ErrorMessage = "ACP 호스트 동시 실행 상한 초과로 ${waitSecDisp}초 대기 후 실패했습니다($busyDetail)"
-            return $acpRes
-        }
-    }
-
-    if (Get-Command Resolve-AgyAcpTurnFailure -ErrorAction SilentlyContinue) {
-        $rpcErr = $null
-        $rpcCode = if ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("RpcErrorCode")) { $acpRes["RpcErrorCode"] } else { $null }
-        $rpcMsg = if ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("RpcErrorMessage") -and $acpRes["RpcErrorMessage"]) {
-            [string]$acpRes["RpcErrorMessage"]
-        } elseif (-not [bool]$acpRes.Success -and $acpRes.ErrorMessage) {
-            [string]$acpRes.ErrorMessage
-        } else {
-            ""
-        }
-        if ($rpcMsg -or ($null -ne $rpcCode -and $rpcCode -ne 0)) {
-            $rpcErr = @{ code = $rpcCode; message = $rpcMsg }
-        }
-        $stderrTail = if ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("StderrTail") -and $acpRes["StderrTail"]) {
-            [string]$acpRes["StderrTail"]
-        } elseif ($acpRes.StdErr) {
-            [string]$acpRes.StdErr
-        } else {
-            ""
-        }
-        $stopReason = if ($acpRes.StopReason) { [string]$acpRes.StopReason } else { "" }
-        $answerText = if ($acpRes.Response) { [string]$acpRes.Response } else { "" }
-        $toolCalls  = if ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("ToolCallCount") -and $null -ne $acpRes["ToolCallCount"]) { [int]$acpRes["ToolCallCount"] } else { 0 }
-        $outTok     = if ($null -ne $acpRes.OutTok) { [int]$acpRes.OutTok } else { -1 }
-
-        $failure = Resolve-AgyAcpTurnFailure -RpcError $rpcErr -StderrTail $stderrTail -StopReason $stopReason -Answer $answerText -ToolCallCount $toolCalls -OutputTokens $outTok
-        if ($failure -and $failure.Kind -in @("quota_exhausted", "auth_expired", "unavailable")) {
-            Log ("acp turn failure kind={0} reason={1} task={2} detail={3}" -f $failure.Kind, $failure.Reason, $BaseName, $failure.Detail)
-            $acpRes.Success = $false
-            $acpRes.HostUnavailable = $false
-            $acpRes.Response = ""
-            $acpRes.FailureKind = [string]$failure.Kind
-            $acpRes.FailureReason = [string]$failure.Reason
-            $acpRes.FailureDetail = [string]$failure.Detail
-            $acpRes.ErrorMessage = if ($failure.Detail) {
-                [string]$failure.Detail
-            } else {
-                switch ($failure.Kind) {
-                    "quota_exhausted" { "Individual quota reached" }
-                    "auth_expired"    { "Unauthenticated / OAuth token expired" }
-                    default           { "Service unavailable" }
-                }
-            }
-            # 슬롯 상태(auth_required)와 공용 호스트 Reset 은 전송 계층 신호(RPC 오류 · stderr)일 때만 바꾼다.
-            # end_turn 본문(모델 출력)으로 판정한 auth_expired 는 이 턴만 실패로 돌린다.
-            if ($failure.Kind -eq "auth_expired" -and ([string]$failure.Reason) -like "rpc_*") {
-                if (Get-Command Set-SubSlotAuthRequired -ErrorAction SilentlyContinue) {
-                    Set-SubSlotAuthRequired $true
-                }
-                if ($null -ne $script:AcpHost) {
-                    try { $script:AcpHost.Reset("auth_expired") } catch { Log "ACP 호스트 Reset 실패(auth_expired): $($_.Exception.Message)" }
-                }
-            }
-            $acpRes.Runner = "acp"
-            $acpRes.RunnerRequested = $runnerRequested
-            $acpRes.RunnerFallbackReason = ""
-            return $acpRes
-        } elseif ($failure -and $failure.Kind -eq "unknown_error" -and (-not [bool]$acpRes.HostUnavailable)) {
-            Log ("acp turn failure kind={0} reason={1} task={2} detail={3}" -f $failure.Kind, $failure.Reason, $BaseName, $failure.Detail)
-            $acpRes.FailureKind = [string]$failure.Kind
-            $acpRes.FailureReason = [string]$failure.Reason
-            $acpRes.FailureDetail = [string]$failure.Detail
-            $acpRes.Runner = "acp"
-            $acpRes.RunnerRequested = $runnerRequested
-            $acpRes.RunnerFallbackReason = ""
-            return $acpRes
-        }
-    }
-
-    if ([bool]$acpRes.Success -or (-not [bool]$acpRes.HostUnavailable)) {
-        $isSessionRenewed = ($acpRes -is [System.Collections.IDictionary] -and $acpRes.Contains("SessionRenewed") -and [bool]$acpRes["SessionRenewed"]) -or
-                            ($null -ne $acpRes.PSObject.Properties["SessionRenewed"] -and [bool]$acpRes.SessionRenewed)
-        if ([bool]$acpRes.Success -and $isSessionRenewed -and $acpOrigin -eq "delegate") {
-            $renewBanner = "[안내] 이전 ACP 세션을 찾지 못해 새 대화로 시작했고, 최근 대화 2건을 문맥으로 전달했습니다."
-            $origResp = if ($null -ne $acpRes.Response) { [string]$acpRes.Response } else { "" }
-            if ([string]::IsNullOrEmpty($origResp)) {
-                $acpRes.Response = $renewBanner
-            } elseif (-not $origResp.StartsWith($renewBanner, [System.StringComparison]::Ordinal)) {
-                $acpRes.Response = $renewBanner + "`r`n`r`n" + $origResp
-            }
-        }
-        $acpRes.Runner = "acp"
-        $acpRes.RunnerRequested = $runnerRequested
-        $acpRes.RunnerFallbackReason = ""
-        return $acpRes
-    }
-
-    $origErr = if ($acpRes.ErrorMessage) { [string]$acpRes.ErrorMessage } else { "알 수 없는 오류" }
-    if ($isSlashTurn) {
-        $acpRes.Success = $false
-        $acpRes.ErrorMessage = "이 명령은 ACP 실행기에서만 됩니다(ACP 호스트를 쓸 수 없음: $origErr)"
-        $acpRes.Runner = "acp"
-        $acpRes.RunnerRequested = $runnerRequested
-        $acpRes.RunnerFallbackReason = ""
-        return $acpRes
-    }
-
-    Log ("ACP 호스트를 쓸 수 없어 print 실행기로 되돌립니다 (task={0}, runner={1}->print reason=host_unavailable): {2}" -f $BaseName, $runnerRequested, $origErr)
-    $printRes = & $PrintRunner $PromptText $ConvId
-    if ($null -ne $printRes) {
-        $printRes.Runner = "print"
-        $printRes.RunnerRequested = $runnerRequested
-        $printRes.RunnerFallbackReason = "host_unavailable"
-    }
-    return $printRes
 }
 
 function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
@@ -3498,7 +2861,7 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
         $tier        = if ($payload.tier) { [string]$payload.tier } else { "" }
         $slashCmd    = if ($payload.slash_command) { [string]$payload.slash_command } else { "" }
         $execMode    = if ($payload.execution_mode) { [string]$payload.execution_mode } else { "" }
-        $runner      = if ($null -ne $payload.runner -and -not [string]::IsNullOrWhiteSpace([string]$payload.runner)) { ([string]$payload.runner).Trim().ToLowerInvariant() } else { "print" }
+        $runner      = "print"
         try { Write-RunningClaim $baseName @{ runner = $runner } } catch {}
 
         $promptText = ""
@@ -3552,90 +2915,8 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
         $origEnvSubSlot = $env:AGY_SUB_SLOT
         $env:AGY_SUB_SLOT = $script:SubLayout.SlotId
         try {
-            if ($runner -eq "acp" -and (Get-Command Invoke-AgyAcpTurn -ErrorAction SilentlyContinue)) {
-                $acpPipeName = Get-AgyAcpPipeName $script:SubLayout.SlotId
-                $acpCwd = if ($cwds.Count -gt 0) {
-                    [string]$cwds[0]
-                } elseif (-not [string]::IsNullOrWhiteSpace($RuntimeDir)) {
-                    $RuntimeDir
-                } else {
-                    $script:SubLayout.SlotRoot
-                }
-                $acpProgressPath = Join-Path $script:SubLayout.TranscriptsDir ("{0}.acp.json" -f $baseName)
-                $acpProgressState = @{
-                    LastSessionId = ""
-                    LastModel     = ""
-                    LastClaimUtc  = [datetime]::MinValue
-                    LastMirrorUtc = [datetime]::MinValue
-                    AgyHomeDir    = (Get-AgyHomeDir)
-                    Progress      = (New-AgyAcpProgressState $baseName)
-                    ProgressPath  = $acpProgressPath
-                }
-                $onAcpProgress = {
-                    param($ev)
-                    if ($null -eq $ev) { return }
-                    $nowUtc = [datetime]::UtcNow
-                    $evSess = if ($ev.SessionId) { [string]$ev.SessionId } else { "" }
-                    $evModel = if ($ev.Model) { [string]$ev.Model } else { "" }
-
-                    $claimFields = @{}
-                    $sessionChanged = ($evSess -and $evSess -ne $acpProgressState.LastSessionId)
-                    $modelChanged = ($evModel -and $evModel -ne $acpProgressState.LastModel)
-                    if ($sessionChanged -or $modelChanged) {
-                        if ($evSess) {
-                            $acpProgressState.LastSessionId = $evSess
-                            $claimFields["conversation_id"] = $evSess
-                        }
-                        if ($evModel) {
-                            $acpProgressState.LastModel = $evModel
-                            $claimFields["model"] = $evModel
-                        }
-                    }
-                    if (($nowUtc - $acpProgressState.LastClaimUtc).TotalSeconds -ge 3) {
-                        $acpProgressState.LastClaimUtc = $nowUtc
-                        $claimFields["last_activity_utc"] = $nowUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
-                    }
-                    if ($claimFields.Count -gt 0) {
-                        try { Write-RunningClaim $baseName $claimFields } catch {}
-                    }
-
-                    if ($evSess -and (($nowUtc - $acpProgressState.LastMirrorUtc).TotalMilliseconds -ge 500)) {
-                        $acpProgressState.LastMirrorUtc = $nowUtc
-                        try { [void](Sync-SubTranscriptMirror $acpProgressState.AgyHomeDir $evSess $baseName -1) } catch {}
-                    }
-
-                    try {
-                        Update-AgyAcpProgressState $acpProgressState.Progress $ev
-                        $forceWrite = ([string]$ev.Kind -eq "done")
-                        [void](Write-AgyAcpProgressFile $acpProgressState.Progress $acpProgressState.ProgressPath -Force:$forceWrite -NowUtc $nowUtc)
-                    } catch {}
-                }
-                $printRunnerSb = {
-                    param($pText, $pConvId)
-                    $sp = [string]$pText -replace '"', '\"'
-                    Invoke-AgyWithFallback -safePrompt $sp -targetCwd $cwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $pConvId -knownModel $knownModel -taskId $baseName -promptFile $promptPath -modelChain $filteredChain -tier $tier -slashCommand $slashCmd -executionMode $execMode
-                }
-                $resumeContext = if ($null -ne $payload.PSObject.Properties["resume_context"] -and $null -ne $payload.resume_context) { [string]$payload.resume_context } else { "" }
-                $acpRunnerSb = {
-                    param($aPrompt, $aImages, $aOrigin)
-                    $effOrigin = if (-not [string]::IsNullOrWhiteSpace([string]$aOrigin)) {
-                        [string]$aOrigin
-                    } elseif ($baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)) {
-                        "chat"
-                    } else {
-                        "delegate"
-                    }
-                    Invoke-AgyAcpTurn -PipeName $acpPipeName -TaskId $baseName -Prompt $aPrompt -ImagePaths $aImages -Cwd $acpCwd -ConversationId $convId -ModelChain $filteredChain -CancelMarkerPath (Join-Path $RunningDir "$baseName.cancel") -HardTimeoutSec $AgyHardTimeoutSeconds -OnProgress $onAcpProgress -Origin $effOrigin -ResumeContext $resumeContext
-                }
-                $agyResult = Invoke-SubAcpTurnOrFallback -Payload $payload -PromptText $promptText -Cwds $cwds -ModelChain $filteredChain -ConvId $convId -BaseName $baseName -PrintRunner $printRunnerSb -AcpRunner $acpRunnerSb
-                $actualRunner = if ($agyResult -and $agyResult.Runner) { [string]$agyResult.Runner } else { "acp" }
-                if ($actualRunner -ne $runner) {
-                    try { Write-RunningClaim $baseName @{ runner = $actualRunner } } catch {}
-                }
-            } else {
-                $agyResult = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $cwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $convId -knownModel $knownModel -taskId $baseName -promptFile $promptPath -modelChain $filteredChain -tier $tier -slashCommand $slashCmd -executionMode $execMode
-                $actualRunner = "print"
-            }
+            $agyResult = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $cwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $convId -knownModel $knownModel -taskId $baseName -promptFile $promptPath -modelChain $filteredChain -tier $tier -slashCommand $slashCmd -executionMode $execMode
+            $actualRunner = "print"
         } finally {
             if ($null -eq $origEnvSubSlot) { Remove-Item Env:\AGY_SUB_SLOT -ErrorAction SilentlyContinue } else { $env:AGY_SUB_SLOT = $origEnvSubSlot }
         }
@@ -3650,24 +2931,7 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
         $modelsList = New-Object System.Collections.ArrayList
         $ctxTokens = $null
         $recInTok = $agyResult.InTok; $recOutTok = $agyResult.OutTok; $recThinkTok = $agyResult.ThinkTok; $recTotTok = $agyResult.TotTok
-        if ($actualRunner -eq "acp") {
-            if ($null -ne $agyResult.Usage) {
-                $u = $agyResult.Usage
-                $uIn    = if ($u.ContainsKey("inputTokens") -and $null -ne $u["inputTokens"]) { [int64]$u["inputTokens"] } else { [int64]0 }
-                $uCache = if ($u.ContainsKey("cachedReadTokens") -and $null -ne $u["cachedReadTokens"]) { [int64]$u["cachedReadTokens"] } else { [int64]0 }
-                $uOut   = if ($u.ContainsKey("outputTokens") -and $null -ne $u["outputTokens"]) { [int64]$u["outputTokens"] } else { [int64]0 }
-                $uThink = if ($u.ContainsKey("thoughtTokens") -and $null -ne $u["thoughtTokens"]) { [int64]$u["thoughtTokens"] } else { [int64]0 }
-                [void]$modelsList.Add([ordered]@{
-                    model    = if ($agyResult.ModelUsed) { [string]$agyResult.ModelUsed } else { "" }
-                    input    = $uIn
-                    cache    = $uCache
-                    output   = $uOut
-                    thinking = $uThink
-                    steps    = 1
-                })
-            }
-            $ctxTokens = $recTotTok
-        } elseif ($effectiveConvId -and (Get-Command New-AgyUsageState -ErrorAction SilentlyContinue)) {
+        if ($effectiveConvId -and (Get-Command New-AgyUsageState -ErrorAction SilentlyContinue)) {
             try {
                 $tPath = Get-AgyTranscriptPath (Get-AgyHomeDir) $effectiveConvId
                 $compactT = if ($tPath) { Join-Path (Split-Path -Parent $tPath) "transcript.jsonl" } else { $null }
@@ -3781,37 +3045,6 @@ function Invoke-InboxSubWorkerTask([System.IO.FileInfo]$file) {
         $recCtxAfter  = $null
         $recCtxSize   = $null
         $recPermDenials = @()
-        if ($actualRunner -eq "acp") {
-            if ($null -ne $agyResult.ContextUsedBefore) { $recCtxBefore = [int64]$agyResult.ContextUsedBefore }
-            if ($null -ne $agyResult.ContextUsedAfter)  { $recCtxAfter  = [int64]$agyResult.ContextUsedAfter }
-            if ($null -ne $agyResult.ContextSize)       { $recCtxSize   = [int64]$agyResult.ContextSize }
-            if ($agyResult.PermissionDenials -and @($agyResult.PermissionDenials).Count -gt 0) {
-                $pdArr = New-Object System.Collections.ArrayList
-                foreach ($pd in @($agyResult.PermissionDenials)) {
-                    if ($null -eq $pd) { continue }
-                    [void]$pdArr.Add([ordered]@{
-                        tool_kind = if ($pd.ToolKind) { [string]$pd.ToolKind } else { "" }
-                        title     = if ($pd.Title) { [string]$pd.Title } else { "" }
-                        outcome   = if ($pd.Outcome) { [string]$pd.Outcome } else { "" }
-                    })
-                }
-                $recPermDenials = @($pdArr)
-            }
-            if ($acpProgressState -and $acpProgressState.Progress -and $acpProgressState.ProgressPath) {
-                $prog = $acpProgressState.Progress
-                if ($null -ne $recCtxBefore) { $prog.ContextBefore = $recCtxBefore }
-                elseif ($null -ne $prog.ContextBefore) { $recCtxBefore = [int64]$prog.ContextBefore }
-                if ($null -ne $recCtxAfter)  { $prog.ContextAfter  = $recCtxAfter }
-                elseif ($null -ne $prog.ContextAfter)  { $recCtxAfter  = [int64]$prog.ContextAfter }
-                if ($null -ne $recCtxSize)   { $prog.ContextSize   = $recCtxSize }
-                elseif ($null -ne $prog.ContextSize)   { $recCtxSize   = [int64]$prog.ContextSize }
-                foreach ($st in $prog.Steps) {
-                    if ($st['status'] -eq 'running') { $st['status'] = 'done' }
-                }
-                $prog.State = "done"
-                [void](Write-AgyAcpProgressFile $prog $acpProgressState.ProgressPath -Force)
-            }
-        }
 
         $payloadRunnerReq = if ($null -ne $payload.PSObject.Properties["runner_requested"] -and -not [string]::IsNullOrWhiteSpace([string]$payload.runner_requested)) {
             ([string]$payload.runner_requested).Trim().ToLowerInvariant()
@@ -4043,7 +3276,6 @@ function Invoke-BridgeSubAccountPool {
         $ExistingSession,
         [bool]$Upgrade,
         [string]$RequestedAccount = "",
-        [string]$Runner = "",
         [switch]$FamilyFallback,
         [string]$FallbackFromBase = "",
         [string]$FallbackReasonText = "",
@@ -4200,66 +3432,6 @@ function Invoke-BridgeSubAccountPool {
             } catch {}
         }
 
-        $isSubchatTask = (-not [string]::IsNullOrWhiteSpace($TaskId)) -and $TaskId.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)
-        $delegateCfgRunner = if ($cfgNow -and $cfgNow.Delegate -and $cfgNow.Delegate.Runner) { [string]$cfgNow.Delegate.Runner } else { "print" }
-        $firstPromptLineForSlot = if ($RawPromptPreview) { ($RawPromptPreview -split "`r?`n", 2)[0] } else { ($PromptForAgy -split "`r?`n", 2)[0] }
-        $runnerDec = Resolve-DelegateRunner `
-            -IsSubchatTask $isSubchatTask `
-            -DirectiveRunner ([string]$Runner) `
-            -ConfigRunner $delegateCfgRunner `
-            -SessionName ([string]$SessionName) `
-            -HasConversationId (-not [string]::IsNullOrWhiteSpace($convForSlot)) `
-            -SameAccount $sameAcctForSlot `
-            -Cmd ([string]$SlashCmd) `
-            -Mode ([string]$ExecutionMode) `
-            -CwdCount (@($Cwds).Count) `
-            -IsMainAccountExecution $false `
-            -FirstPromptLine $firstPromptLineForSlot
-
-        if ($runnerDec.Error) {
-            Log ("runner={0}->error reason={1} task={2} slot={3} ({4})" -f $runnerDec.Requested, $runnerDec.Reason, $TaskId, $sid, $runnerDec.Error)
-            return @{
-                Handled           = $true
-                FallbackToPrimary = $false
-                Account           = $sid
-                FallbackFrom      = ((@($fbPrefix) + @($failedSlots)) -join ',')
-                AccountNote       = ""
-                SubSlotsLabel     = ($failedSlots -join ', ')
-                Result            = [pscustomobject]@{
-                    status                 = "ERROR"
-                    fallback_eligible      = $false
-                    error_message          = [string]$runnerDec.Error
-                    response_file          = ""
-                    raw_file               = ""
-                    error_log_file         = ""
-                    model_used             = ""
-                    attempts               = 0
-                    tried_models           = ""
-                    conversation_id        = ""
-                    in_tokens              = $null
-                    out_tokens             = $null
-                    thinking_tokens        = $null
-                    total_tokens           = $null
-                    agy_duration           = 0
-                    elapsed_sec            = 0
-                    models                 = @()
-                    context_tokens         = $null
-                    timed_out_reason       = ""
-                    cancelled_work_text    = ""
-                    runner                 = [string]$runnerDec.Runner
-                    runner_requested       = [string]$runnerDec.Requested
-                    runner_fallback_reason = [string]$runnerDec.Reason
-                }
-                TranscriptPath    = ""
-                SlotLayout        = $slotLay
-                Reason            = ""
-                SlotReasons       = $slotReasons
-            }
-        }
-        if ($runnerDec.Requested -eq "acp" -or $runnerDec.Runner -eq "acp") {
-            Log ("runner={0}->{1} reason={2} task={3} slot={4}" -f $runnerDec.Requested, $runnerDec.Runner, $runnerDec.Reason, $TaskId, $sid)
-        }
-
         $wasIdleStopped = $false
         try { $wasIdleStopped = [bool](Test-AgySubSlotIdleStopped $slotLay ([datetime]::UtcNow)) } catch {}
         $slotPromptPath = Join-Path $slotLay.PromptsDir ("prompt_{0}.txt" -f $TaskId)
@@ -4272,19 +3444,6 @@ function Invoke-BridgeSubAccountPool {
 
         [void](Remove-AgyFileSafe $slotResPath)
         [void](Remove-AgyFileSafe $slotCancelPath)
-
-        $resumeContextForSlot = ""
-        if (-not $isSubchatTask -and $runnerDec.Runner -eq "acp" -and $SessionName -and -not [string]::IsNullOrWhiteSpace($convForSlot)) {
-            try {
-                $resumeHist = @(Get-AgySessionHistory $AgyDbPath $SessionName 2)
-                if ($resumeHist.Count -gt 0) {
-                    $toModelForResume = if ($slotChain.Count -gt 0) { [string]$slotChain[0] } elseif ($knownForSlot) { [string]$knownForSlot } else { "" }
-                    $resumeContextForSlot = New-AgyUpgradeContext $resumeHist $knownForSlot $toModelForResume ""
-                }
-            } catch {
-                $resumeContextForSlot = ""
-            }
-        }
 
         if ($FamilyFallback) {
             Log ("부계정 재위임: {0} -> {1} {2} ({3})" -f (Get-AgyModelShortName $FallbackMainModel), $sid, (Get-AgyModelShortName $slotModel), $FallbackReasonText)
@@ -4304,11 +3463,9 @@ function Invoke-BridgeSubAccountPool {
             started_from_primary = $true
             async_usage_check    = [bool]$subCfg.AsyncUsageCheck
             raw_prompt_preview   = [string]$RawPromptPreview
-            runner               = [string]$runnerDec.Runner
-            runner_requested     = [string]$runnerDec.Requested
-            runner_explicit      = [bool]$runnerDec.Explicit
-            runner_reason        = [string]$runnerDec.Reason
-            resume_context       = [string]$resumeContextForSlot
+            runner               = "print"
+            runner_requested     = "print"
+            runner_reason        = "config_print"
         }
         if (-not (Write-BridgeJsonAtomic $slotInboxPath $payload)) {
             [void]$failedSlots.Add($sid)
@@ -4334,7 +3491,7 @@ function Invoke-BridgeSubAccountPool {
             bridge_transcript = $slotTransPath
             model             = [string]$slotChain[0]
             tier              = [string]$ModelTier
-            runner            = [string]$runnerDec.Runner
+            runner            = "print"
             fallback_from     = $fbBefore
             started_at        = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
         }
@@ -4669,34 +3826,10 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         $directives.Account = 'sub-auto'
         Log "[$baseName] 주계정 위임이 꺼져 있어 부계정으로 보냅니다"
     }
-    if ($null -eq $directives.Runner) {
-        foreach ($dLine in ($rawText -split "`r?`n")) {
-            if ($dLine -match '^\s*$') { continue }
-            if ($dLine -match '^\ufeff?@runner:\s*(.*)$') {
-                $badRunnerVal = $Matches[1].Trim()
-                Log "주의: 알 수 없는 @runner 값 '$badRunnerVal' 은 무시하고 print 로 실행합니다."
-                break
-            }
-            if ($dLine -notmatch '^\ufeff?@(cwd|session|model|cmd|mode|raw|upgrade|account|runner):') {
-                break
-            }
-        }
-    }
     $targetCwds     = @($directives.Cwd)
     $sessionName    = $directives.Session
     $requestedModel = $directives.Model
     $promptText     = $directives.Prompt
-
-    # 일반 위임에서 예약된 세션 접두어(subchat_) 차단 (설계 문서 7.2 · 결정 3)
-    if (Test-DelegateReservedSessionName $baseName ([string]$sessionName)) {
-        $reservedErr = "일반 위임에서는 예약된 세션 접두어 'subchat_' 를 사용할 수 없습니다: $sessionName"
-        Set-Content -Path $outFile -Value $reservedErr -Encoding UTF8
-        Set-Content -Path $errFile -Value $reservedErr -Encoding UTF8
-        Log "실패: $reservedErr"
-        Write-UsageRow $baseName $null $null $requestedModel $null $null $null $null $null "ERROR" $sessionName ""
-        Complete-TaskQaRecord $baseName $file.FullName $doneFile
-        return
-    }
 
 
 
@@ -5200,7 +4333,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 }
             } catch {}
         }
-        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account) -Runner ([string]$directives.Runner)
+        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account)
         if ($bridgeCall.Handled) {
             $conv = Convert-SubBridgeCallToAgyResult $bridgeCall $modelTier $conversationId
             $agyResult = $conv.AgyResult
@@ -5224,8 +4357,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             $noSubClaude = @{ UseClaude = $false; Model = ""; Why = "판정 오류" }
             try {
                 $nsCfg = Get-AgyClaudeFallbackConfig
-                $nsSubchat = [bool]($baseName -and $baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase))
-                $nsElig = Test-AgyClaudeFallbackEligible $nsCfg $modelTier ([string]$modelCheck.Kind) ([string]$directives.Account) ([bool]$conversationId) ([bool]$script:IsSubWatcher) $nsSubchat ([string]$effectiveSlashCmd)
+                $nsElig = Test-AgyClaudeFallbackEligible $nsCfg $modelTier ([string]$modelCheck.Kind) ([string]$directives.Account) ([bool]$conversationId) ([bool]$script:IsSubWatcher) ([string]$effectiveSlashCmd)
                 $noSubClaude = Resolve-AgyNoSubClaudeFallback $nsElig ([bool]($nsElig.Eligible -and (Test-AgyClaudeKnownExhausted $RuntimeDir)))
             } catch {}
             $noSubErr = Format-AgyNoSubErrorMessage $taskFallbackFrom ([string]$noSubClaude.Why)
@@ -5291,8 +4423,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             $mainSkippedByNear = $false
             try {
                 $claudeFbCfg = Get-AgyClaudeFallbackConfig
-                $cfbIsSubchat = [bool]($baseName -and $baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase))
-                $claudeFbElig = Test-AgyClaudeFallbackEligible $claudeFbCfg $modelTier ([string]$modelCheck.Kind) ([string]$directives.Account) ([bool]$conversationId) ([bool]$script:IsSubWatcher) $cfbIsSubchat ([string]$effectiveSlashCmd)
+                $claudeFbElig = Test-AgyClaudeFallbackEligible $claudeFbCfg $modelTier ([string]$modelCheck.Kind) ([string]$directives.Account) ([bool]$conversationId) ([bool]$script:IsSubWatcher) ([string]$effectiveSlashCmd)
                 if ($claudeFbElig.Eligible -and (Test-AgyClaudeKnownExhausted $RuntimeDir)) {
                     Log "  Claude 한도 소진이 알려져 있어 Claude 폴백을 쓰지 않습니다."
                     $claudeFbElig = @{ Eligible = $false; Model = ""; Reason = "claude_exhausted" }
@@ -5402,43 +4533,11 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 } catch { $mainSkippedByNear = $false; if ($null -ne $agyResult -and -not $agyResult.Success -and -not $agyResult.ErrorMessage) { $agyResult = $null } }
             }
             if ($null -eq $agyResult) {
-                $isSubchatPri = (-not [string]::IsNullOrWhiteSpace($baseName)) -and $baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)
-                $cfgPri = Get-WatcherModelConfig
-                $delegateCfgPri = if ($cfgPri -and $cfgPri.Delegate -and $cfgPri.Delegate.Runner) { [string]$cfgPri.Delegate.Runner } else { "print" }
-                $firstPromptLinePri = ($promptText -split "`r?`n", 2)[0]
-                $existingAcctPri = if ($existingSession -and $existingSession.PSObject.Properties['account'] -and $existingSession.account) { [string]$existingSession.account } else { "" }
-                $sameAcctPri = [bool](-not $existingAcctPri -or ($existingAcctPri -ieq "primary"))
-                $priRunnerDec = Resolve-DelegateRunner `
-                    -IsSubchatTask $isSubchatPri `
-                    -DirectiveRunner ([string]$directives.Runner) `
-                    -ConfigRunner $delegateCfgPri `
-                    -SessionName ([string]$sessionName) `
-                    -HasConversationId (-not [string]::IsNullOrWhiteSpace($conversationId)) `
-                    -SameAccount $sameAcctPri `
-                    -Cmd ([string]$effectiveSlashCmd) `
-                    -Mode ([string]$effectiveMode) `
-                    -CwdCount (@($targetCwds).Count) `
-                    -IsMainAccountExecution $true `
-                    -FirstPromptLine $firstPromptLinePri
-                if ($priRunnerDec.Error) {
-                    Log ("[WARN] runner={0}->error reason={1} task={2} ({3})" -f $priRunnerDec.Requested, $priRunnerDec.Reason, $baseName, $priRunnerDec.Error)
-                    $agyResult = [ordered]@{
-                        Success = $false; Response = $null; RawJson = ""; ModelUsed = $null; Attempts = 0; TriedModels = @();
-                        InTok = $null; OutTok = $null; ThinkTok = $null; TotTok = $null; AgyDuration = $null; ElapsedSec = 0;
-                        ErrorMessage = [string]$priRunnerDec.Error;
-                        ConversationId = $conversationId; SessionRenewed = $false; StdErr = ""; Tier = $modelTier; AskCount = 0; Blocked = $false; TimedOutReason = "";
-                        Runner = [string]$priRunnerDec.Runner; RunnerRequested = [string]$priRunnerDec.Requested; RunnerFallbackReason = [string]$priRunnerDec.Reason
-                    }
-                } else {
-                    if ($priRunnerDec.Requested -eq "acp" -and $priRunnerDec.Runner -eq "print") {
-                        Log ("[WARN] 주 계정 직접 실행은 print 로 우회합니다: runner={0}->{1} reason={2} task={3}" -f $priRunnerDec.Requested, $priRunnerDec.Runner, $priRunnerDec.Reason, $baseName)
-                    }
-                    $agyResult = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $targetCwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $conversationId -knownModel $knownModel -taskId $baseName -promptFile $tempPromptFile -modelChain $modelChain -tier $modelTier -slashCommand $effectiveSlashCmd -executionMode $effectiveMode
-                    if ($null -ne $agyResult) {
-                        $agyResult.Runner = "print"
-                        $agyResult.RunnerRequested = [string]$priRunnerDec.Requested
-                        $agyResult.RunnerFallbackReason = if ($priRunnerDec.Requested -eq "acp") { [string]$priRunnerDec.Reason } else { "" }
-                    }
+                $agyResult = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $targetCwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $conversationId -knownModel $knownModel -taskId $baseName -promptFile $tempPromptFile -modelChain $modelChain -tier $modelTier -slashCommand $effectiveSlashCmd -executionMode $effectiveMode
+                if ($null -ne $agyResult) {
+                    $agyResult.Runner = "print"
+                    $agyResult.RunnerRequested = "print"
+                    $agyResult.RunnerFallbackReason = ""
                 }
             }
             $mainModel = if (@($modelChain).Count -gt 0) { [string]$modelChain[0] } else { "" }
@@ -5452,7 +4551,6 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             if (-not $script:IsSubWatcher -and
                 [string]::IsNullOrWhiteSpace([string]$directives.Account) -and
                 [string]::IsNullOrWhiteSpace([string]$bridgeCall.FallbackFrom) -and
-                -not ($baseName -and $baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)) -and
                 -not $subFallbackTried -and
                 $null -ne $agyResult -and
                 -not $agyResult.Success -and
@@ -5478,7 +4576,6 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     -ExistingSession $existingSession `
                     -Upgrade ([bool]$modelCheck.Upgrade) `
                     -RequestedAccount "" `
-                    -Runner ([string]$directives.Runner) `
                     -FamilyFallback `
                     -FallbackFromBase ("primary:" + $mainModel) `
                     -FallbackReasonText $reasonLabel `
@@ -5894,69 +4991,40 @@ if ($WorkerTask) {
     exit 0
 }
 
-# 인박스 지시 파일 하나의 세션 · 작업 폴더(@cwd, 세션에 저장된 폴더 포함) · ACP 후보 여부를 읽는다.
+# 인박스 지시 파일 하나의 세션 · 작업 폴더(@cwd, 세션에 저장된 폴더 포함)를 읽는다.
 function Get-InboxTaskRouting([System.IO.FileInfo]$File) {
     $taskSession = ""
     $taskCwds = @()
-    if ($null -eq $File) { return @{ Ok = $false; Session = ""; Cwds = @(); IsAcpCandidate = $false } }
+    if ($null -eq $File) { return @{ Ok = $false; Session = ""; Cwds = @() } }
     try {
         if ($script:IsSubWatcher) {
             $jTask = Read-BridgeJson $File.FullName
-            if ($null -eq $jTask) { return @{ Ok = $false; Session = ""; Cwds = @(); IsAcpCandidate = $false } }
+            if ($null -eq $jTask) { return @{ Ok = $false; Session = ""; Cwds = @() } }
             $taskSession = [string]$jTask.session
             $taskCwds = @($jTask.cwds)
-            $taskRunner = if ($jTask.PSObject.Properties['runner'] -and $jTask.runner) { ([string]$jTask.runner).Trim().ToLowerInvariant() } else { "print" }
-            return @{ Ok = $true; Session = $taskSession; Cwds = $taskCwds; IsAcpCandidate = ($taskRunner -eq "acp") }
+            return @{ Ok = $true; Session = $taskSession; Cwds = $taskCwds }
         } else {
             $rawText = [System.IO.File]::ReadAllText($File.FullName, [System.Text.Encoding]::UTF8)
             $dir = ConvertFrom-TaskDirectives $rawText
             $taskSession = [string]$dir.Session
             $taskCwds = @($dir.Cwd)
-            $sess = $null
             if ($taskSession) {
                 $sess = Read-Session $taskSession
                 if ($sess) { $taskCwds = @(Resolve-TaskCwds $taskCwds $sess.cwd) }
             }
-            $taskId = Get-SubTaskBaseId $File.Name
-            $isSubchat = $taskId.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase)
-            $isAcpCand = $false
-            if ($isSubchat) {
-                $isAcpCand = ([string]$dir.Runner -eq "acp")
-            } else {
-                $cfgDelegateRunner = "print"
-                if (Get-Command Get-WatcherModelConfig -ErrorAction SilentlyContinue) {
-                    try {
-                        $cfgRt = Get-WatcherModelConfig
-                        if ($cfgRt -and $cfgRt.Delegate -and $cfgRt.Delegate.Runner) {
-                            $cfgDelegateRunner = ([string]$cfgRt.Delegate.Runner).Trim().ToLowerInvariant()
-                        }
-                    } catch {}
-                }
-                $dirRunnerStr = if ($dir.Runner) { ([string]$dir.Runner).Trim().ToLowerInvariant() } else { "" }
-                $wantsAcp = ($dirRunnerStr -eq "acp") -or ([string]::IsNullOrWhiteSpace($dirRunnerStr) -and $cfgDelegateRunner -eq "acp")
-                if ($wantsAcp -and $taskSession -and [string]::IsNullOrWhiteSpace([string]$dir.Cmd) -and [string]::IsNullOrWhiteSpace([string]$dir.Mode) -and $taskCwds.Count -lt 2) {
-                    $isAcpCand = [bool]($sess -and $sess.conversation_id)
-                }
-            }
-            return @{ Ok = $true; Session = $taskSession; Cwds = $taskCwds; IsAcpCandidate = $isAcpCand }
+            return @{ Ok = $true; Session = $taskSession; Cwds = $taskCwds }
         }
     } catch {
-        return @{ Ok = $false; Session = ""; Cwds = @(); IsAcpCandidate = $false }
+        return @{ Ok = $false; Session = ""; Cwds = @() }
     }
 }
 
 $script:SubCancelDefaultGraceSec = 1.5
-$script:SubCancelAcpGraceSec     = 12
 
-# 부계정 취소 강제 종료 유예(초): ACP 작업자는 AgyAcpHostV1 의 취소 정리(10초)보다 긴 12초, 비 ACP 는 1.5초.
+# 부계정 취소 강제 종료 유예(초).
 function Get-SubCancelGraceSec {
-    param([string]$Runner = "")
-    $acpSec = if ($null -ne $script:SubCancelAcpGraceSec) { [double]$script:SubCancelAcpGraceSec } else { 12.0 }
-    $defSec = if ($null -ne $script:SubCancelDefaultGraceSec) { [double]$script:SubCancelDefaultGraceSec } else { 1.5 }
-    if (-not [string]::IsNullOrWhiteSpace($Runner) -and $Runner.Trim().ToLowerInvariant() -eq "acp") {
-        return $acpSec
-    }
-    return $defSec
+    if ($null -ne $script:SubCancelDefaultGraceSec) { return [double]$script:SubCancelDefaultGraceSec }
+    return 1.5
 }
 
 # 부계정 슬롯 워처의 running\*.cancel 처리: claim pid 가 살아 있는 작업자일 때만 Stop-ProcessTree 를 호출하고,
@@ -5975,26 +5043,7 @@ function Invoke-SubCancelSweep {
         if ($cObj -and -not (Test-Path -LiteralPath $cResPath)) {
             $cPid = 0
             try { $cPid = [int]$cObj.pid } catch { $cPid = 0 }
-            $cRunner = ""
-            if ($null -ne $cObj.PSObject.Properties["runner"] -and $null -ne $cObj.runner) {
-                $cRunner = [string]$cObj.runner
-            }
-            if ([string]::IsNullOrWhiteSpace($cRunner) -and $InboxDir) {
-                $cTaskPath = Join-Path $InboxDir "$cId.task.json"
-                if (Test-Path -LiteralPath $cTaskPath -PathType Leaf) {
-                    $cPayload = Read-BridgeJson $cTaskPath
-                    if ($cPayload -and $null -ne $cPayload.PSObject.Properties["runner"] -and $null -ne $cPayload.runner) {
-                        $cRunner = [string]$cPayload.runner
-                    }
-                }
-            }
-            $cGraceSec = if (Get-Command Get-SubCancelGraceSec -ErrorAction SilentlyContinue) {
-                Get-SubCancelGraceSec -Runner $cRunner
-            } elseif (-not [string]::IsNullOrWhiteSpace($cRunner) -and $cRunner.Trim().ToLowerInvariant() -eq "acp") {
-                12.0
-            } else {
-                1.5
-            }
+            $cGraceSec = if (Get-Command Get-SubCancelGraceSec -ErrorAction SilentlyContinue) { Get-SubCancelGraceSec } else { 1.5 }
             if ($cAgeSec -ge $cGraceSec -or ($cPid -le 0 -and -not $cMutexHeld)) {
                 if ($cPid -gt 0 -and (Test-ClaimAlive $cObj) -and (Get-Command Stop-ProcessTree -ErrorAction SilentlyContinue)) {
                     Stop-ProcessTree $cPid
@@ -6028,8 +5077,7 @@ function Invoke-InboxDispatchCycle($Claims) {
     $slotTag = Get-AgyWatcherSlotTag
     $reserved = New-Object System.Collections.ArrayList
     foreach ($c in $claimList) {
-        $cRunner = if ($c.PSObject.Properties['runner'] -and $c.runner) { ([string]$c.runner).Trim().ToLowerInvariant() } else { "" }
-        [void]$reserved.Add(@{ Session = [string]$c.session; Cwds = @($c.cwds); IsAcpCandidate = ($cRunner -eq "acp") })
+        [void]$reserved.Add(@{ Session = [string]$c.session; Cwds = @($c.cwds) })
     }
     # 지금 돌고 있는(이번 점검에서 시작한 것 포함) 작업의 세션 이름: 같은 세션을 다른 폴더에서 또 시작할 때 경고하려고 든다
     $activeSessions = New-Object System.Collections.ArrayList
@@ -6070,7 +5118,7 @@ function Invoke-InboxDispatchCycle($Claims) {
         if (($unreadableRunningIds -contains $preTaskId) -or ($preMtx -and ($runningIds -notcontains $preTaskId))) {
             $pRt = Get-InboxTaskRouting $pf
             if ($pRt.Ok) {
-                [void]$reserved.Add(@{ Session = [string]$pRt.Session; Cwds = @($pRt.Cwds); IsAcpCandidate = [bool]$pRt.IsAcpCandidate })
+                [void]$reserved.Add(@{ Session = [string]$pRt.Session; Cwds = @($pRt.Cwds) })
                 if ($pRt.Session) { [void]$activeSessions.Add([string]$pRt.Session) }
             }
             if (($runningIds -notcontains $preTaskId) -and $slots -gt 0) {
@@ -6112,14 +5160,13 @@ function Invoke-InboxDispatchCycle($Claims) {
         if ($script:IsSubWatcher -and -not $rtInfo.Ok) { continue }
         $taskSession = [string]$rtInfo.Session
         $taskCwds = @($rtInfo.Cwds)
-        $taskIsAcp = [bool]$rtInfo.IsAcpCandidate
 
         $conflict = $false
         foreach ($r in $reserved) {
-            if (Test-TaskConflict $taskSession $taskCwds $r.Session $r.Cwds $taskIsAcp ([bool]$r.IsAcpCandidate)) { $conflict = $true; break }
+            if (Test-TaskConflict $taskSession $taskCwds $r.Session $r.Cwds) { $conflict = $true; break }
         }
         # 시작하지 못하는 작업도 자리를 잡아 둔다: 같은 세션·폴더의 뒤 작업이 앞질러 시작하지 않게
-        [void]$reserved.Add(@{ Session = $taskSession; Cwds = $taskCwds; IsAcpCandidate = $taskIsAcp })
+        [void]$reserved.Add(@{ Session = $taskSession; Cwds = $taskCwds })
         if ($conflict -or $slots -le 0) { continue }
         if (Test-AgyTaskMutexHeld $slotTag $baseName) {
             if ($taskSession) { [void]$activeSessions.Add($taskSession) }
@@ -6311,39 +5358,6 @@ function Update-SubSlotStateModels([AllowNull()][string[]]$AvailModels) {
     } catch {}
 }
 
-function Start-SubAcpHostIfReady {
-    if (-not $script:IsSubWatcher -or $null -ne $script:AcpHost -or -not (Get-Command Start-AgyAcpHost -ErrorAction SilentlyContinue)) { return }
-    try {
-        $stNow = Read-BridgeJson $script:SubLayout.StateFile
-        if ($null -ne $stNow -and [bool](Get-AgySubObjProp $stNow "auth_required" $false)) {
-            Log "로그아웃 상태(auth_required=true)이므로 ACP 호스트 시작을 건너뜁니다."
-            return
-        }
-    } catch {}
-    try {
-        $agyExeForAcp = (Get-Command agy -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-        $acpPipeName = Get-AgyAcpPipeName $script:SubLayout.SlotId
-        $agyVerForAcp = ""
-        try {
-            $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($agyExeForAcp)
-            if ($fvi -and -not [string]::IsNullOrWhiteSpace($fvi.ProductVersion)) {
-                $agyVerForAcp = $fvi.ProductVersion.Trim()
-            }
-        } catch {}
-        $acpCommandsPath = Join-Path $script:SubLayout.StatusDir "acp-commands.json"
-        $script:AcpHost = Start-AgyAcpHost -PipeName $acpPipeName -FilePath $agyExeForAcp -SkipPermissions:([bool]$SkipPermissions) -WorkingDirectory $script:SubLayout.SlotRoot -LogPath $LogFile -CommandsFilePath $acpCommandsPath -SlotId $script:SubLayout.SlotId -AgyVersion $agyVerForAcp
-        if ($script:AcpHost -and $script:AcpHost.IsRunning) {
-            Log "ACP 호스트 시작 완료 (pipe=$acpPipeName)"
-        } else {
-            $acpErr = if ($script:AcpHost) { $script:AcpHost.LastError } else { "" }
-            Log "ACP 호스트 시작 실패 (print 폴백으로 계속 실행): $acpErr"
-        }
-    } catch {
-        $script:AcpHost = $null
-        Log "ACP 호스트 시작 실패 (print 폴백으로 계속 실행): $($_.Exception.Message)"
-    }
-}
-
 # 설정의 모델이 실제로 있는지 워처를 켤 때마다 `agy models` 로 확인한다(창 없이 띄우므로 깜빡이지 않음, 20초 제한).
 # agy 계정을 바꾸면 쓸 수 있는 모델이 달라지므로 예전 결과를 다시 쓰지 않는다. 목록은 작업자들이 읽도록 파일에 적는다.
 # 실패하거나 시간 안에 끝나지 않으면 목록 파일을 지우고(= 거르지 않음) 그대로 시작한다. 없는 모델은 경고하고, 작업 때 그 단계의 다음 모델로 대신한다.
@@ -6378,16 +5392,12 @@ if (-not $script:IsSubWatcher) {
 
 
 
-$script:AcpHost = $null
-
 if ($script:IsSubWatcher) {
     try { [void](Set-AgySubSlotWatcherState $script:SubBridgeRoot $script:SubLayout.SlotId "running") } catch {}
     $script:LastActivityUtc = [datetime]::UtcNow
 }
 
 try {
-
-    Start-SubAcpHostIfReady
 
     while ($true) {
 
@@ -6415,17 +5425,11 @@ try {
                         Update-SubSlotStateModels $cleanRefAvail
                         $script:LastSubQuotaRefreshAt = [datetime]::UtcNow
                         Start-SubSlotAsyncQuotaRefresh ("switch_" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
-                        if ($cleanRefAvail.Count -gt 0 -and $null -eq $script:AcpHost) {
-                            Start-SubAcpHostIfReady
-                        }
                         Log "refresh.signal 감지 -> 쿨다운 해제 및 agy models 재조회 완료 ($($cleanRefAvail.Count)개)"
                         $script:LastActivityUtc = [datetime]::UtcNow
                     } catch {
                         [void](Clear-AgySubSlotCooldown $script:SubBridgeRoot $script:SubLayout.SlotId)
                     } finally {
-                        if ($null -ne $script:AcpHost) {
-                            try { $script:AcpHost.Reset("refresh.signal") } catch { Log "ACP 호스트 Reset 실패(refresh.signal): $($_.Exception.Message)" }
-                        }
                         $removedRefresh = Remove-AgyFileSafe $script:SubLayout.RefreshSignal
                         if ($removedRefresh) {
                             $script:LastHandledRefreshSignalStamp = ""
@@ -6496,15 +5500,13 @@ try {
         # 부계정 유휴 종료 및 로그아웃 즉시 대기 종료:
         # 1) 로그아웃 상태(auth_required=true)이고 실행/대기 작업 및 진행 중인 비동기 한도 프로브가 없으며
         #    미처리 refresh/quota-refresh 신호도 없다면 idle_stop_minutes 를 기다리지 않고 즉시 idle_stopped(exit 43) 종료한다.
-        # 2) 일반 로그인 상태에서는 유휴 시간이 지나면 ACP 호스트를 닫고 정상 종료(종료 코드 43)한다.
+        # 2) 일반 로그인 상태에서는 유휴 시간이 지나면 정상 종료(종료 코드 43)한다.
         # 경쟁 방지: "idle_stopped" 를 먼저 적고 inbox/신호를 한 번 더 확인해 그사이 도착한 요청이 있으면 취소한다.
         if ($script:IsSubWatcher -and -not $script:Stopping) {
             $inboxCnt = 0
             try { foreach ($f in [System.IO.Directory]::EnumerateFiles([string]$InboxDir, "*.task.json")) { $inboxCnt++ } } catch {}
-            $acpTurns = 0
-            if ($null -ne $script:AcpHost) { try { $acpTurns = [int]$script:AcpHost.ActiveTurnCount } catch { $acpTurns = 1 } }
             $pendingQuotaAlive = Test-PendingSubQuotaRefreshAlive
-            if (@($claims).Count -gt 0 -or $inboxCnt -gt 0 -or $acpTurns -gt 0) {
+            if (@($claims).Count -gt 0 -or $inboxCnt -gt 0) {
                 $script:LastActivityUtc = [datetime]::UtcNow
             } elseif ((-not $pendingQuotaAlive) -and (Test-AgySubSlotShouldAuthIdleStop $script:SubLayout $script:LastHandledRefreshSignalStamp $script:LastHandledQuotaSignalStamp)) {
                 try { [void](Set-AgySubSlotWatcherState $script:SubBridgeRoot $script:SubLayout.SlotId "idle_stopped") } catch {}
@@ -6515,11 +5517,11 @@ try {
                     try { [void](Set-AgySubSlotWatcherState $script:SubBridgeRoot $script:SubLayout.SlotId "running") } catch {}
                     $script:LastActivityUtc = [datetime]::UtcNow
                 } else {
-                    Log "로그아웃 상태(auth_required=true) 확인 -> 유휴 대기를 기다리지 않고 ACP 호스트를 닫고 즉시 대기 종료합니다(재로그인 또는 수동 한도 새로고침 시 다시 기동)."
+                    Log "로그아웃 상태(auth_required=true) 확인 -> 유휴 대기를 기다리지 않고 즉시 대기 종료합니다(재로그인 또는 수동 한도 새로고침 시 다시 기동)."
                     $script:IdleStopRequested = $true
                     break
                 }
-            } elseif ((-not $pendingQuotaAlive) -and (Test-AgySubWatcherIdleDue $script:LastActivityUtc ([datetime]::UtcNow) $script:EffectiveIdleStopSeconds 0 0 0 $false)) {
+            } elseif ((-not $pendingQuotaAlive) -and (Test-AgySubWatcherIdleDue $script:LastActivityUtc ([datetime]::UtcNow) $script:EffectiveIdleStopSeconds 0 0 $false)) {
                 try { [void](Set-AgySubSlotWatcherState $script:SubBridgeRoot $script:SubLayout.SlotId "idle_stopped") } catch {}
                 $lateInbox = $false
                 try { foreach ($f in [System.IO.Directory]::EnumerateFiles([string]$InboxDir, "*.task.json")) { $lateInbox = $true; break } } catch {}
@@ -6527,7 +5529,7 @@ try {
                     try { [void](Set-AgySubSlotWatcherState $script:SubBridgeRoot $script:SubLayout.SlotId "running") } catch {}
                     $script:LastActivityUtc = [datetime]::UtcNow
                 } else {
-                    Log "유휴 $($script:EffectiveIdleStopSeconds)초 경과 -> ACP 호스트를 닫고 정상 종료합니다(감시 래퍼가 일이 생기면 다시 띄움)."
+                    Log "유휴 $($script:EffectiveIdleStopSeconds)초 경과 -> 정상 종료합니다(감시 래퍼가 일이 생기면 다시 띄움)."
                     $script:IdleStopRequested = $true
                     break
                 }
@@ -6595,11 +5597,6 @@ try {
     } catch {}
 
 } finally {
-
-    if ($null -ne $script:AcpHost) {
-        try { $script:AcpHost.Dispose() } catch {}
-        $script:AcpHost = $null
-    }
 
     # Ctrl+C를 포함해 이 루프가 어떤 이유로든 빠져나갈 때(catch에서 처리된 경우도 포함) 항상 실행됩니다.
 

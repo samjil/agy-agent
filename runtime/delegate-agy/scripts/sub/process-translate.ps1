@@ -255,48 +255,6 @@ function Invoke-AgyTranslate([string]$Prompt, [string]$Model, [int]$TimeoutSecon
     return [string]$j.response
 }
 
-if (-not (Get-Command Get-GeminiApiConfig -ErrorAction SilentlyContinue)) {
-    function Get-GeminiApiConfig([string]$ConfigDir = "") {
-        $dir = $ConfigDir
-        if ([string]::IsNullOrWhiteSpace($dir) -and -not [string]::IsNullOrWhiteSpace($env:AGY_MODELS_CONFIG_DIR)) {
-            $dir = $env:AGY_MODELS_CONFIG_DIR.Trim()
-        }
-        if ([string]::IsNullOrWhiteSpace($dir)) {
-            $base = [string]$script:ProcessTranslateDir
-            if ($base) {
-                $c1 = Join-Path (Split-Path (Split-Path $base -Parent) -Parent) "config"
-                $c2 = Join-Path (Split-Path $base -Parent) "config"
-                if (Test-Path -LiteralPath (Join-Path $c1 "gemini-api.json") -PathType Leaf) { $dir = $c1 }
-                elseif (Test-Path -LiteralPath (Join-Path $c2 "gemini-api.json") -PathType Leaf) { $dir = $c2 }
-                else { $dir = $c1 }
-            }
-        }
-
-        $translateModel = "gemini-3.5-flash-lite"
-        $watchModels = @()
-        if (-not [string]::IsNullOrWhiteSpace($dir)) {
-            foreach ($name in @("gemini-api.json", "gemini-api.local.json")) {
-                $p = Join-Path $dir $name
-                if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-                try {
-                    $raw = [System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
-                    $parsed = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-                    if ($parsed -and $parsed.PSObject.Properties['translateModel'] -and -not [string]::IsNullOrWhiteSpace([string]$parsed.translateModel)) {
-                        $translateModel = ([string]$parsed.translateModel).Trim()
-                    }
-                    if ($parsed -and $parsed.PSObject.Properties['watchModels'] -and $null -ne $parsed.watchModels) {
-                        $watchModels = @($parsed.watchModels)
-                    }
-                } catch {}
-            }
-        }
-        return @{
-            TranslateModel = $translateModel
-            WatchModels    = $watchModels
-        }
-    }
-}
-
 function Resolve-ProcessTranslateDataDir([string]$OutFile = "") {
     if (-not [string]::IsNullOrWhiteSpace($env:AGY_DELEGATE_DATA)) {
         return $env:AGY_DELEGATE_DATA.Trim()

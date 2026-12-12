@@ -874,9 +874,9 @@ function Start-AgySubWatcherTask([string]$SlotId) {
     return $false
 }
 
-function Test-AgySubWatcherIdleDue([datetime]$LastActivityUtc, [datetime]$NowUtc, [int]$IdleStopSeconds, [int]$ClaimCount, [int]$InboxCount, [int]$ActiveAcpTurns, [bool]$Stopping) {
+function Test-AgySubWatcherIdleDue([datetime]$LastActivityUtc, [datetime]$NowUtc, [int]$IdleStopSeconds, [int]$ClaimCount, [int]$InboxCount, [bool]$Stopping) {
     if ($IdleStopSeconds -le 0 -or $Stopping) { return $false }
-    if ($ClaimCount -gt 0 -or $InboxCount -gt 0 -or $ActiveAcpTurns -gt 0) { return $false }
+    if ($ClaimCount -gt 0 -or $InboxCount -gt 0) { return $false }
     return ((($NowUtc.ToUniversalTime()) - $LastActivityUtc.ToUniversalTime()).TotalSeconds -ge $IdleStopSeconds)
 }
 

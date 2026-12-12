@@ -3236,7 +3236,6 @@ import fs6 from "node:fs";
 import path6 from "node:path";
 var VIEWER_MIGRATED_SCRIPTS = /* @__PURE__ */ new Set([
   "limits-estimate.ps1",
-  "acp-commands-probe.ps1",
   "scan-claude-links.ps1"
 ]);
 function isExistingFile(p) {
@@ -27206,174 +27205,6 @@ var StatsApiSavingsSchema = external_exports.object({
   }).nullable()
 });
 
-// shared/api/subchat.ts
-var SubChatEffortSchema = external_exports.object({
-  id: external_exports.string(),
-  label: external_exports.string(),
-  model: external_exports.string()
-});
-var SubChatFamilySchema = external_exports.object({
-  id: external_exports.string(),
-  label: external_exports.string(),
-  available: external_exports.boolean(),
-  default_model: external_exports.string(),
-  efforts: external_exports.array(SubChatEffortSchema)
-});
-var SubChatAccountSchema = external_exports.object({
-  id: external_exports.string(),
-  label: external_exports.string(),
-  available: external_exports.boolean().optional(),
-  models: external_exports.array(external_exports.string()).optional(),
-  families: external_exports.array(SubChatFamilySchema)
-});
-var SubChatCatalogSchema = external_exports.object({
-  families: external_exports.array(SubChatFamilySchema),
-  default_model: external_exports.string(),
-  accounts: external_exports.array(SubChatAccountSchema),
-  has_available_slot: external_exports.boolean()
-});
-var SubChatCommandSchema = external_exports.object({
-  name: external_exports.string(),
-  description: external_exports.string()
-});
-var SubChatCommandsSchema = external_exports.object({
-  runner: external_exports.string(),
-  source: external_exports.string(),
-  pending: external_exports.boolean(),
-  commands: external_exports.array(SubChatCommandSchema)
-});
-var SubChatFilesSchema = external_exports.object({
-  cwd: external_exports.string(),
-  source: external_exports.enum(["git", "scan"]),
-  truncated: external_exports.boolean(),
-  files: external_exports.array(external_exports.string())
-});
-var SubChatListItemSchema = external_exports.object({
-  id: external_exports.string(),
-  title: external_exports.string(),
-  account: external_exports.string(),
-  model: external_exports.string(),
-  cwd: external_exports.string(),
-  archived: external_exports.boolean(),
-  turn_count: external_exports.number().int().optional(),
-  pending: external_exports.boolean().optional(),
-  last_status: external_exports.string().optional(),
-  created_at: IsoDateTimeSchema,
-  updated_at: IsoDateTimeSchema
-});
-var SubChatListSchema = external_exports.object({
-  dir: external_exports.string(),
-  latest: external_exports.string(),
-  chats: external_exports.array(SubChatListItemSchema)
-});
-var SubChatStepSchema = external_exports.object({
-  kind: external_exports.string(),
-  tool: external_exports.string(),
-  text: external_exports.string(),
-  detail: external_exports.string(),
-  status: external_exports.string()
-});
-var SubChatAttachmentSchema = external_exports.object({
-  name: external_exports.string(),
-  rel_path: external_exports.string().optional(),
-  path: external_exports.string().optional(),
-  mime: external_exports.string().optional()
-});
-var SubChatTurnSchema = external_exports.object({
-  task_id: external_exports.string(),
-  prompt: external_exports.string(),
-  status: external_exports.enum(["PENDING", "OK", "ERROR", "CANCELLED", "BLOCKED"]),
-  answer: external_exports.string(),
-  account_requested: external_exports.string().optional(),
-  account_used: external_exports.string().optional(),
-  model_requested: external_exports.string().optional(),
-  model_used: external_exports.string().optional(),
-  runner: external_exports.string().optional(),
-  attachments: external_exports.array(SubChatAttachmentSchema),
-  steps: external_exports.array(SubChatStepSchema),
-  thinking: external_exports.string(),
-  elapsed_sec: external_exports.number().nullable().optional(),
-  input_tokens: external_exports.number().nullable().optional(),
-  total_tokens: external_exports.number().nullable().optional(),
-  context_before: external_exports.number().int().nullable().optional(),
-  context_after: external_exports.number().int().nullable().optional(),
-  context_size: external_exports.number().int().nullable().optional(),
-  created_at: IsoDateTimeSchema,
-  completed_at: UnsettableIsoDateTimeSchema
-});
-var SubChatRecordSchema = external_exports.object({
-  id: external_exports.string(),
-  title: external_exports.string(),
-  account: external_exports.string(),
-  model: external_exports.string(),
-  cwd: external_exports.string(),
-  archived: external_exports.boolean(),
-  created_at: IsoDateTimeSchema,
-  updated_at: IsoDateTimeSchema,
-  turns: external_exports.array(SubChatTurnSchema)
-});
-var SubChatLiveSchema = external_exports.object({
-  task_id: external_exports.string().optional(),
-  updated_at: UnsettableIsoDateTimeSchema.optional(),
-  state: external_exports.string().optional(),
-  current_action: external_exports.string().optional(),
-  thinking: external_exports.string(),
-  partial_answer: external_exports.string().optional(),
-  steps: external_exports.array(SubChatStepSchema),
-  context_before: external_exports.number().int().nullable().optional(),
-  context_after: external_exports.number().int().nullable().optional(),
-  context_size: external_exports.number().int().nullable().optional(),
-  permission_denials: external_exports.array(external_exports.unknown()).optional()
-});
-var SubChatDetailSchema = external_exports.object({
-  chat: SubChatRecordSchema,
-  live: SubChatLiveSchema.nullable(),
-  md_path: external_exports.string().optional()
-});
-var SubChatSendAttachmentInputSchema = external_exports.object({
-  name: external_exports.string(),
-  data: external_exports.string().optional(),
-  file: external_exports.string().optional()
-}).refine((v) => Boolean(v.data?.trim() || v.file?.trim()), {
-  message: "\uCCA8\uBD80 \uC774\uBBF8\uC9C0 \uB370\uC774\uD130(data) \uB610\uB294 \uAE30\uC874 \uCCA8\uBD80 \uD30C\uC77C(file)\uC774 \uD544\uC694\uD569\uB2C8\uB2E4."
-});
-var SubChatSendRequestSchema = external_exports.object({
-  chat_id: external_exports.string().optional(),
-  prompt: external_exports.string().optional(),
-  account: external_exports.string().optional(),
-  model: external_exports.string().optional(),
-  cwd: external_exports.string().optional(),
-  attachments: external_exports.array(SubChatSendAttachmentInputSchema).optional()
-}).refine(
-  (v) => Boolean(v.prompt?.trim() || v.attachments && v.attachments.length > 0),
-  { message: "prompt \uB610\uB294 attachments \uC911 \uD558\uB098 \uC774\uC0C1\uC774 \uD544\uC694\uD569\uB2C8\uB2E4." }
-);
-var SubChatSendResponseSchema = external_exports.object({
-  chat_id: external_exports.string(),
-  task_id: external_exports.string(),
-  md_path: external_exports.string().optional(),
-  chat: SubChatRecordSchema
-});
-var SubChatCancelRequestSchema = external_exports.object({
-  chat_id: external_exports.string(),
-  task_id: external_exports.string()
-});
-var SubChatRenameRequestSchema = external_exports.object({
-  chat_id: external_exports.string(),
-  title: external_exports.string()
-});
-var SubChatArchiveRequestSchema = external_exports.object({
-  chat_id: external_exports.string(),
-  archived: external_exports.boolean()
-});
-var SubChatDeleteRequestSchema = external_exports.object({
-  chat_id: external_exports.string()
-});
-var SubChatMutationResultSchema = external_exports.object({
-  ok: external_exports.boolean(),
-  chat_id: external_exports.string().optional()
-});
-
 // shared/api/files.ts
 var ALLOWED_IMAGE_EXTENSIONS = [
   ".png",
@@ -27389,13 +27220,6 @@ var AllowedImageExtensionSchema = external_exports.enum(ALLOWED_IMAGE_EXTENSIONS
 var ImageFileQuerySchema = external_exports.object({
   path: external_exports.string().min(1),
   cwd: external_exports.string().optional()
-});
-var SubChatAttachmentQuerySchema = external_exports.object({
-  path: external_exports.string().min(1).optional(),
-  chat: external_exports.string().min(1).optional(),
-  file: external_exports.string().min(1).optional()
-}).refine((v) => Boolean(v.path || v.chat && v.file), {
-  message: "path \uB610\uB294 chat\uACFC file \uD30C\uB77C\uBBF8\uD130\uAC00 \uD544\uC694\uD569\uB2C8\uB2E4."
 });
 
 // shared/api/debug.ts
