@@ -395,6 +395,10 @@ if (Test-Path $srcRuntime) {
         $srcAssetsDir = Join-Path $srcViewer "web\assets"
         $destAssetsDir = Join-Path $destViewer "web\assets"
         if ((Test-Path -LiteralPath $srcAssetsDir -PathType Container) -and (Test-Path -LiteralPath $destAssetsDir -PathType Container)) {
+            # 원격 설치는 $env:TEMP 의 짧은 8.3 이름(C:\Users\ABCDEF~1\... 같은 형태) 아래에 풀리는데 Get-ChildItem 의 FullName 은 긴 이름으로 돌아온다.
+            # 길이를 경로 문자열 그대로 재면 상대 경로가 어긋나 새 에셋까지 "구 에셋"으로 지워지므로, 실제 폴더의 FullName 으로 잰다.
+            $srcAssetsDir = (Get-Item -LiteralPath $srcAssetsDir).FullName
+            $destAssetsDir = (Get-Item -LiteralPath $destAssetsDir).FullName
             $srcAssetRelSet = @{}
             $srcAssetsPrefixLen = $srcAssetsDir.TrimEnd('\').Length + 1
             foreach ($saf in @(Get-ChildItem -LiteralPath $srcAssetsDir -Recurse -File -ErrorAction SilentlyContinue)) {

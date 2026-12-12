@@ -26351,7 +26351,18 @@ var UpdateInfoSchema = external_exports.object({
   available: external_exports.boolean(),
   installed: external_exports.string(),
   latest: external_exports.string(),
-  run: UpdateRunStateSchema
+  run: UpdateRunStateSchema,
+  /** 마지막으로 GitHub VERSION 을 확인한 시각(update-check.json 의 checked_at). 확인 기록이 없거나 확인이 꺼져 있으면 ''. */
+  checkedAt: UnsettableIsoDateTimeSchema,
+  /** 마지막 확인이 성공했는지(update-check.json 의 ok). */
+  checkOk: external_exports.boolean(),
+  /** 뷰어가 띄운 최신 버전 확인이 진행 중인지. */
+  checking: external_exports.boolean()
+});
+var UpdateCheckResultSchema = external_exports.object({
+  result: external_exports.enum(["checked", "failed", "disabled", "busy"]),
+  message: external_exports.string(),
+  update: UpdateInfoSchema
 });
 var AutoRestartStatusSchema = external_exports.object({
   enabled: external_exports.boolean(),
@@ -26935,7 +26946,11 @@ var ApiQuotaItemSchema = external_exports.object({
   label: external_exports.string(),
   used: external_exports.number().int().nonnegative(),
   limit: external_exports.number().int().nonnegative(),
-  tokens: external_exports.number().int().nonnegative()
+  tokens: external_exports.number().int().nonnegative(),
+  /** 오늘 추정 API 요청 수(작업당 상호작용 1회 + 도구 호출). 옛 기록이면 null. */
+  api_requests: external_exports.number().int().nonnegative().nullable().optional(),
+  /** 오늘 요청 수가 기록된 작업 수. 옛 기록이면 null. */
+  task_count: external_exports.number().int().nonnegative().nullable().optional()
 });
 var ApiQuotaSchema = external_exports.object({
   configured: external_exports.boolean(),
@@ -27175,6 +27190,20 @@ var StatsRowsPageSchema = external_exports.object({
   rows: external_exports.array(StatsRowSchema),
   nextCursor: external_exports.string().nullable(),
   collecting: external_exports.boolean()
+});
+var StatsApiSavingsSchema = external_exports.object({
+  days: StatsDaysSchema,
+  /** Gemini API 로 끝난 위임 수 (account = 'api', 상태 OK). */
+  api_ok: external_exports.number().int(),
+  /** API 를 시도했지만 실패한 위임 수. */
+  api_failed: external_exports.number().int(),
+  /** 추정 불가이면 null. 주간 · 5시간 값은 API OK 건수 전체에 대한 합(%p). */
+  estimate: external_exports.object({
+    week_pct: external_exports.number().nullable(),
+    five_pct: external_exports.number().nullable(),
+    sample_count: external_exports.number().int(),
+    basis_model: external_exports.string()
+  }).nullable()
 });
 
 // shared/api/subchat.ts
@@ -27603,11 +27632,26 @@ var AccountPowerUpdateSchema = external_exports.object({
 });
 
 // shared/api/gemini.ts
+var GeminiAgentCliSchema = external_exports.object({
+  installed: external_exports.boolean(),
+  /** gemini-api.version 내용(없으면 빈 문자열). */
+  version: external_exports.string(),
+  path: external_exports.string(),
+  /** 서버가 지금 설치를 진행 중인지. */
+  installing: external_exports.boolean()
+});
+var GeminiAgentCliInstallResponseSchema = external_exports.object({
+  result: external_exports.enum(["installed", "failed", "busy"]),
+  message: external_exports.string(),
+  agentCli: GeminiAgentCliSchema
+});
 var GeminiKeyStatusSchema = external_exports.object({
   /** 키가 저장돼 있는지(사용 여부와 무관). */
   configured: external_exports.boolean(),
   /** 사용 켜짐 여부. 꺼져 있으면 과정 번역 · Hydrogen API 위임 · API 한도 카드가 키 없음처럼 동작한다. */
-  enabled: external_exports.boolean().default(true)
+  enabled: external_exports.boolean().default(true),
+  /** GET /key 에서만 채운다. */
+  agentCli: GeminiAgentCliSchema.optional()
 });
 var GeminiKeyRevealSchema = external_exports.object({
   key: external_exports.string()
@@ -27640,6 +27684,43 @@ var AuthActionResultSchema = external_exports.object({
   ok: external_exports.boolean(),
   slot: external_exports.string(),
   message: external_exports.string()
+});
+
+// shared/api/disk.ts
+var DiskUsageEntrySchema = external_exports.object({
+  bytes: external_exports.number().int().nonnegative(),
+  files: external_exports.number().int().nonnegative()
+});
+var DiskUsageSchema = external_exports.object({
+  measured_at: external_exports.string(),
+  db: DiskUsageEntrySchema,
+  logs: DiskUsageEntrySchema,
+  cache: DiskUsageEntrySchema.extend({
+    folders: external_exports.array(
+      external_exports.object({
+        name: external_exports.string(),
+        bytes: external_exports.number().int().nonnegative(),
+        files: external_exports.number().int().nonnegative()
+      })
+    )
+  }),
+  running: DiskUsageEntrySchema,
+  total: DiskUsageEntrySchema,
+  old_logs: external_exports.object({
+    days: external_exports.number().int(),
+    count: external_exports.number().int().nonnegative(),
+    bytes: external_exports.number().int().nonnegative()
+  }),
+  /** 파일 수 상한에 걸려 일부만 측정했으면 true. */
+  truncated: external_exports.boolean()
+});
+var DiskCleanupLogsRequestSchema = external_exports.object({
+  days: external_exports.number().int().optional()
+});
+var DiskCleanupLogsResponseSchema = external_exports.object({
+  deleted_count: external_exports.number().int().nonnegative(),
+  deleted_bytes: external_exports.number().int().nonnegative(),
+  skipped: external_exports.number().int().nonnegative()
 });
 
 // server/src/domain/usage-stats/summary.ts

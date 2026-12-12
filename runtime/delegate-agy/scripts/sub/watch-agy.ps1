@@ -5059,7 +5059,8 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                             -Model $effectiveFirstModel `
                             -WaitSec $apiRunWaitSec `
                             -CancelFile $apiCancelMarker `
-                            -DataDir $Layout.DataDir
+                            -DataDir $Layout.DataDir `
+                            -TaskId $baseName
                     }
                 } catch {
                     $apiRes = [ordered]@{
@@ -5085,8 +5086,28 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     $apiTok = if ($null -ne $apiRes.TotalTokens) { [int64]$apiRes.TotalTokens } else { $null }
                     $apiResponseText = [string]$apiRes.Text
                     if ($apiCwd -and ([string]$modelTier -ine "quick")) {
-                        $apiResponseText = "> [미검증: Gemini API 경로는 셸이 꺼져 있어 테스트 · 빌드를 실행하지 않았습니다. 검토할 때 테스트를 한 번 직접 실행하세요.]`r`n`r`n" + $apiResponseText
-                        Log "  -> API 결과에 미검증 표시를 붙였습니다(셸 꺼짐)"
+                        # 지시문의 검증 절에서 안전한 테스트 · 빌드 명령을 뽑아 작업 폴더에서 직접 돌리고, 돌렸으면 "[미검증]" 대신 그 결과를 붙인다.
+                        $apiVerifyHdr = $null
+                        if (Get-Command Add-GeminiApiVerificationHeader -ErrorAction SilentlyContinue) {
+                            try {
+                                if ($baseName) { try { Write-RunningClaim $baseName @{ account_note = "API 결과 자동 검증 중(테스트 · 빌드 실행)" } } catch {} }
+                                $apiVerifyHdr = Add-GeminiApiVerificationHeader $apiResponseText ([string]$promptForAgy) $apiCwd
+                            } catch { Log ("  -> API 자동 검증 오류, 미검증 표시로 대체: {0}" -f $_.Exception.Message); $apiVerifyHdr = $null }
+                        }
+                        if ($null -ne $apiVerifyHdr) {
+                            $apiResponseText = [string]$apiVerifyHdr.Text
+                            if ($apiVerifyHdr.Verified) { Log ("  -> API 결과 자동 검증: {0}" -f ((@($apiVerifyHdr.Verify.Results) | ForEach-Object { "{0}={1}" -f $_.Command, $(if ($_.Passed) { "통과" } else { "실패" }) }) -join "; ")) }
+                            else { Log "  -> API 결과에 미검증 표시를 붙였습니다(검증 명령 없음)" }
+                        } else {
+                            $apiResponseText = "> [미검증: Gemini API 경로는 셸이 꺼져 있어 테스트 · 빌드를 실행하지 않았습니다. 검토할 때 테스트를 한 번 직접 실행하세요.]`r`n`r`n" + $apiResponseText
+                            Log "  -> API 결과에 미검증 표시를 붙였습니다(셸 꺼짐)"
+                        }
+                    }
+                    # 이 작업의 API 요청 수(추정)를 기록에 남긴다. 자세한 값은 <데이터>\cache\gemini-api-usage.json 의 models.<id>.apiRequests · tasks[] 에도 있다.
+                    $apiReqCount = if ($apiRes.Contains('ApiRequests') -and $null -ne $apiRes.ApiRequests) { [int]$apiRes.ApiRequests } else { 0 }
+                    if ($apiReqCount -gt 0) {
+                        $apiReqNote = "API 요청 약 {0}회(interaction 1 + 도구 호출 {1})" -f $apiReqCount, [int]$apiRes.ToolCalls
+                        $taskAccountNote = if ([string]$taskAccountNote) { "$taskAccountNote; $apiReqNote" } else { $apiReqNote }
                     }
                     $agyResult = [ordered]@{
                         Success        = $true
@@ -5199,11 +5220,42 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             $taskFallbackFrom = [string]$bridgeCall.FallbackFrom
             $baseAccNote = "부계정($taskFallbackFrom) 한도 소진/미응답 (fallback_to_primary=false)"
             $taskAccountNote = Format-AgyAccountNoteWithSlotReasons $baseAccNote $bridgeCall.SlotReasons
+            # 주 계정 폴백이 꺼져 있어도 Claude 폴백(models.json 의 claude_fallback)은 주 계정의 Claude 모델이라 한도 묶음이 다르다. 쓸 수 있으면 먼저 쓴다.
+            $noSubClaude = @{ UseClaude = $false; Model = ""; Why = "판정 오류" }
+            try {
+                $nsCfg = Get-AgyClaudeFallbackConfig
+                $nsSubchat = [bool]($baseName -and $baseName.StartsWith("subchat_", [System.StringComparison]::OrdinalIgnoreCase))
+                $nsElig = Test-AgyClaudeFallbackEligible $nsCfg $modelTier ([string]$modelCheck.Kind) ([string]$directives.Account) ([bool]$conversationId) ([bool]$script:IsSubWatcher) $nsSubchat ([string]$effectiveSlashCmd)
+                $noSubClaude = Resolve-AgyNoSubClaudeFallback $nsElig ([bool]($nsElig.Eligible -and (Test-AgyClaudeKnownExhausted $RuntimeDir)))
+            } catch {}
+            $noSubErr = Format-AgyNoSubErrorMessage $taskFallbackFrom ([string]$noSubClaude.Why)
             $agyResult = [ordered]@{
                 Success = $false; Response = $null; RawJson = ""; ModelUsed = $null; Attempts = 0; TriedModels = @();
                 InTok = $null; OutTok = $null; ThinkTok = $null; TotTok = $null; AgyDuration = $null; ElapsedSec = 0;
-                ErrorMessage = "가용 부계정($taskFallbackFrom)이 모두 한도 소진/오프라인이며 fallback_to_primary=false 로 주 계정 폴백이 비활성화되어 있습니다.";
+                ErrorMessage = $noSubErr;
                 ConversationId = $conversationId; SessionRenewed = $false; StdErr = ""; Tier = $modelTier; AskCount = 0; Blocked = $false; TimedOutReason = ""
+            }
+            if ($noSubClaude.UseClaude) {
+                $nsModel = [string]$noSubClaude.Model
+                Log ("Claude 폴백(부계정 없음 · 주 계정 폴백 꺼짐): {0} -> {1}" -f $modelTier, $nsModel)
+                $nsPrevNote = [string]$taskAccountNote
+                $taskAccountNote = Format-AgyClaudeFallbackNote $nsModel $null $nsPrevNote
+                if ($baseName) { try { Write-RunningClaim $baseName @{ account_note = $taskAccountNote } } catch {} }
+                $nsRes = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $targetCwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId "" -knownModel "" -taskId $baseName -promptFile $tempPromptFile -modelChain @($nsModel) -tier $modelTier -slashCommand $effectiveSlashCmd -executionMode $effectiveMode
+                if ($null -ne $nsRes) {
+                    $nsRes.Runner = "print"
+                    $nsRes.RunnerRequested = ""
+                    $nsRes.RunnerFallbackReason = ""
+                    $agyResult = $nsRes
+                    if ($nsRes.Success) {
+                        $taskFallbackFrom = ""
+                        Log "Claude 폴백 결과: ok ($nsModel)"
+                    } else {
+                        $taskAccountNote = Format-AgyClaudeFallbackNote $nsModel $null $nsPrevNote $true
+                        $agyResult.ErrorMessage = Format-AgyNoSubErrorMessage $taskFallbackFrom "" ([string]$nsRes.ErrorMessage)
+                        Log "Claude 폴백 실패: $taskAccountNote"
+                    }
+                }
             }
         } else {
             if ($bridgeCall.FallbackFrom) {

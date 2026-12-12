@@ -888,6 +888,36 @@ function Format-AgyClaudeFallbackNote([string]$ClaudeModel, $UsedPct, [string]$P
     return $note
 }
 
+# 부계정을 못 쓰고 주 계정 폴백도 꺼진(fallback_to_primary=false) 작업을 Claude 폴백으로 돌릴지 정한다(순수 함수).
+# $ClaudeElig = Test-AgyClaudeFallbackEligible 결과, $ClaudeKnownExhausted = Claude 한도 소진이 알려져 있는지.
+# 반환: @{ UseClaude; Model; Why }  Why 는 Claude 를 못 쓸 때의 사람이 읽는 사유.
+function Resolve-AgyNoSubClaudeFallback($ClaudeElig, [bool]$ClaudeKnownExhausted = $false) {
+    if ($null -ne $ClaudeElig -and $ClaudeElig.Eligible -and -not $ClaudeKnownExhausted) {
+        return @{ UseClaude = $true; Model = [string]$ClaudeElig.Model; Why = "" }
+    }
+    $reason = if ($null -ne $ClaudeElig -and $ClaudeElig.Eligible -and $ClaudeKnownExhausted) { "claude_exhausted" } elseif ($null -ne $ClaudeElig) { [string]$ClaudeElig.Reason } else { "error" }
+    $label = switch ($reason) {
+        "disabled"         { "claude_fallback 이 꺼져 있음" }
+        "claude_exhausted" { "Claude 한도 소진이 알려져 있음" }
+        "long_cmd"         { "긴 작업 명령은 Claude 폴백 대상이 아님" }
+        "no_tier_model"    { "이 단계에 지정된 Claude 모델이 없음" }
+        "explicit_model"   { "@model 로 모델을 직접 지정함" }
+        "explicit_account" { "@account 를 직접 지정함" }
+        "conversation"     { "이어가는 대화" }
+        "sub_watcher"      { "부계정 워처" }
+        "subchat"          { "채팅 작업" }
+        default            { "판정 오류($reason)" }
+    }
+    return @{ UseClaude = $false; Model = ""; Why = $label }
+}
+
+# 위 경로에서 Claude 도 못 써서 실패로 끝낼 때의 오류 글.
+function Format-AgyNoSubErrorMessage([string]$FallbackFrom, [string]$ClaudeWhy, [string]$ClaudeError = "") {
+    $msg = "가용 부계정($FallbackFrom)이 모두 한도 소진/오프라인이며 fallback_to_primary=false 로 주 계정 폴백이 비활성화되어 있습니다."
+    if ($ClaudeError) { return "$msg Claude 폴백도 실패했습니다: $ClaudeError" }
+    return "$msg Claude 폴백도 쓸 수 없습니다($ClaudeWhy)."
+}
+
 # 오류 문자열 안의 "Resets in 1h35m43s" / "Resets in 45m" / "Resets in 30s" 를 찾아 $NowUtc + 그 시간(UTC DateTime)을 돌려준다. 없으면 $null.
 function ConvertFrom-AgyResetsInText([string]$Text, [datetime]$NowUtc = [datetime]::MinValue) {
     if (-not $Text) { return $null }

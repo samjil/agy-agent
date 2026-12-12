@@ -183,7 +183,10 @@ function Add-GeminiApiUsage {
         [string]$Model,
         [int64]$Tokens = 0,
         [string]$DataDir = "",
-        [datetime]$UtcNow = [datetime]::MinValue
+        [datetime]$UtcNow = [datetime]::MinValue,
+        # 이 작업이 쓴 API 요청 수(추정, 0 이면 기록하지 않음)와 작업 ID. 뷰어의 "한 건 평균 M회" 계산용.
+        [int]$ApiRequests = 0,
+        [string]$TaskId = ""
     )
     $modelKey = ([string]$Model).Trim()
     if ([string]::IsNullOrWhiteSpace($modelKey)) {
@@ -203,6 +206,7 @@ function Add-GeminiApiUsage {
             New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
         }
         $models = [ordered]@{}
+        $taskList = New-Object System.Collections.ArrayList
         if (Test-Path -LiteralPath $usagePath -PathType Leaf) {
             try {
                 $raw = [System.IO.File]::ReadAllText($usagePath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
@@ -221,10 +225,22 @@ function Add-GeminiApiUsage {
                                 [void][int64]::TryParse([string]$v.tokens, [ref]$tok)
                             }
                             $last = if ($v.PSObject.Properties['lastAt'] -and $v.lastAt) { [string]$v.lastAt } else { "" }
+                            $apiReq = 0
+                            $taskCnt = 0
+                            if ($v.PSObject.Properties['apiRequests'] -and $null -ne $v.apiRequests) { [void][int]::TryParse([string]$v.apiRequests, [ref]$apiReq) }
+                            if ($v.PSObject.Properties['taskCount'] -and $null -ne $v.taskCount) { [void][int]::TryParse([string]$v.taskCount, [ref]$taskCnt) }
                             $models[[string]$prop.Name] = [ordered]@{
-                                requests = [Math]::Max(0, $req)
-                                tokens   = [Math]::Max(0L, $tok)
-                                lastAt   = $last
+                                requests    = [Math]::Max(0, $req)
+                                tokens      = [Math]::Max(0L, $tok)
+                                apiRequests = [Math]::Max(0, $apiReq)
+                                taskCount   = [Math]::Max(0, $taskCnt)
+                                lastAt      = $last
+                            }
+                        }
+                        if ($existing.PSObject.Properties['tasks'] -and $null -ne $existing.tasks) {
+                            foreach ($t in @($existing.tasks)) {
+                                if ($null -eq $t) { continue }
+                                [void]$taskList.Add([ordered]@{ task = [string]$t.task; model = [string]$t.model; apiRequests = [int]$t.apiRequests; at = [string]$t.at })
                             }
                         }
                     }
@@ -236,15 +252,32 @@ function Add-GeminiApiUsage {
         $prevTok = if ($models.Contains($modelKey)) { [int64]$models[$modelKey].tokens } else { 0L }
         $newReq = $prevReq + 1
         $newTok = $prevTok + $addTokens
+        $prevApi = if ($models.Contains($modelKey) -and $models[$modelKey].Contains('apiRequests')) { [int]$models[$modelKey].apiRequests } else { 0 }
+        $prevTasks = if ($models.Contains($modelKey) -and $models[$modelKey].Contains('taskCount')) { [int]$models[$modelKey].taskCount } else { 0 }
+        $addApi = [Math]::Max(0, $ApiRequests)
+        # 하루 한도(rpd)도 같이 적어 두면 뷰어가 설정 파일을 다시 읽지 않고 "N/한도"를 만들 수 있다.
+        $rpdLimit = $null
+        try {
+            $limCfg = Get-GeminiApiConfig
+            if ($limCfg.Limits.Contains($modelKey) -and $limCfg.Limits[$modelKey].ContainsKey('rpd')) { $rpdLimit = [int64]$limCfg.Limits[$modelKey]['rpd'] }
+        } catch {}
         $models[$modelKey] = [ordered]@{
-            requests = $newReq
-            tokens   = $newTok
-            lastAt   = $nowIso
+            requests    = $newReq
+            tokens      = $newTok
+            apiRequests = ($prevApi + $addApi)
+            taskCount   = ($prevTasks + $(if ($addApi -gt 0) { 1 } else { 0 }))
+            rpd         = $rpdLimit
+            lastAt      = $nowIso
+        }
+        if ($addApi -gt 0) {
+            [void]$taskList.Add([ordered]@{ task = $TaskId; model = $modelKey; apiRequests = $addApi; at = $nowIso })
+            while ($taskList.Count -gt 200) { $taskList.RemoveAt(0) }
         }
 
         $payload = [ordered]@{
             day    = $today
             models = $models
+            tasks  = @($taskList)
         }
         $json = ConvertTo-Json -InputObject $payload -Depth 6
         $tmpPath = "$usagePath.$PID.$([Guid]::NewGuid().ToString('N')).tmp"
@@ -259,11 +292,12 @@ function Add-GeminiApiUsage {
         }
 
         $resultRef.Result = @{
-            Day      = $today
-            Model    = $modelKey
-            Requests = $newReq
-            Tokens   = $newTok
-            LastAt   = $nowIso
+            Day         = $today
+            Model       = $modelKey
+            Requests    = $newReq
+            Tokens      = $newTok
+            ApiRequests = ($prevApi + $addApi)
+            LastAt      = $nowIso
         }
     }
 
