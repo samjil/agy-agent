@@ -118,9 +118,6 @@
       "output": 5
     }
   },
-  "delegate": {
-    "runner": "print"
-  },
   "claude_fallback": {
     "note": "주 계정 Gemini 한도가 소진됐거나 사용률이 near_exhausted_pct(%) 이상이면, 부계정 재위임이 안 될 때 Agy 안의 Claude 모델(별도 · 아주 작은 한도)로 한 번 실행한다. 오래 걸리는 작업은 한도가 모자라 실패하기 쉬워 빨리 끝나는 단계(tiers 에 적은 quick · build · build-high)만 쓰고, skip_cmds 의 @cmd(goal · swarm · run-workflow · boost)도 제외한다. 사용률은 agy-quota.json 의 5시간 · 주간 중 큰 값이다. 사용률 때문에 Gemini 를 건너뛴 작업은 Claude 도 실패하면 주 계정 Gemini 로 마지막 한 번 더 실행한다(소진으로 알려졌거나 실행 중 소진 오류가 난 경우는 다시 하지 않는다). @model 로 모델을 직접 지정했거나 @account 를 준 작업은 제외. enabled=false 면 쓰지 않는다.",
     "enabled": true,

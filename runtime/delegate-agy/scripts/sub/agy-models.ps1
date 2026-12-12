@@ -158,8 +158,6 @@ function Get-AgyModelConfig([string]$ConfigDir = "") {
     foreach ($t in $tiers.Values) { foreach ($m in @(@($t.Model) + @($t.Fallback))) { if ($m -and -not ($allowed -icontains $m)) { [void]$allowed.Add([string]$m) } } }
 
     $subAccounts = Resolve-AgySubAccountsConfig $main $local $warnings
-    $subChat = Resolve-AgySubChatConfig $main $local $warnings
-    $delegate = Resolve-AgyDelegateConfig $main $local $warnings
 
     return @{
         Tiers          = $tiers
@@ -170,63 +168,9 @@ function Get-AgyModelConfig([string]$ConfigDir = "") {
         Translate      = [string]$top["translate"]
         Allowed        = @($allowed)
         SubAccounts    = $subAccounts
-        SubChat        = $subChat
-        Delegate       = $delegate
         Warnings       = @($warnings)
         Sources        = @($sources)
     }
-}
-
-# sub_chat 설정을 읽어 정규화된 해시테이블을 돌려준다. 기본 Runner 는 "print".
-function Resolve-AgySubChatConfig($Main, $Local, [System.Collections.ArrayList]$Warnings) {
-    $runner = "print"
-    foreach ($layerInfo in @(@{ Label = "models.json"; Data = $Main }, @{ Label = "models.local.json"; Data = $Local })) {
-        $layer = $layerInfo.Data
-        if (-not ($layer -is [System.Collections.IDictionary])) { continue }
-        if (-not $layer.Contains("sub_chat")) { continue }
-        $raw = $layer["sub_chat"]
-        if ($null -eq $raw) { continue }
-        if (-not ($raw -is [System.Collections.IDictionary])) {
-            if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 sub_chat 형식이 올바르지 않아 무시합니다") }
-            continue
-        }
-        if ($raw.Contains("runner") -and $null -ne $raw["runner"]) {
-            $val = ([string]$raw["runner"]).Trim().ToLowerInvariant()
-            if ($val -eq "print" -or $val -eq "acp") {
-                $runner = $val
-            } else {
-                if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 sub_chat.runner 값이 올바르지 않아 'print'를 씁니다: $($raw['runner'])") }
-                $runner = "print"
-            }
-        }
-    }
-    return @{ Runner = $runner }
-}
-
-# delegate 설정을 읽어 정규화된 해시테이블을 돌려준다. 기본 Runner 는 "print". sub_chat.runner 와 분리한다.
-function Resolve-AgyDelegateConfig($Main, $Local, [System.Collections.ArrayList]$Warnings) {
-    $runner = "print"
-    foreach ($layerInfo in @(@{ Label = "models.json"; Data = $Main }, @{ Label = "models.local.json"; Data = $Local })) {
-        $layer = $layerInfo.Data
-        if (-not ($layer -is [System.Collections.IDictionary])) { continue }
-        if (-not $layer.Contains("delegate")) { continue }
-        $raw = $layer["delegate"]
-        if ($null -eq $raw) { continue }
-        if (-not ($raw -is [System.Collections.IDictionary])) {
-            if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 delegate 형식이 올바르지 않아 무시합니다") }
-            continue
-        }
-        if ($raw.Contains("runner") -and $null -ne $raw["runner"]) {
-            $val = ([string]$raw["runner"]).Trim().ToLowerInvariant()
-            if ($val -eq "print" -or $val -eq "acp") {
-                $runner = $val
-            } else {
-                if ($null -ne $Warnings) { [void]$Warnings.Add("$($layerInfo.Label) 의 delegate.runner 값이 올바르지 않아 'print'를 씁니다: $($raw['runner'])") }
-                $runner = "print"
-            }
-        }
-    }
-    return @{ Runner = $runner }
 }
 
 # sub_accounts / 구 sub_account 설정을 읽어 정규화된 해시테이블을 돌려준다. 미설정이면 $null.
@@ -794,13 +738,12 @@ function Get-AgyClaudeFallbackModel($ClaudeCfg, [string]$Tier) {
     return [string]$ClaudeCfg.Tiers[$t]
 }
 
-# 이 작업이 Claude 폴백 대상인가(순수 함수). 직접 지정한 모델(@model 모델 이름) · 지정 계정(@account) · 이어가는 대화 · 부계정 워처 · 채팅은 제외.
-# 반환: @{ Eligible; Model; Reason }  Reason: "" | disabled | long_cmd | no_tier_model | explicit_model | explicit_account | conversation | sub_watcher | subchat
-function Test-AgyClaudeFallbackEligible($ClaudeCfg, [string]$Tier, [string]$ModelKind, [string]$RequestedAccount, [bool]$HasConversation, [bool]$IsSubWatcher, [bool]$IsSubchat, [string]$SlashCmd = "") {
+# 이 작업이 Claude 폴백 대상인가(순수 함수). 직접 지정한 모델(@model 모델 이름) · 지정 계정(@account) · 이어가는 대화 · 부계정 워처는 제외.
+# 반환: @{ Eligible; Model; Reason }  Reason: "" | disabled | long_cmd | no_tier_model | explicit_model | explicit_account | conversation | sub_watcher
+function Test-AgyClaudeFallbackEligible($ClaudeCfg, [string]$Tier, [string]$ModelKind, [string]$RequestedAccount, [bool]$HasConversation, [bool]$IsSubWatcher, [string]$SlashCmd = "") {
     $none = { param($r) return @{ Eligible = $false; Model = ""; Reason = $r } }
     if ($null -eq $ClaudeCfg -or -not $ClaudeCfg.Enabled) { return (& $none "disabled") }
     if ($IsSubWatcher) { return (& $none "sub_watcher") }
-    if ($IsSubchat) { return (& $none "subchat") }
     if (([string]$ModelKind) -eq "model") { return (& $none "explicit_model") }
     if (-not [string]::IsNullOrWhiteSpace($RequestedAccount)) { return (& $none "explicit_account") }
     if ($HasConversation) { return (& $none "conversation") }
@@ -905,7 +848,6 @@ function Resolve-AgyNoSubClaudeFallback($ClaudeElig, [bool]$ClaudeKnownExhausted
         "explicit_account" { "@account 를 직접 지정함" }
         "conversation"     { "이어가는 대화" }
         "sub_watcher"      { "부계정 워처" }
-        "subchat"          { "채팅 작업" }
         default            { "판정 오류($reason)" }
     }
     return @{ UseClaude = $false; Model = ""; Why = $label }
@@ -937,7 +879,7 @@ function ConvertFrom-AgyResetsInText([string]$Text, [datetime]$NowUtc = [datetim
     return $null
 }
 
-# 한도 소진 · 인증 만료 · 일시 불가 판정 정규식 (print / ACP 공용).
+# 한도 소진 · 인증 만료 · 일시 불가 판정 정규식.
 $script:AgyQuotaExhaustedPattern  = '(?i)Individual quota reached|RESOURCE_EXHAUSTED|quota (?:exceeded|reached|exhausted)'
 $script:AgyAuthExpiredPattern     = '(?i)(?:unauthenticated|unauthorized|invalid.?credential|credential.*missing|login required|not logged in|oauth.*(?:fail|expired|missing)|token.?expired|\b401\b|\b403\b|permission_denied|authentication failed or timed out)'
 $script:AgyUnavailableErrorPattern = '(?i)(?:overloaded|unavailable|no capacity|high traffic|capacity|too many requests|rate.?limit|\b429\b|\b503\b|throttle)'

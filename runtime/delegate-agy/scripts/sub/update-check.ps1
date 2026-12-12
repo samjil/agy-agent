@@ -13,12 +13,7 @@ $script:SamjilUpdateCheckScriptPath = $PSCommandPath
 $script:SamjilUpdateCheckScriptDir = $PSScriptRoot
 $script:SamjilInstallerUrl = "https://raw.githubusercontent.com/samjil/agy-agent/main/install.ps1"
 
-function Get-SamjilDefaultInstallRoot([string]$InstallRoot = "") {
-    if ($InstallRoot) { return $InstallRoot }
-    if ($env:SAMJIL_INSTALL_ROOT) { return $env:SAMJIL_INSTALL_ROOT }
-    $home_ = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
-    return (Join-Path $home_ ".samjil")
-}
+. (Join-Path $PSScriptRoot "samjil-install-root.ps1")
 
 function Get-SamjilUpdateCachePath([string]$InstallRoot = "") {
     return (Join-Path (Get-SamjilDefaultInstallRoot $InstallRoot) "cache\update-check.json")

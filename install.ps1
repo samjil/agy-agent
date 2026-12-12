@@ -473,7 +473,9 @@ $oldRedundantFiles = @(
     (Join-Path $SamjilRoot "delegate-agy\scripts\serve-report.bat"),
     (Join-Path $SamjilRoot "delegate-agy\scripts\check-and-start.ps1"),
     (Join-Path $SamjilRoot "delegate-agy\scripts\restart-agy.ps1"),
-    (Join-Path $SamjilRoot "delegate-agy\scripts\stop-watchdog.ps1")
+    (Join-Path $SamjilRoot "delegate-agy\scripts\stop-watchdog.ps1"),
+    (Join-Path $SamjilRoot "delegate-agy\scripts\sub\agy-acp.ps1"),
+    (Join-Path $SamjilRoot "delegate-agy\scripts\sub\acp-commands-probe.ps1")
 )
 foreach ($orf in $oldRedundantFiles) {
     if (Test-Path -LiteralPath $orf) {
