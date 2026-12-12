@@ -141,6 +141,7 @@ function Invoke-GeminiAgentHttp {
         [int]$TimeoutSeconds = 60,
         [scriptblock]$HttpSender = $null
     )
+    $script:GeminiAgentHttpCalls = [int]$script:GeminiAgentHttpCalls + 1
     if ($null -ne $HttpSender) {
         $res = & $HttpSender $Method $Uri $ApiKey $BodyJson $TimeoutSeconds
     } else {
@@ -403,9 +404,14 @@ function Invoke-GeminiAgentTask {
         [int]$WorkerStartupWaitMs = 4000,
         [int]$PollIntervalMs = 5000,
         [int]$HttpTimeoutSec = 60,
-        [scriptblock]$HttpSender = $null
+        [scriptblock]$HttpSender = $null,
+        [string]$TaskId = ""
     )
 
+    # ApiRequests = 이 작업이 쓴 API 요청 수(추정) = interaction 생성 1 + 작업자 로그의 도구 호출(Executing function) 수.
+    #   에이전트는 도구를 부를 때마다 모델을 다시 부르므로 도구 호출 한 번이 모델 요청 한 번과 같다고 본다. 서버가 정확한 수를 주지 않아 추정이다.
+    # HttpCalls = 이 실행기가 보낸 HTTP 호출 수(환경 생성 · interaction 생성 · 상태 조회 · 취소 · 환경 삭제), ToolCalls = 도구 호출 수.
+    $script:GeminiAgentHttpCalls = 0
     $result = [ordered]@{
         Ok            = $false
         Status        = "error"
@@ -415,6 +421,9 @@ function Invoke-GeminiAgentTask {
         Error         = ""
         InteractionId = ""
         CancelReason  = ""
+        ApiRequests   = 0
+        ToolCalls     = 0
+        HttpCalls     = 0
     }
 
     $resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $DataDir.Trim() } else { Get-GeminiDataDir }
@@ -753,7 +762,12 @@ function Invoke-GeminiAgentTask {
         if ($interactionHttpReceived) {
             try {
                 $usedTokens = if ($null -ne $result.TotalTokens) { [int64]$result.TotalTokens } else { 0L }
-                [void](Add-GeminiApiUsage -Model $agentId -Tokens $usedTokens -DataDir $resolvedDataDir)
+                $toolCalls = 0
+                try { $toolCalls = @(Get-GeminiAgentWorkerLogSteps $stderrLog $secrets).Count } catch {}
+                $result.ToolCalls = $toolCalls
+                $result.ApiRequests = 1 + $toolCalls
+                $result.HttpCalls = [int]$script:GeminiAgentHttpCalls
+                [void](Add-GeminiApiUsage -Model $agentId -Tokens $usedTokens -DataDir $resolvedDataDir -ApiRequests $result.ApiRequests -TaskId $TaskId)
             } catch {}
         }
         Stop-GeminiAgentWorkerProcess $workerProc
@@ -766,6 +780,134 @@ function Invoke-GeminiAgentTask {
             Remove-Item -LiteralPath $workCwd -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+
+# ---- API 결과 자동 검증 ----
+# API 경로는 셸이 꺼져 있어 테스트 · 빌드를 못 돌린다. 작업이 끝난 뒤 지시문의 "[4. Verify and report]" · "[4. 검증" 절에서
+# 백틱으로 감싼 검증 명령을 보수적으로 뽑아(허용 목록 · 금지 문자) 작업 폴더에서 직접 돌리고, "[미검증 ...]" 표시를 결과로 바꾼다.
+$script:GeminiApiUnverifiedNote = "> [미검증: Gemini API 경로는 셸이 꺼져 있어 테스트 · 빌드를 실행하지 않았습니다. 검토할 때 테스트를 한 번 직접 실행하세요.]"
+$script:GeminiApiVerifyAllow = @(
+    '^npm\s+test(\s|$)', '^npm\s+run\s+(test|build)(\s|$)', '^npx\s+vitest\s+run(\s|$)', '^npx\s+tsc(\s|$)',
+    '^pytest(\s|$)', '^python\s+-m\s+pytest(\s|$)', '^dotnet\s+(test|build)(\s|$)', '^mvn\s+test(\s|$)',
+    '^gradle\s+test(\s|$)', '^\./gradlew\s+test(\s|$)', '^cargo\s+test(\s|$)', '^go\s+test(\s|$)',
+    '^powershell(\.exe)?\s+(-\w+\s+\S+\s+|-\w+\s+)*-File\s+\S+\.tests\.ps1(\s|$)'
+)
+
+function Test-GeminiApiVerifyCommandSafe([string]$Command) {
+    $c = ([string]$Command).Trim()
+    if (-not $c -or $c.Length -gt 300) { return $false }
+    # 명령 이어붙이기 · 리다이렉트 · 치환 · 환경변수 · 경로 벗어나기는 모두 거부한다.
+    if ($c -match '[;&|<>`$%^\r\n]' -or $c.Replace('./...', '').Contains('..')) { return $false }
+    foreach ($re in $script:GeminiApiVerifyAllow) { if ($c -match $re) { return $true } }
+    return $false
+}
+
+# 지시문에서 검증 명령을 최대 $Max 개 뽑는다. 절이 없거나 안전한 명령이 없으면 빈 배열.
+function Get-GeminiApiVerifyCommands([string]$Brief, [int]$Max = 2) {
+    if ([string]::IsNullOrWhiteSpace($Brief)) { return @() }
+    $lines = @($Brief -split "\r?\n")
+    $start = -1
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*[\[#*\s]*4\s*[\.\)]\s*(?i:verify|검증)') { $start = $i; break }
+    }
+    if ($start -lt 0) { return @() }
+    $sb = New-Object System.Text.StringBuilder
+    for ($j = $start; $j -lt $lines.Count; $j++) {
+        if ($j -gt $start -and ($lines[$j] -match '^\s*\[\s*\d+\s*\.' -or $lines[$j] -match '^#{1,6}\s')) { break }
+        [void]$sb.AppendLine($lines[$j])
+    }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($m in [regex]::Matches($sb.ToString(), '`([^`\r\n]+)`')) {
+        $cmd = $m.Groups[1].Value.Trim()
+        if (-not (Test-GeminiApiVerifyCommandSafe $cmd)) { continue }
+        if (@($out) -contains $cmd) { continue }
+        [void]$out.Add($cmd)
+        if ($out.Count -ge $Max) { break }
+    }
+    return @($out)
+}
+
+function Remove-GeminiApiAnsi([string]$Text) {
+    if (-not $Text) { return "" }
+    return ([regex]::Replace($Text, '\x1b\[[0-9;?]*[ -/]*[@-~]', ''))
+}
+
+# 실제 실행기: cmd.exe 로 한 줄을 돌리고 시간이 넘으면 프로세스 트리를 죽인다. 반환: @{ ExitCode; Output; TimedOut }
+function Invoke-GeminiApiVerifyProcess([string]$Command, [string]$Cwd, [int]$TimeoutSec = 300) {
+    $tmpOut = Join-Path ([System.IO.Path]::GetTempPath()) ("gemini-verify-" + [Guid]::NewGuid().ToString("N") + ".log")
+    $tmpErr = $tmpOut + ".err"
+    $proc = $null
+    try {
+        $proc = Start-Process -FilePath "cmd.exe" -ArgumentList @("/d", "/s", "/c", ('"' + $Command + '"')) -WorkingDirectory $Cwd -WindowStyle Hidden -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr -PassThru -ErrorAction Stop
+        $done = $proc.WaitForExit([Math]::Max(1, $TimeoutSec) * 1000)
+        if (-not $done) {
+            try { & taskkill.exe /PID $proc.Id /T /F 2>&1 | Out-Null } catch {}
+            try { $proc.WaitForExit(5000) | Out-Null } catch {}
+        }
+        $text = ""
+        foreach ($f in @($tmpOut, $tmpErr)) {
+            if (Test-Path -LiteralPath $f -PathType Leaf) {
+                try { $text += [System.IO.File]::ReadAllText($f, [System.Text.Encoding]::Default) + "`n" } catch {}
+            }
+        }
+        $code = if ($done) { [int]$proc.ExitCode } else { -1 }
+        return @{ ExitCode = $code; Output = $text; TimedOut = (-not $done) }
+    } catch {
+        return @{ ExitCode = -1; Output = [string]$_.Exception.Message; TimedOut = $false }
+    } finally {
+        if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
+        foreach ($f in @($tmpOut, $tmpErr)) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# 마지막 $Lines 줄(ANSI 제거).
+function Get-GeminiApiVerifyTail([string]$Text, [int]$Lines = 40) {
+    $clean = Remove-GeminiApiAnsi $Text
+    $arr = @(($clean -split "\r?\n") | ForEach-Object { $_.TrimEnd() })
+    while ($arr.Count -gt 0 -and -not $arr[-1]) { $arr = @($arr | Select-Object -First ($arr.Count - 1)) }
+    if ($arr.Count -gt $Lines) { $arr = @($arr | Select-Object -Last $Lines) }
+    return ($arr -join "`r`n")
+}
+
+# 검증 명령을 돌려 "[자동 검증]" 글을 만든다. 돌릴 명령이 없으면 Note 가 빈 글. $Runner 는 시험용(& $Runner $cmd $cwd $timeoutSec).
+function Invoke-GeminiApiAutoVerify([string]$Brief, [string]$Cwd, [scriptblock]$Runner = $null, [int]$TimeoutSec = 300) {
+    $res = [ordered]@{ Commands = @(); Results = @(); Note = ""; AllPassed = $false }
+    if ([string]::IsNullOrWhiteSpace($Cwd) -or -not (Test-Path -LiteralPath $Cwd -PathType Container)) { return $res }
+    $cmds = @(Get-GeminiApiVerifyCommands $Brief 2)
+    if ($cmds.Count -eq 0) { return $res }
+    $res.Commands = $cmds
+    $blocks = New-Object System.Collections.ArrayList
+    $allOk = $true
+    foreach ($cmd in $cmds) {
+        $r = $null
+        try {
+            $r = if ($null -ne $Runner) { & $Runner $cmd $Cwd $TimeoutSec } else { Invoke-GeminiApiVerifyProcess $cmd $Cwd $TimeoutSec }
+        } catch { $r = @{ ExitCode = -1; Output = [string]$_.Exception.Message; TimedOut = $false } }
+        $code = if ($null -ne $r -and $null -ne $r.ExitCode) { [int]$r.ExitCode } else { -1 }
+        $timedOut = ($null -ne $r -and $r.TimedOut -eq $true)
+        $ok = (-not $timedOut) -and ($code -eq 0)
+        if (-not $ok) { $allOk = $false }
+        $res.Results += @([ordered]@{ Command = $cmd; ExitCode = $code; TimedOut = $timedOut; Passed = $ok })
+        $line = if ($ok) { ('> [자동 검증] `{0}` → 통과' -f $cmd) }
+                elseif ($timedOut) { ('> [자동 검증] `{0}` → 실패(시간 초과 {1}초)' -f $cmd, $TimeoutSec) }
+                else { ('> [자동 검증] `{0}` → 실패(exit {1})' -f $cmd, $code) }
+        if (-not $ok) {
+            $tail = Get-GeminiApiVerifyTail ([string]$(if ($null -ne $r) { $r.Output } else { "" })) 40
+            if ($tail) { $line += "`r`n`r`n" + '```' + "`r`n" + $tail + "`r`n" + '```' }
+        }
+        [void]$blocks.Add($line)
+    }
+    $res.AllPassed = $allOk
+    $res.Note = ($blocks -join "`r`n`r`n")
+    return $res
+}
+
+# 응답 앞에 붙일 검증 글. 자동 검증으로 명령을 돌렸으면 그 결과를, 아니면 원래 "[미검증 ...]" 글을 쓴다.
+function Add-GeminiApiVerificationHeader([string]$ResponseText, [string]$Brief, [string]$Cwd, [scriptblock]$Runner = $null, [int]$TimeoutSec = 300) {
+    $v = Invoke-GeminiApiAutoVerify $Brief $Cwd $Runner $TimeoutSec
+    $note = if ($v.Note) { [string]$v.Note } else { $script:GeminiApiUnverifiedNote }
+    return @{ Text = ($note + "`r`n`r`n" + $ResponseText); Verified = [bool]$v.Note; Verify = $v }
 }
 
 # ---- Gemini API 모델별 순서 슬롯 ----

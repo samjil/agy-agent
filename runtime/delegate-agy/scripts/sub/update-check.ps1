@@ -5,6 +5,7 @@
 param(
     [switch]$Fetch,
     [switch]$RunUpdate,
+    [switch]$Force,
     [string]$InstallRoot = ""
 )
 
@@ -154,10 +155,13 @@ function Test-SamjilUpdateFetchDue {
 function Invoke-SamjilUpdateFetch {
     param(
         [string]$InstallRoot = "",
-        [scriptblock]$Fetcher = $null
+        [scriptblock]$Fetcher = $null,
+        [switch]$Force
     )
     try {
-        if (-not (Test-SamjilUpdateFetchDue -InstallRoot $InstallRoot)) { return }
+        # -Force: 뷰어의 "지금 확인" 처럼 1시간 간격을 무시한다. 확인을 꺼 둔 경우는 그대로 건너뛴다.
+        if (Test-SamjilUpdateCheckDisabled -InstallRoot $InstallRoot) { return }
+        if (-not $Force -and -not (Test-SamjilUpdateFetchDue -InstallRoot $InstallRoot)) { return }
 
         $parsed = $null
         try {
@@ -584,7 +588,7 @@ function Start-SamjilUpdate {
 
 if ($MyInvocation.InvocationName -ne ".") {
     if ($Fetch) {
-        Invoke-SamjilUpdateFetch -InstallRoot $InstallRoot
+        Invoke-SamjilUpdateFetch -InstallRoot $InstallRoot -Force:$Force
     } elseif ($RunUpdate) {
         Invoke-SamjilUpdateRun -InstallRoot $InstallRoot
     }
