@@ -25,6 +25,9 @@ $env:AGY_CLI_DISABLE_AUTO_UPDATE = "true"
 
 function Format-AgyCmdArg([string]$Arg) {
     if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+    # Win32 CreateProcessW 의 lpCommandLine 은 NUL 종료 문자열이므로 인자 안에 U+0000 이 있으면 뒤 인자(--model · --dangerously-skip-permissions 등)가 통째로 잘린다.
+    if ($Arg.IndexOf([char]0) -ge 0) { $Arg = $Arg.Replace([string][char]0, '') }
+    if ($Arg.Length -eq 0) { return '""' }
     if ($Arg -notmatch '[\s"]') { return $Arg }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.Append('"')

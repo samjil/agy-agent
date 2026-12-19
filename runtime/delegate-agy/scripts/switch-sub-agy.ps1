@@ -7,6 +7,10 @@
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1 -RefreshOnly
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -Slot sub1 -Logout   # agy 로그아웃만
+#   powershell.exe -NoProfile -ExecutionPolicy Bypass -File switch-sub-agy.ps1 -ForgetPassword      # 저장한 부계정 Windows 비밀번호 지우기(-Slot 으로 하나만)
+#
+# 부계정 Windows 비밀번호는 처음 한 번만 묻는다. runas /savecred 가 받아 Windows 자격 증명 관리자에 저장하며,
+# 이 스크립트는 비밀번호를 읽거나 남기지 않는다.
 
 param(
     [string]$Slot = "",
@@ -15,6 +19,7 @@ param(
     [string]$ComputerName = $env:COMPUTERNAME,
     [switch]$RefreshOnly,
     [switch]$Logout,
+    [switch]$ForgetPassword,
     [scriptblock]$InteractiveRunner = $null,
     [scriptblock]$ConfirmPrompt = $null
 )
@@ -29,6 +34,8 @@ function New-SubLoginCommandContent {
         [Parameter(Mandatory = $true)][string]$TargetAccount,
         [string]$AgyBinDir = "",
         [string]$StatusDir = "",
+        [string]$UrlHelperPath = "",
+        [string]$UrlFile = "",
         [switch]$Logout
     )
     $lines = New-Object System.Collections.ArrayList
@@ -44,6 +51,11 @@ function New-SubLoginCommandContent {
     } else {
         [void]$lines.Add("echo [samjil] Starting agy login session for $SlotId ($TargetAccount)...")
         [void]$lines.Add("echo [samjil] Please sign in with a DIFFERENT Google account in this session.")
+        # 같은 콘솔에서 화면의 로그인 주소를 읽어 본계정 창에 넘긴다(입출력은 끊어 agy 화면을 건드리지 않는다).
+        if (-not [string]::IsNullOrWhiteSpace($UrlHelperPath) -and -not [string]::IsNullOrWhiteSpace($UrlFile)) {
+            $statusArg = if ([string]::IsNullOrWhiteSpace($StatusDir)) { "" } else { ' -StatusFile "{0}"' -f (Join-Path $StatusDir.Trim() "auth-status.json") }
+            [void]$lines.Add(('start "" /b powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -OutFile "{1}"{2} <nul >nul 2>&1' -f $UrlHelperPath.Trim(), $UrlFile.Trim(), $statusArg))
+        }
         [void]$lines.Add("call agy")
     }
     [void]$lines.Add('set "AGY_EC=%ERRORLEVEL%"')
@@ -73,7 +85,231 @@ function Get-SubRunasArguments {
     } else {
         "cmd.exe /c $LoginCmdPath"
     }
-    return @("/profile", "/user:$TargetAccount", $cmdSpec)
+    return @("/profile", "/savecred", "/user:$TargetAccount", $cmdSpec)
+}
+
+function Invoke-SubCmdKey {
+    <# cmdkey.exe 출력 줄을 돌려준다. #>
+    param([string[]]$Arguments)
+    $ErrorActionPreference = "Continue"
+    return @(& (Join-Path $env:SystemRoot "System32\cmdkey.exe") @Arguments 2>$null)
+}
+
+function Get-SubSavedPasswordTarget {
+    <# runas /savecred 가 저장한 항목 이름(Domain:interactive=PC\계정). 없으면 빈 문자열. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetAccount,
+        [scriptblock]$CmdKey = { param($a) Invoke-SubCmdKey $a }
+    )
+    $pattern = '(?i)(?:^|\s)(\S*interactive=' + [regex]::Escape($TargetAccount) + ')\s*$'
+    foreach ($line in @(& $CmdKey @("/list"))) {
+        if ([string]$line -match $pattern) { return $Matches[1] }
+    }
+    return ""
+}
+
+function Remove-SubSavedPassword {
+    <# 저장한 비밀번호를 지운다. 저장된 것이 있어서 지웠으면 $true. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetAccount,
+        [scriptblock]$CmdKey = { param($a) Invoke-SubCmdKey $a }
+    )
+    $target = Get-SubSavedPasswordTarget -TargetAccount $TargetAccount -CmdKey $CmdKey
+    if (-not $target) { return $false }
+    [void](& $CmdKey @("/delete:$target"))
+    if (Get-SubSavedPasswordTarget -TargetAccount $TargetAccount -CmdKey $CmdKey) {
+        throw "저장한 비밀번호를 지우지 못했습니다 ($TargetAccount). Windows 자격 증명 관리자에서 직접 지워 주세요."
+    }
+    return $true
+}
+
+function Start-SubRunas {
+    <# runas.exe 를 이 콘솔에 바로 붙여 실행하고 종료 코드를 준다. & 로 부르면 출력이 붙잡혀 비밀번호 안내가 보이지 않는다. #>
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:SystemRoot "System32\runas.exe"
+    $psi.Arguments = (@($Arguments | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join " ")
+    $psi.WorkingDirectory = $env:SystemRoot
+    $psi.UseShellExecute = $false
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $proc.WaitForExit()
+        return $proc.ExitCode
+    } finally { $proc.Dispose() }
+}
+
+function Invoke-SubRunas {
+    <# 저장한 비밀번호로 열고, 없으면 한 번 묻는다. 저장한 비밀번호로 실패하면(비밀번호 변경 등) 지우고 한 번 더 묻는다. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetAccount,
+        [Parameter(Mandatory = $true)][string]$LoginCmdPath,
+        [scriptblock]$Runner = { param($a) Start-SubRunas -Arguments $a },
+        [scriptblock]$CmdKey = { param($a) Invoke-SubCmdKey $a }
+    )
+    $runasArgs = @(Get-SubRunasArguments -TargetAccount $TargetAccount -LoginCmdPath $LoginCmdPath)
+    $askText = "[i] 아래에 부계정({0}) Windows 비밀번호를 입력하세요. 입력 중에는 보이지 않고, 이 PC에 저장되어 다음부터는 묻지 않습니다." -f $TargetAccount
+    $hadSaved = [bool](Get-SubSavedPasswordTarget -TargetAccount $TargetAccount -CmdKey $CmdKey)
+    if ($hadSaved) {
+        Write-Host ("[i] 저장된 비밀번호로 부계정({0}) 창을 엽니다." -f $TargetAccount) -ForegroundColor Cyan
+    } else {
+        Write-Host $askText -ForegroundColor Yellow
+    }
+    $code = [int](& $Runner $runasArgs)
+    if ($code -ne 0 -and $hadSaved) {
+        [void](Remove-SubSavedPassword -TargetAccount $TargetAccount -CmdKey $CmdKey)
+        Write-Host "[!] 저장된 비밀번호로 열지 못해 지웠습니다. 비밀번호를 다시 입력해 주세요." -ForegroundColor Yellow
+        Write-Host $askText -ForegroundColor Yellow
+        $code = [int](& $Runner $runasArgs)
+    }
+    if ($code -ne 0) {
+        # 잘못 입력한 비밀번호가 저장된 채 남지 않게 한다
+        [void](Remove-SubSavedPassword -TargetAccount $TargetAccount -CmdKey $CmdKey)
+        throw "부계정 로그인 실행이 종료 코드 $code 로 끝났습니다 ($TargetAccount)."
+    }
+}
+
+function Test-SubLoginUrl {
+    <# 부계정이 쓴 파일을 그대로 믿지 않는다: Google OAuth 동의 화면 주소 모양일 때만 연다. #>
+    param([string]$Url)
+    if ([string]::IsNullOrEmpty($Url) -or $Url.Length -gt 4096) { return $false }
+    return [bool]($Url -cmatch '\Ahttps://accounts\.google\.com/o/oauth2/[A-Za-z0-9/_-]+\?[A-Za-z0-9%&=._~+:/-]+\z')
+}
+
+function Get-SubLoginUrlParam {
+    <# 주소의 쿼리 값 하나를 풀어서 돌려준다. 없으면 빈 문자열. #>
+    param([string]$Url, [string]$Name)
+    $q = $Url.Substring($Url.IndexOf('?') + 1)
+    foreach ($pair in $q.Split('&')) {
+        $kv = $pair.Split('=', 2)
+        if ($kv.Count -eq 2 -and $kv[0] -ceq $Name) { return [uri]::UnescapeDataString($kv[1].Replace('+', ' ')) }
+    }
+    return ""
+}
+
+function Test-SubLoginUrlTrusted {
+    <# 부계정이 넘긴 주소는 믿지 않는다: Agy 공식 콜백으로 돌아오는 동의 화면이고, 앱 ID(client_id)가 처음 본 값과 같을 때만 연다.
+       처음 본 앱 ID 는 부계정이 고칠 수 없는 본계정 설정 폴더($PinFile)에 기억한다. Agy 가 앱 ID 를 바꾸면 이 파일을 지우면 된다. #>
+    param([string]$Url, [string]$PinFile)
+    if (-not (Test-SubLoginUrl $Url)) { return $false }
+    # 같은 이름이 두 번 나오면 어느 값이 쓰일지 장담할 수 없으므로 열지 않는다
+    $names = @($Url.Substring($Url.IndexOf('?') + 1).Split('&') | ForEach-Object { $_.Split('=', 2)[0] })
+    if (@($names | Select-Object -Unique).Count -ne $names.Count) { return $false }
+    if ((Get-SubLoginUrlParam $Url "redirect_uri") -cne "https://antigravity.google/oauth-callback") { return $false }
+    if ((Get-SubLoginUrlParam $Url "response_type") -cne "code") { return $false }
+    $clientId = Get-SubLoginUrlParam $Url "client_id"
+    if ($clientId -cnotmatch '\A[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com\z') { return $false }
+    if (-not $PinFile) { return $false }
+    if (Test-Path -LiteralPath $PinFile -PathType Leaf) {
+        $known = @([System.IO.File]::ReadAllLines($PinFile) | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        return ($known -ccontains $clientId)
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path (Split-Path $PinFile -Parent) | Out-Null
+        [System.IO.File]::WriteAllText($PinFile, $clientId + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+    return $true
+}
+
+function Write-SubSharedFile {
+    <# 부계정도 고칠 수 있는 폴더에 쓸 때: 있던 것(링크 포함)을 지우고 새로 만들기로만 쓴다. 그 사이 누가 다시 만들면 실패한다. #>
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][byte[]]$Bytes)
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try { $fs.Write($Bytes, 0, $Bytes.Length) } finally { $fs.Dispose() }
+}
+
+function Receive-SubLoginUrl {
+    <# 도우미가 남긴 주소 파일을 한 번 읽고 지운다. 올바른 주소가 아니면 빈 문자열. #>
+    param([Parameter(Mandatory = $true)][string]$UrlFile)
+    if (-not (Test-Path -LiteralPath $UrlFile -PathType Leaf)) { return "" }
+    $url = ""
+    try { $url = ([System.IO.File]::ReadAllText($UrlFile, [System.Text.Encoding]::UTF8)).Trim() } catch { return "" }
+    Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue
+    if (Test-SubLoginUrl $url) { return $url }
+    return ""
+}
+
+function Test-SubLoginRecorded {
+    <# $SinceUtc 뒤에 로그인됨으로 기록된 auth-status.json 이 있는지 본다. #>
+    param([string]$StatusFile, [datetime]$SinceUtc)
+    try {
+        if (-not $StatusFile -or [System.IO.File]::GetLastWriteTimeUtc($StatusFile) -le $SinceUtc) { return $false }
+        return ((([System.IO.File]::ReadAllText($StatusFile, [System.Text.Encoding]::UTF8)) | ConvertFrom-Json).signed_in -eq $true)
+    } catch { return $false }
+}
+
+function Wait-SubLoginFinished {
+    <# Enter 를 기다리는 동안 로그인 주소가 들어오면 본계정 기본 브라우저로 한 번 열고, 로그인이 확인되면 스스로 끝낸다.
+       스스로 끝냈으면 $true, Enter 로 끝났으면 $false. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$PromptText,
+        [string]$UrlFile = "",
+        [string]$StatusFile = "",
+        [string]$PinFile = ""
+    )
+    if (-not $UrlFile -or [Console]::IsInputRedirected) {
+        [void](Read-Host $PromptText)
+        return $false
+    }
+    Write-Host $PromptText
+    $opened = $false
+    $warned = $false
+    while ($true) {
+        while ([Console]::KeyAvailable) {
+            if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { return $false }
+        }
+        if (-not $opened) {
+            $url = Receive-SubLoginUrl -UrlFile $UrlFile
+            if ($url -and -not (Test-SubLoginUrlTrusted -Url $url -PinFile $PinFile)) {
+                $opened = $true
+                $openedUtc = [datetime]::UtcNow
+                Write-Host "[!] 넘겨받은 주소가 Agy 로그인 주소와 달라 열지 않았습니다. 새 창의 주소를 확인하고 직접 여세요." -ForegroundColor Yellow
+            } elseif ($url) {
+                $opened = $true
+                $openedUtc = [datetime]::UtcNow
+                try {
+                    Start-Process -FilePath $url
+                    Write-Host "[+] 로그인 주소를 브라우저로 열었습니다. 로그인한 뒤 나오는 인증 코드를 새 창에 붙여 넣으세요." -ForegroundColor Green
+                } catch {
+                    Write-Host "[!] 브라우저를 열지 못했습니다. 새 창의 주소를 직접 복사해 여세요." -ForegroundColor Yellow
+                }
+            } elseif (-not $warned -and (Test-Path -LiteralPath "$UrlFile.err" -PathType Leaf)) {
+                $warned = $true
+                Write-Host "[!] 로그인 주소를 넘겨받지 못했습니다. 새 창의 주소를 직접 복사해 여세요. (이유: $UrlFile.err)" -ForegroundColor Yellow
+            }
+        } elseif (Test-SubLoginRecorded -StatusFile $StatusFile -SinceUtc $openedUtc) {
+            Write-Host "[+] 로그인을 확인했습니다. Agy 가 떠 있는 새 창은 닫아도 됩니다." -ForegroundColor Green
+            return $true
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+function Clear-SubAuthRequired {
+    <# 로그인 필요 표시(auth_required)를 세운 측정보다 뒤에 로그인됨이 기록됐으면 표시를 지운다.
+       꺼 둔 슬롯은 이 표시가 있으면 한도를 재지 않아, 지우지 않으면 켤 때까지 로그아웃으로 보인다.
+       실제로 인증이 안 되면 다음 한도 측정이 다시 세운다. 지웠으면 $true. #>
+    param([Parameter(Mandatory = $true)][hashtable]$Layout)
+    $quota = Read-BridgeJson $Layout.QuotaFile
+    $since = [datetime]::MinValue
+    if ($null -ne $quota) {
+        $measured = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $quota "measured_at" ""))
+        if ($null -ne $measured) { $since = $measured }
+    }
+    if (-not (Test-SubLoginRecorded -StatusFile (Join-Path $Layout.StatusDir "auth-status.json") -SinceUtc $since)) { return $false }
+    $cleared = $false
+    foreach ($file in @($Layout.StateFile, $Layout.QuotaFile)) {
+        $data = Read-BridgeJson $file
+        if ($null -eq $data -or -not [bool](Get-AgySubObjProp $data "auth_required" $false)) { continue }
+        $ht = ConvertTo-BridgeHashtable $data
+        $ht["auth_required"] = $false
+        # 다른 프로그램이 파일을 잠깐 잡고 있으면 쓰기가 실패할 수 있어 몇 번 다시 시도한다
+        for ($n = 0; $n -lt 5; $n++) {
+            if (Write-BridgeJsonAtomic $file $ht) { $cleared = $true; break }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    return $cleared
 }
 
 function Select-SubSwitchSlot {
@@ -134,6 +370,8 @@ function Invoke-SubAccountSwitch {
         [string]$ComputerName = $env:COMPUTERNAME,
         [switch]$RefreshOnly,
         [switch]$Logout,
+        [switch]$ForgetPassword,
+        [scriptblock]$CmdKey = { param($a) Invoke-SubCmdKey $a },
         [scriptblock]$InteractiveRunner = $null,
         [scriptblock]$ConfirmPrompt = $null
     )
@@ -150,12 +388,27 @@ function Invoke-SubAccountSwitch {
         throw "sub_accounts 가 활성화되어 있지 않습니다 ($cfgDir\models.local.json)."
     }
 
+    if ($ForgetPassword) {
+        $targets = @($cfg.SubAccounts.Slots | Where-Object { -not $Slot -or $_.Id -eq $Slot })
+        if ($targets.Count -eq 0) { throw "알 수 없는 슬롯 ID 입니다: [$Slot]" }
+        foreach ($s in $targets) {
+            $account = "{0}\{1}" -f $ComputerName, $s.WindowsUser
+            if (Remove-SubSavedPassword -TargetAccount $account -CmdKey $CmdKey) {
+                Write-Host ("[+] 부계정 [{0}] ({1}) 의 저장된 비밀번호를 지웠습니다. 다음 로그인 때 다시 묻습니다." -f $s.Id, $account) -ForegroundColor Green
+            } else {
+                Write-Host ("[i] 부계정 [{0}] ({1}) 에는 저장된 비밀번호가 없습니다." -f $s.Id, $account) -ForegroundColor Gray
+            }
+        }
+        return
+    }
+
     $bridgeRoot = if ($BridgeDir) { $BridgeDir } else { Get-AgySubBridgeRoot $cfg.SubAccounts }
     $slotObj = Select-SubSwitchSlot -SubCfg $cfg.SubAccounts -BridgeRoot $bridgeRoot -ExplicitSlot $Slot
     $layout = Get-AgySubSlotLayout -BridgeRoot $bridgeRoot -SlotId $slotObj.Id
     [void](Initialize-AgySubSlotDirectories $layout)
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $autoFinished = $false
 
     if (-not $RefreshOnly) {
         if ($Logout) {
@@ -173,30 +426,43 @@ function Invoke-SubAccountSwitch {
                 if ($agyFound -and $agyFound.Source) { $agyBin = Split-Path $agyFound.Source -Parent }
             }
             $loginCmdPath = Join-Path $layout.StatusDir "login.cmd"
-            $loginCmdText = New-SubLoginCommandContent -SlotId $slotObj.Id -TargetAccount $targetAccount -AgyBinDir $agyBin -StatusDir $layout.StatusDir -Logout:$Logout
-            [System.IO.File]::WriteAllText($loginCmdPath, $loginCmdText, $utf8NoBom)
-            try {
-                $runasArgs = @(Get-SubRunasArguments -TargetAccount $targetAccount -LoginCmdPath $loginCmdPath)
-                Write-Host ("[i] 아래에 부계정({0}) 비밀번호를 입력하세요 (입력 중 화면에 표시되지 않습니다)." -f $targetAccount) -ForegroundColor Yellow
-                & runas.exe @runasArgs
-                if ($LASTEXITCODE -ne 0) {
-                    throw "부계정 로그인 실행이 종료 코드 $LASTEXITCODE 로 끝났습니다 ($targetAccount)."
+            # 부계정은 본계정 프로필의 스크립트를 못 읽으므로 도우미를 공유 status 폴더에 잠시 복사한다.
+            $urlHelperPath = ""
+            $urlFile = ""
+            if (-not $Logout) {
+                try {
+                    $urlHelperPath = Join-Path $layout.StatusDir "login-url-helper.ps1"
+                    $urlFile = Join-Path $layout.StatusDir "login-url.txt"
+                    foreach ($f in @($urlFile, "$urlFile.tmp", "$urlFile.err")) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+                    Write-SubSharedFile -Path $urlHelperPath -Bytes ([System.IO.File]::ReadAllBytes((Join-Path $PSScriptRoot "sub\login-url-helper.ps1")))
+                } catch {
+                    $urlHelperPath = ""
+                    $urlFile = ""
                 }
+            }
+            $loginCmdText = New-SubLoginCommandContent -SlotId $slotObj.Id -TargetAccount $targetAccount -AgyBinDir $agyBin -StatusDir $layout.StatusDir -UrlHelperPath $urlHelperPath -UrlFile $urlFile -Logout:$Logout
+            Write-SubSharedFile -Path $loginCmdPath -Bytes ($utf8NoBom.GetBytes($loginCmdText))
+            try {
+                Invoke-SubRunas -TargetAccount $targetAccount -LoginCmdPath $loginCmdPath
                 # runas.exe 는 새 콘솔 창을 띄우고 즉시 반환되므로, 실제 로그인 완료 후 Enter 를 기다린다
                 if ($null -ne $ConfirmPrompt) {
                     & $ConfirmPrompt $slotObj.WindowsUser $ComputerName
                 } else {
-                    $promptText = if ($Logout) { "새 창($targetAccount)에서 로그아웃이 끝난 뒤 Enter 를 누르세요 (취소: Ctrl+C)" } else { "새 창($targetAccount)에서 Google 계정 로그인을 마친 뒤 Enter 를 누르세요 (취소: Ctrl+C)" }
-                    [void](Read-Host $promptText)
+                    $promptText = if ($Logout) { "새 창($targetAccount)에서 로그아웃이 끝난 뒤 Enter 를 누르세요 (취소: Ctrl+C)" } else { "새 창($targetAccount)에서 Google 계정으로 로그인하세요. 로그인이 확인되면 이 창은 저절로 닫힙니다. (바로 끝내기: Enter, 취소: Ctrl+C)" }
+                    $autoFinished = [bool](Wait-SubLoginFinished -PromptText $promptText -UrlFile $urlFile -StatusFile (Join-Path $layout.StatusDir "auth-status.json") -PinFile (Join-Path $cfgDir "sub-login-client-id.txt"))
                 }
             } finally {
-                Remove-Item -LiteralPath $loginCmdPath -Force -ErrorAction SilentlyContinue
+                # 스스로 끝낸 때는 새 창이 아직 login.cmd 를 실행 중이라 남겨 둔다(다음에 덮어쓴다)
+                foreach ($f in @($(if (-not $autoFinished) { $loginCmdPath }), $urlHelperPath, $urlFile)) {
+                    if ($f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+                }
             }
         }
     }
 
     # 쿨다운을 먼저 초기화해 sub-state.json 의 updated_at 보다 refresh/quota-refresh 신호 시각이 항상 최신이 되게 한다.
     [void](Clear-AgySubSlotCooldown -BridgeRoot $bridgeRoot -SlotId $slotObj.Id)
+    if (-not $Logout) { [void](Clear-SubAuthRequired -Layout $layout) }
     New-Item -ItemType Directory -Force -Path (Split-Path $layout.RefreshSignal -Parent) | Out-Null
     $signalStamp = ([datetime]::UtcNow.ToString("o") + "`r`n")
     [System.IO.File]::WriteAllText($layout.RefreshSignal, $signalStamp, $utf8NoBom)
@@ -213,6 +479,7 @@ function Invoke-SubAccountSwitch {
     }
 
     Write-Host ("[+] 부계정 [{0}] ({1}) 갱신 완료: refresh.signal / quota-refresh.signal 기록 및 쿨다운 초기화" -f $slotObj.Id, $slotObj.WindowsUser) -ForegroundColor Green
+    if ($autoFinished) { Start-Sleep -Seconds 3 }   # 창이 닫히기 전에 결과를 읽을 시간
     return [pscustomobject]@{
         SlotId             = $slotObj.Id
         WindowsUser        = $slotObj.WindowsUser
@@ -230,7 +497,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 
 # 뷰어가 띄운 창은 끝나면 닫히므로, 오류가 나면 메시지를 읽을 수 있게 Enter 를 기다린다.
 try {
-    [void](Invoke-SubAccountSwitch -Slot $Slot -ModelsConfigDir $ModelsConfigDir -BridgeDir $BridgeDir -ComputerName $ComputerName -RefreshOnly:$RefreshOnly -Logout:$Logout -InteractiveRunner $InteractiveRunner -ConfirmPrompt $ConfirmPrompt)
+    [void](Invoke-SubAccountSwitch -Slot $Slot -ModelsConfigDir $ModelsConfigDir -BridgeDir $BridgeDir -ComputerName $ComputerName -RefreshOnly:$RefreshOnly -Logout:$Logout -ForgetPassword:$ForgetPassword -InteractiveRunner $InteractiveRunner -ConfirmPrompt $ConfirmPrompt)
 } catch {
     Write-Host ("[!] " + $_.Exception.Message) -ForegroundColor Red
     [void](Read-Host "Enter 를 누르면 창을 닫습니다")

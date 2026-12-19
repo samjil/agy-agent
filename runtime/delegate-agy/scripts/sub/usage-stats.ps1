@@ -1747,7 +1747,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
             for ($i = 0; $i -lt $allIds.Count; $i += 500) {
                 $chunk = @($allIds[$i..([math]::Min($i + 499, $allIds.Count - 1))])
                 $marks = (@($chunk | ForEach-Object { '?' }) -join ',')
-                foreach ($t in $db.Query("SELECT task_id, model, status, elapsed_sec, tried_models, input_tokens, output_tokens, total_tokens, timestamp, context_tokens, context_size, account, fallback_from FROM tasks WHERE task_id IN ($marks)", [object[]]$chunk)) {
+                foreach ($t in $db.Query("SELECT task_id, model, status, elapsed_sec, tried_models, question, input_tokens, output_tokens, total_tokens, timestamp, context_tokens, context_size, account, fallback_from FROM tasks WHERE task_id IN ($marks)", [object[]]$chunk)) {
                     $taskInfo[[string]$t['task_id']] = $t
                 }
             }
@@ -1929,7 +1929,7 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
         $rowTaskIds = @(([string]$r['task_ids'] -split ',') | Where-Object { $_ })
         $combo = if ([string]$r['mode'] -eq 'delegate') {
             $left = if ($isAgyCaller) { $(if ($srcLabel) { $srcLabel } else { 'Antigravity' }) } elseif ($claudeLabel) { $claudeLabel } else { '?' }
-            if ($agentLabel) { $left = "{0} › 서브 {1}" -f $left, $agentLabel }
+            if ($agentLabel) { $left = "{0} › {1}" -f $left, $agentLabel }
             $comboRight = if ($agyShort) {
                 $agyShort
             } else {
@@ -1938,7 +1938,45 @@ function Get-AgyUsageStatsJson([string]$DbPath, [int]$Days = 7, [bool]$Collectin
                 $tFail = if ($null -eq $r['task_fail'] -or $r['task_fail'] -is [System.DBNull]) { [long]0 } else { [long]$r['task_fail'] }
                 $tCancel = if ($null -eq $r['task_cancel'] -or $r['task_cancel'] -is [System.DBNull]) { [long]0 } else { [long]$r['task_cancel'] }
                 if ($nTasks -ge 1 -and $tOk -eq 0 -and ($tFail + $tCancel) -eq $nTasks) {
-                    if ($tFail -eq 0) { '(취소)' } elseif ($tCancel -eq 0) { '(실패)' } else { '(실패 · 취소)' }
+                    $statusTag = if ($tFail -eq 0) { '(취소)' } elseif ($tCancel -eq 0) { '(실패)' } else { '(실패 · 취소)' }
+                    $failModels = New-Object System.Collections.ArrayList
+                    $seenFailModels = New-Object System.Collections.ArrayList
+                    foreach ($tid in $rowTaskIds) {
+                        $ti = $taskInfo[$tid]
+                        if (-not $ti) { continue }
+                        $m = ([string]$ti['model']).Trim()
+                        $isQuestionModel = $false
+                        if (-not $m -and $ti['tried_models']) {
+                            $chain = @(([string]$ti['tried_models']) -split '->' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+                            if ($chain.Count -gt 0) {
+                                $m = $chain[$chain.Count - 1]
+                            }
+                        }
+                        if (-not $m -and $ti['question']) {
+                            foreach ($line in ([string]$ti['question'] -split '\r?\n')) {
+                                if ($line -match '^\s*@model:\s*(\S+)') {
+                                    $m = $Matches[1]
+                                    $isQuestionModel = $true
+                                    break
+                                }
+                            }
+                        }
+                        if ($m -and ($seenFailModels -cnotcontains $m)) {
+                            [void]$seenFailModels.Add($m)
+                            [void]$failModels.Add(@{ value = $m; isQuestion = $isQuestionModel })
+                        }
+                    }
+                    $failShortParts = @(
+                        foreach ($fm in $failModels) {
+                            if (-not $fm.isQuestion -or $fm.value -match '^gemini-') {
+                                ConvertTo-AgyUsageAgyShort $fm.value
+                            } else {
+                                $fm.value
+                            }
+                        }
+                    ) | Where-Object { $_ }
+                    $failShort = $failShortParts -join ', '
+                    if ($failShort) { "{0} {1}" -f $failShort, $statusTag } else { $statusTag }
                 } else {
                     '?'
                 }

@@ -110,6 +110,7 @@ $targets = @(
     "sub\agy-sub-bridge.ps1",
     "sub\sub-supervisor.ps1",
     "sub\agy-account-power.ps1",
+    "sub\agy-delegation-state.ps1",
     "setup-sub-accounts.ps1",
     "switch-sub-agy.ps1",
     "sub\log-qa.ps1"

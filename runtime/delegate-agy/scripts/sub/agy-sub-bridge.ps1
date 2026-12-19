@@ -343,6 +343,9 @@ function Test-AgySubAccountCandidate($SubCfg, [string]$FirstModel, [string]$Slas
 function Get-AgyModelFamilyList([string]$Model) {
     $m = ([string]$Model).Trim()
     if (-not $m) { return @() }
+    if ($m -match '^(?i)gemini-helium(?:-tiered)?-(\w+)$') {
+        return @('helium')
+    }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-(\w+)$') {
         return @($Matches[1].ToLowerInvariant())
     }
@@ -416,6 +419,20 @@ function Select-AgySubFamilyModel([string]$WantModel, [string[]]$SlotModels) {
 function Get-AgySubSlotAvailableModels([hashtable]$Layout) {
     if ($null -eq $Layout -or [string]::IsNullOrWhiteSpace([string]$Layout["StatusDir"])) {
         return @()
+    }
+    $statePath = [string](Get-AgySubObjProp $Layout "StateFile" "")
+    if (-not $statePath) { $statePath = Join-Path ([string]$Layout["StatusDir"]) "sub-state.json" }
+    $stObj = Read-BridgeJson $statePath
+    if ($null -ne $stObj) {
+        $stModelsRaw = Get-AgySubObjProp $stObj "models" $null
+        if ($null -ne $stModelsRaw) {
+            $stList = New-Object System.Collections.Generic.List[string]
+            foreach ($m in @($stModelsRaw)) {
+                $ms = ([string]$m).Trim()
+                if ($ms) { [void]$stList.Add($ms) }
+            }
+            if ($stList.Count -gt 0) { return @($stList.ToArray()) }
+        }
     }
     $path = Join-Path ([string]$Layout["StatusDir"]) "agy-models-available.json"
     $obj = Read-BridgeJson $path
@@ -582,7 +599,7 @@ function Get-AgySubSlotSkipInfo($SlotObj, [string]$BridgeRoot, [datetime]$NowUtc
     return $null
 }
 
-function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantModel, [string[]]$Cwds = @(), [string]$SlashCmd = "", $ExistingSession = $null, [bool]$Upgrade = $false, [string]$TaskId = "", [datetime]$NowUtc = [datetime]::UtcNow, $PrimaryQuota = $null) {
+function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantModel, [string[]]$Cwds = @(), [string]$SlashCmd = "", $ExistingSession = $null, [bool]$Upgrade = $false, [string]$TaskId = "", [datetime]$NowUtc = [datetime]::UtcNow, $PrimaryQuota = $null, [string[]]$ExcludeSlotIds = @()) {
     $cand = Test-AgySubAccountCandidate $SubCfg $WantModel $SlashCmd $Cwds $ExistingSession $Upgrade
     if (-not $cand.Eligible) {
         $reasonText = switch ([string]$cand.Reason) {
@@ -600,6 +617,12 @@ function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantM
         return @{ Ok = $false; Reason = ("계열을 알 수 없는 모델: {0}" -f $WantModel); Slots = @(); SlotReasons = [ordered]@{} }
     }
 
+    $excludeSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ex in @($ExcludeSlotIds)) {
+        $exs = ([string]$ex).Trim()
+        if ($exs) { [void]$excludeSet.Add($exs) }
+    }
+
     $root = if ([string]::IsNullOrWhiteSpace($BridgeRoot)) { Get-AgySubBridgeRoot $SubCfg } else { $BridgeRoot.Trim() }
     $nowU = $NowUtc.ToUniversalTime()
     $orderedSlots = @(Select-AgySubSlotOrder $SubCfg $root $Cwds $TaskId $ExistingSession $nowU 60 $PrimaryQuota)
@@ -608,7 +631,7 @@ function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantM
     $chosenIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($so in $orderedSlots) {
         $sid = ([string]$so.Id).Trim()
-        if (-not $sid) { continue }
+        if (-not $sid -or $excludeSet.Contains($sid)) { continue }
         $lay = Get-AgySubSlotLayout $root $sid
         $avail = @(Get-AgySubSlotAvailableModels $lay)
         $picked = Select-AgySubFamilyModel $WantModel $avail
@@ -623,7 +646,7 @@ function Resolve-AgySubFallbackPlan($SubCfg, [string]$BridgeRoot, [string]$WantM
     $planSlotReasons = [ordered]@{}
     foreach ($s in $slots) {
         $sid = ([string](Get-AgySubObjProp $s "Id" "")).Trim()
-        if (-not $sid -or $chosenIds.Contains($sid)) { continue }
+        if (-not $sid -or $chosenIds.Contains($sid) -or $excludeSet.Contains($sid)) { continue }
         $skip = Get-AgySubSlotSkipInfo $s $root $nowU 60 $PrimaryQuota
         if ($null -ne $skip) {
             [void]$reasonParts.Add($skip.ReasonText)
@@ -729,6 +752,220 @@ function Get-AgySubSlotLastDispatchedTicks([hashtable]$Layout) {
     $dt = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $state "last_dispatched_at" ""))
     if ($null -eq $dt) { return [long]0 }
     return [long]$dt.Ticks
+}
+
+function Get-AgyPrimaryBottleneckUsedPct($PrimaryQuota, [datetime]$NowUtc = [datetime]::UtcNow) {
+    if ($null -eq $PrimaryQuota) { return 0.0 }
+    $nowU = $NowUtc.ToUniversalTime()
+
+    $fiveEff = 0.0
+    $fiveObj = Get-AgySubObjProp $PrimaryQuota "gemini_5h" $null
+    if ($null -ne $fiveObj) {
+        $pctVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $fiveObj "pct" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctVal)) {
+            $resetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $fiveObj "reset" ""))
+            if ($null -eq $resetUtc -or $resetUtc -gt $nowU) {
+                $fiveEff = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $pctVal))
+            }
+        }
+    } else {
+        $fiveUsedVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $PrimaryQuota "five_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$fiveUsedVal)) {
+            $fiveResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $PrimaryQuota "five_reset" ""))
+            if ($null -eq $fiveResetUtc -or $fiveResetUtc -gt $nowU) {
+                $fiveEff = [Math]::Max(0.0, [Math]::Min(100.0, $fiveUsedVal))
+            }
+        }
+    }
+
+    $weekEff = 0.0
+    $weekObj = Get-AgySubObjProp $PrimaryQuota "gemini_weekly" $null
+    if ($null -ne $weekObj) {
+        $pctVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $weekObj "pct" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctVal)) {
+            $resetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $weekObj "reset" ""))
+            if ($null -eq $resetUtc -or $resetUtc -gt $nowU) {
+                $weekEff = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $pctVal))
+            }
+        }
+    } else {
+        $weekUsedVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $PrimaryQuota "week_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$weekUsedVal)) {
+            $weekResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $PrimaryQuota "week_reset" ""))
+            if ($null -eq $weekResetUtc -or $weekResetUtc -gt $nowU) {
+                $weekEff = [Math]::Max(0.0, [Math]::Min(100.0, $weekUsedVal))
+            }
+        }
+    }
+
+    return [Math]::Max($fiveEff, $weekEff)
+}
+
+# 모델이 1.0x 이상 고등급(Neon / Carbon / Argon / Orchestrator)인지 판별한다.
+# 고등급 작업은 작업당 한도 소모량이 크고 실행 시간이 길어 부계정 안전 잔여 하한선을 더 높게 잡는다.
+function Test-AgyHeavyDelegationModel([string]$Model) {
+    $m = ([string]$Model).Trim()
+    if (-not $m) { return $false }
+    if ($m -match '^(?i)gemini-pro-orchestrator') { return $true }
+    if ($m -match '^(?i)gemini-4-(?:neon|carbon|argon)(?:-tiered)?-') { return $true }
+    return $false
+}
+
+# 부계정 sub-quota.json 의 리셋 임박(소멸 예정 잉여 한도) 여부를 판별한다.
+# 5시간 창 리셋 90분 이내 또는 주간 창 리셋 24시간 이내이면서 양쪽 창 모두 최소 12% 이상 남아 있으면 true.
+function Test-AgySubSlotQuotaExpiringSoon([hashtable]$Layout, [datetime]$NowUtc = [datetime]::UtcNow) {
+    if ($null -eq $Layout) { return $false }
+    $quota = Read-BridgeJson $Layout.QuotaFile
+    if ($null -eq $quota) { return $false }
+    $nowU = $NowUtc.ToUniversalTime()
+
+    $fiveRem = 100.0
+    $fiveMinsLeft = -1.0
+    $fiveVal = 0.0
+    if ([double]::TryParse([string](Get-AgySubObjProp $quota "five_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$fiveVal)) {
+        $fiveResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $quota "five_reset" ""))
+        if ($null -ne $fiveResetUtc -and $fiveResetUtc -gt $nowU) {
+            $fiveRem = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $fiveVal))
+            $fiveMinsLeft = ($fiveResetUtc - $nowU).TotalMinutes
+        }
+    }
+
+    $weekRem = 100.0
+    $weekHoursLeft = -1.0
+    $weekVal = 0.0
+    if ([double]::TryParse([string](Get-AgySubObjProp $quota "week_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$weekVal)) {
+        $weekResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $quota "week_reset" ""))
+        if ($null -ne $weekResetUtc -and $weekResetUtc -gt $nowU) {
+            $weekRem = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $weekVal))
+            $weekHoursLeft = ($weekResetUtc - $nowU).TotalHours
+        }
+    }
+
+    if ($fiveRem -lt 12.0 -or $weekRem -lt 12.0) { return $false }
+    if ($fiveMinsLeft -gt 0.0 -and $fiveMinsLeft -le 90.0) { return $true }
+    if ($weekHoursLeft -gt 0.0 -and $weekHoursLeft -le 24.0) { return $true }
+    return $false
+}
+
+# 주계정 agy-quota.json 의 리셋 임박 잉여 한도(안 쓰면 곧 증발할 여유분) 여부를 판별한다.
+# 5시간 리셋 60분 이내(5시간 잔여 >= 40% & 주간 잔여 >= 50%) 또는 주간 리셋 12시간 이내(양쪽 잔여 >= 40%)일 때만 true.
+function Test-AgyPrimaryQuotaExpiringSurplus($PrimaryQuota, [datetime]$NowUtc = [datetime]::UtcNow) {
+    if ($null -eq $PrimaryQuota) { return $false }
+    $nowU = $NowUtc.ToUniversalTime()
+
+    $fiveRem = 100.0
+    $fiveMinsLeft = -1.0
+    $fiveObj = Get-AgySubObjProp $PrimaryQuota "gemini_5h" $null
+    if ($null -ne $fiveObj) {
+        $pctVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $fiveObj "pct" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctVal)) {
+            $resetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $fiveObj "reset" ""))
+            if ($null -ne $resetUtc -and $resetUtc -gt $nowU) {
+                $fiveRem = [Math]::Max(0.0, [Math]::Min(100.0, $pctVal))
+                $fiveMinsLeft = ($resetUtc - $nowU).TotalMinutes
+            }
+        }
+    } else {
+        $fiveUsedVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $PrimaryQuota "five_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$fiveUsedVal)) {
+            $fiveResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $PrimaryQuota "five_reset" ""))
+            if ($null -ne $fiveResetUtc -and $fiveResetUtc -gt $nowU) {
+                $fiveRem = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $fiveUsedVal))
+                $fiveMinsLeft = ($fiveResetUtc - $nowU).TotalMinutes
+            }
+        }
+    }
+
+    $weekRem = 100.0
+    $weekHoursLeft = -1.0
+    $weekObj = Get-AgySubObjProp $PrimaryQuota "gemini_weekly" $null
+    if ($null -ne $weekObj) {
+        $pctVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $weekObj "pct" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$pctVal)) {
+            $resetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $weekObj "reset" ""))
+            if ($null -ne $resetUtc -and $resetUtc -gt $nowU) {
+                $weekRem = [Math]::Max(0.0, [Math]::Min(100.0, $pctVal))
+                $weekHoursLeft = ($resetUtc - $nowU).TotalHours
+            }
+        }
+    } else {
+        $weekUsedVal = 0.0
+        if ([double]::TryParse([string](Get-AgySubObjProp $PrimaryQuota "week_used" ""), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$weekUsedVal)) {
+            $weekResetUtc = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $PrimaryQuota "week_reset" ""))
+            if ($null -ne $weekResetUtc -and $weekResetUtc -gt $nowU) {
+                $weekRem = [Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $weekUsedVal))
+                $weekHoursLeft = ($weekResetUtc - $nowU).TotalHours
+            }
+        }
+    }
+
+    if ($fiveMinsLeft -gt 0.0 -and $fiveMinsLeft -le 60.0 -and $fiveRem -ge 40.0 -and $weekRem -ge 50.0) { return $true }
+    if ($weekHoursLeft -gt 0.0 -and $weekHoursLeft -le 12.0 -and $weekRem -ge 40.0 -and $fiveRem -ge 40.0) { return $true }
+    return $false
+}
+
+function Get-AgyPrimaryRunningCount([string]$RunningDir, [string]$ExcludeTaskId = "") {
+    if ([string]::IsNullOrWhiteSpace($RunningDir) -or -not (Test-Path -LiteralPath $RunningDir -PathType Container)) { return 0 }
+    $excl = ([string]$ExcludeTaskId).Trim()
+    $count = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $RunningDir -Filter "*.json" -File -ErrorAction SilentlyContinue)) {
+        $fTid = [System.IO.Path]::GetFileNameWithoutExtension($f.Name)
+        if ($excl -and [string]::Equals($fTid, $excl, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $claim = Read-BridgeJson $f.FullName
+        if ($null -eq $claim) { continue }
+        $cTid = ([string](Get-AgySubObjProp $claim "task_id" $fTid)).Trim()
+        if ($excl -and [string]::Equals($cTid, $excl, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $bridgeSlot = ([string](Get-AgySubObjProp $claim "bridge_slot" "")).Trim()
+        if ($bridgeSlot) { continue }
+        $acct = ([string](Get-AgySubObjProp $claim "account" "")).Trim()
+        if (-not $acct -or [string]::Equals($acct, "primary", [StringComparison]::OrdinalIgnoreCase)) {
+            $count++
+        }
+    }
+    return $count
+}
+
+function Get-AgyPrimaryLastDispatchedTicks([string]$RuntimeDir) {
+    if ([string]::IsNullOrWhiteSpace($RuntimeDir)) { return [long]0 }
+    $obj = Read-BridgeJson (Join-Path $RuntimeDir "primary-dispatch.json")
+    if ($null -eq $obj) { return [long]0 }
+    $dt = Parse-BridgeUtcTimestamp ([string](Get-AgySubObjProp $obj "last_dispatched_at" ""))
+    if ($null -eq $dt) { return [long]0 }
+    return [long]$dt.Ticks
+}
+
+function Set-AgyPrimaryDispatched([string]$RuntimeDir, [datetime]$NowUtc = [datetime]::UtcNow) {
+    if ([string]::IsNullOrWhiteSpace($RuntimeDir)) { return $false }
+    $utc = $NowUtc.ToUniversalTime()
+    $payload = [ordered]@{
+        last_dispatched_at = $utc.ToString("o")
+        updated_at         = $utc.ToString("o")
+    }
+    return (Write-BridgeJsonAtomic (Join-Path $RuntimeDir "primary-dispatch.json") $payload)
+}
+
+function Format-AgyAccountRouteSummary($Candidates, $Skipped) {
+    $candParts = New-Object System.Collections.Generic.List[string]
+    foreach ($c in @($Candidates)) {
+        if ($null -eq $c) { continue }
+        $cid = ([string](Get-AgySubObjProp $c "Id" "")).Trim()
+        if (-not $cid) { continue }
+        $remVal = 100.0
+        [void][double]::TryParse([string](Get-AgySubObjProp $c "QuotaRemainingPct" "100"), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$remVal)
+        [void]$candParts.Add(("{0} {1}%" -f $cid, [int][Math]::Round($remVal)))
+    }
+    $head = if ($candParts.Count -gt 0) { $candParts.ToArray() -join " > " } else { "없음" }
+
+    $skipParts = New-Object System.Collections.Generic.List[string]
+    foreach ($sk in @($Skipped)) {
+        if ($null -eq $sk) { continue }
+        $rt = ([string](Get-AgySubObjProp $sk "ReasonText" "")).Trim()
+        if ($rt) { [void]$skipParts.Add($rt) }
+    }
+    if ($skipParts.Count -gt 0) {
+        return ("{0} ({1})" -f $head, ($skipParts.ToArray() -join ", "))
+    }
+    return $head
 }
 
 function Parse-BridgeUtcTimestamp([string]$Value) {
@@ -1105,6 +1342,7 @@ function Select-AgySubSlotOrder($SubCfg, [string]$BridgeRoot, [string[]]$Cwds = 
         if (Test-AgySubSlotBlocked $lay $nowU $PrimaryQuota) { continue }
 
         $usedPct = Get-AgySubSlotBottleneckUsedPct $lay $nowU
+        $remPct = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $usedPct)), 2)
         $quotaBucket = [int][Math]::Floor($usedPct / 5.0)
         $lastDispTicks = Get-AgySubSlotLastDispatchedTicks $lay
 
@@ -1116,6 +1354,7 @@ function Select-AgySubSlotOrder($SubCfg, [string]$BridgeRoot, [string[]]$Cwds = 
             MaxParallel         = $maxP
             SessionAffinity     = ($sessAccount -and ($sid.ToLowerInvariant() -eq $sessAccount))
             QuotaUsedPct        = $usedPct
+            QuotaRemainingPct   = $remPct
             QuotaBucket         = $quotaBucket
             LastDispatchedTicks = $lastDispTicks
         })
@@ -1149,15 +1388,344 @@ function Select-AgySubSlotOrder($SubCfg, [string]$BridgeRoot, [string[]]$Cwds = 
         $tieRank = (($i - $anchor + $nCand) % $nCand)
         $c["AffRank"] = $affRank
         $c["TieRank"] = $tieRank
-        $c["Score"]   = ($affRank * 1000000) + ($c.RunningCount * 10000) + ($c.QuotaBucket * 100) + $tieRank
+        $c["Score"]   = ($affRank * 1000000) + ($c.QuotaBucket * 10000) + ($c.RunningCount * 100) + $tieRank
         [void]$scored.Add($c)
     }
 
     $sorted = @($scored | Sort-Object -Property `
         @{ Expression = { $_.AffRank }; Ascending = $true }, `
-        @{ Expression = { $_.RunningCount }; Ascending = $true }, `
         @{ Expression = { $_.QuotaBucket }; Ascending = $true }, `
+        @{ Expression = { $_.RunningCount }; Ascending = $true }, `
         @{ Expression = { $_.LastDispatchedTicks }; Ascending = $true }, `
         @{ Expression = { $_.TieRank }; Ascending = $true })
     return $sorted
+}
+
+function Get-AgyAccountRouteOrder {
+    param(
+        $SubCfg = $null,
+        [string]$BridgeRoot = "",
+        [string]$WantModel = "",
+        [string[]]$Cwds = @(),
+        [string]$SlashCmd = "",
+        $ExistingSession = $null,
+        [bool]$Upgrade = $false,
+        [string]$TaskId = "",
+        [string]$RequestedAccount = "",
+        [datetime]$NowUtc = [datetime]::UtcNow,
+        [int]$HeartbeatMaxAgeSec = 60,
+        $PrimaryQuota = $null,
+        [string[]]$PrimaryModels = @(),
+        [bool]$PrimaryPaused = $false,
+        [int]$PrimaryRunningCount = -1,
+        [long]$PrimaryLastDispatchedTicks = -1,
+        [string]$RuntimeDir = "",
+        [string]$RunningDir = "",
+        [bool]$ExactModelOnly = $false,
+        [string]$CallerClient = ""
+    )
+
+    $nowU = $NowUtc.ToUniversalTime()
+    $root = if ([string]::IsNullOrWhiteSpace($BridgeRoot)) { Get-AgySubBridgeRoot $SubCfg } else { $BridgeRoot.Trim() }
+    $reqAcct = if ([string]::IsNullOrWhiteSpace($RequestedAccount)) { "" } else { $RequestedAccount.Trim().ToLowerInvariant() }
+    $isExplicitPrimary = ($reqAcct -eq "primary")
+    $isExplicitSub = ($reqAcct -eq "sub" -or $reqAcct -eq "sub-auto" -or ($reqAcct -match '^sub[a-z0-9_-]+$'))
+    $isPinnedSlot = ($isExplicitSub -and $reqAcct -ne "sub" -and $reqAcct -ne "sub-auto")
+
+    $sessAccount = ""
+    if ($null -ne $ExistingSession) {
+        $sessCid = ([string](Get-AgySubObjProp $ExistingSession "conversation_id" "")).Trim()
+        if ($sessCid -or (Get-AgySubObjProp $ExistingSession "account" "")) {
+            $sessAccount = ([string](Get-AgySubObjProp $ExistingSession "account" "")).Trim().ToLowerInvariant()
+        }
+    }
+
+    $candidates = New-Object System.Collections.ArrayList
+    $skipped = New-Object System.Collections.ArrayList
+    $slotReasons = [ordered]@{}
+    $subPoolSkipReason = ""
+
+    # 1) 주계정 후보 판정
+    if (-not $isExplicitSub) {
+        $priPausedEff = $PrimaryPaused
+        if (-not $priPausedEff -and -not [string]::IsNullOrWhiteSpace($RuntimeDir) -and (Get-Command Test-AgyPrimaryPowerOff -ErrorAction SilentlyContinue)) {
+            $priPausedEff = [bool](Test-AgyPrimaryPowerOff $RuntimeDir)
+        }
+        if ($priPausedEff) {
+            [void]$skipped.Add(@{ Id = "primary"; ReasonText = "primary 일시정지"; RawMessage = "primary-pause.flag"; Code = "paused"; IsBusy = $false })
+        } else {
+            $priModelOk = $true
+            $priPickedModel = ([string]$WantModel).Trim()
+            $cleanPriModels = @($PrimaryModels | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() })
+            if ($priPickedModel -and $cleanPriModels.Count -gt 0) {
+                if ($cleanPriModels -icontains $priPickedModel) {
+                    $priModelOk = $true
+                } elseif (-not $ExactModelOnly) {
+                    $pickedPri = Select-AgySubFamilyModel $priPickedModel $cleanPriModels
+                    if ($pickedPri) {
+                        $priPickedModel = $pickedPri
+                    } else {
+                        $priModelOk = $false
+                        $priFams = @(Get-AgyModelFamilyList $priPickedModel)
+                        $priNoModText = if ($priFams.Count -gt 0) { "primary $($priFams[0]) 모델 없음" } else { "primary 모델 없음" }
+                        [void]$skipped.Add(@{ Id = "primary"; ReasonText = $priNoModText; RawMessage = "같은 계열 모델 없음"; Code = "no_model"; IsBusy = $false })
+                    }
+                } else {
+                    $priModelOk = $false
+                    [void]$skipped.Add(@{ Id = "primary"; ReasonText = "primary $priPickedModel 모델 없음"; RawMessage = "지정 모델 없음"; Code = "no_model"; IsBusy = $false })
+                }
+            }
+            if ($priModelOk) {
+                $priUsed = Get-AgyPrimaryBottleneckUsedPct $PrimaryQuota $nowU
+                $priRem = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $priUsed)), 2)
+                $priBucket = [int][Math]::Floor($priUsed / 5.0)
+                $priRunCnt = if ($PrimaryRunningCount -ge 0) {
+                    $PrimaryRunningCount
+                } elseif (-not [string]::IsNullOrWhiteSpace($RunningDir)) {
+                    Get-AgyPrimaryRunningCount $RunningDir $TaskId
+                } else {
+                    0
+                }
+                $priDispTicks = if ($PrimaryLastDispatchedTicks -ge 0) {
+                    $PrimaryLastDispatchedTicks
+                } elseif (-not [string]::IsNullOrWhiteSpace($RuntimeDir)) {
+                    Get-AgyPrimaryLastDispatchedTicks $RuntimeDir
+                } else {
+                    [long]0
+                }
+                [void]$candidates.Add(@{
+                    Id                  = "primary"
+                    IsPrimary           = $true
+                    Model               = $priPickedModel
+                    WindowsUser         = ""
+                    Label               = "주 계정"
+                    RunningCount        = $priRunCnt
+                    MaxParallel         = 0
+                    SessionAffinity     = [bool](-not $Upgrade -and $sessAccount -eq "primary")
+                    QuotaUsedPct        = $priUsed
+                    QuotaRemainingPct   = $priRem
+                    QuotaBucket         = $priBucket
+                    ExpiringSoon        = (Test-AgyPrimaryQuotaExpiringSurplus $PrimaryQuota $nowU)
+                    LastDispatchedTicks = $priDispTicks
+                })
+            }
+        }
+    }
+
+    # 2) 부계정 슬롯 후보 판정
+    if (-not $isExplicitPrimary) {
+        $subEnabled = ($null -ne $SubCfg -and [bool](Get-AgySubObjProp $SubCfg "Enabled" $false))
+        $slots = @(if ($null -ne $SubCfg) { Get-AgySubObjProp $SubCfg "Slots" @() } else { @() })
+        if ($subEnabled -and $slots.Count -gt 0) {
+            $subPoolEligible = $true
+            if (-not $isExplicitSub) {
+                $candCheck = Test-AgySubAccountCandidate $SubCfg $WantModel $SlashCmd $Cwds $ExistingSession $Upgrade
+                if (-not $candCheck.Eligible) {
+                    $subPoolEligible = $false
+                    $subPoolSkipReason = [string]$candCheck.Reason
+                }
+            }
+            if ($subPoolEligible) {
+                $wantTrim = ([string]$WantModel).Trim()
+                $wantFams = @(if ($wantTrim) { Get-AgyModelFamilyList $wantTrim } else { @() })
+                foreach ($s in $slots) {
+                    $sid = ([string](Get-AgySubObjProp $s "Id" "")).Trim()
+                    if (-not $sid) { continue }
+                    if ($isPinnedSlot -and ($sid.ToLowerInvariant() -ne $reqAcct)) { continue }
+
+                    $skipInfo = Get-AgySubSlotSkipInfo $s $root $nowU $HeartbeatMaxAgeSec $PrimaryQuota
+                    if ($null -ne $skipInfo) {
+                        [void]$skipped.Add($skipInfo)
+                        if ($skipInfo.Code) { $slotReasons[$sid] = [string]$skipInfo.Code }
+                        continue
+                    }
+
+                    $lay = Get-AgySubSlotLayout $root $sid
+                    $pickedModel = $wantTrim
+                    if ($wantTrim) {
+                        $availModels = @(Get-AgySubSlotAvailableModels $lay)
+                        if ($availModels.Count -gt 0) {
+                            if ($availModels -icontains $wantTrim) {
+                                $pickedModel = $wantTrim
+                            } elseif (-not $ExactModelOnly) {
+                                $pickedSub = Select-AgySubFamilyModel $wantTrim $availModels
+                                if ($pickedSub) {
+                                    $pickedModel = $pickedSub
+                                } else {
+                                    $noModText = if ($wantFams.Count -gt 0) { "{0} {1} 모델 없음" -f $sid, $wantFams[0] } else { "{0} 모델 없음" -f $sid }
+                                    [void]$skipped.Add(@{ Id = $sid; ReasonText = $noModText; RawMessage = "같은 계열 모델 없음"; Code = "no_model"; IsBusy = $false })
+                                    $slotReasons[$sid] = "no_model"
+                                    continue
+                                }
+                            } else {
+                                [void]$skipped.Add(@{ Id = $sid; ReasonText = ("{0} {1} 모델 없음" -f $sid, $wantTrim); RawMessage = "지정 모델 없음"; Code = "no_model"; IsBusy = $false })
+                                $slotReasons[$sid] = "no_model"
+                                continue
+                            }
+                        } elseif (-not $isExplicitSub) {
+                            $noModText = if ($wantFams.Count -gt 0) { "{0} {1} 모델 없음" -f $sid, $wantFams[0] } else { "{0} 모델 없음" -f $sid }
+                            [void]$skipped.Add(@{ Id = $sid; ReasonText = $noModText; RawMessage = "같은 계열 모델 없음"; Code = "no_model"; IsBusy = $false })
+                            $slotReasons[$sid] = "no_model"
+                            continue
+                        }
+                    }
+
+                    $winUser = ([string](Get-AgySubObjProp $s "WindowsUser" "")).Trim()
+                    $lbl = ([string](Get-AgySubObjProp $s "Label" $sid)).Trim()
+                    $maxP = [int](Get-AgySubObjProp $s "MaxParallel" 5)
+                    if ($maxP -lt 1) { $maxP = 5 }
+                    $runningCount = @(Get-ChildItem -LiteralPath $lay.RunningDir -Filter "*.json" -File -ErrorAction SilentlyContinue).Count
+                    $inboxCount   = @(Get-ChildItem -LiteralPath $lay.InboxDir -Filter "*.task.json" -File -ErrorAction SilentlyContinue).Count
+                    $loadCount    = $runningCount + $inboxCount
+                    $usedPct = Get-AgySubSlotBottleneckUsedPct $lay $nowU
+                    $remPct = [Math]::Round([Math]::Max(0.0, [Math]::Min(100.0, 100.0 - $usedPct)), 2)
+                    $quotaBucket = [int][Math]::Floor($usedPct / 5.0)
+                    $lastDispTicks = Get-AgySubSlotLastDispatchedTicks $lay
+
+                    [void]$candidates.Add(@{
+                        Id                  = $sid
+                        IsPrimary           = $false
+                        Model               = $pickedModel
+                        WindowsUser         = $winUser
+                        Label               = $lbl
+                        RunningCount        = $loadCount
+                        MaxParallel         = $maxP
+                        SessionAffinity     = [bool](-not $Upgrade -and $sessAccount -and ($sid.ToLowerInvariant() -eq $sessAccount))
+                        QuotaUsedPct        = $usedPct
+                        QuotaRemainingPct   = $remPct
+                        QuotaBucket         = $quotaBucket
+                        ExpiringSoon        = (Test-AgySubSlotQuotaExpiringSoon $lay $nowU)
+                        LastDispatchedTicks = $lastDispTicks
+                    })
+                }
+            }
+        }
+    }
+
+    $sorted = @()
+    if ($candidates.Count -gt 0) {
+        $seed = ([string]$TaskId).Trim()
+        if (-not $seed) {
+            foreach ($c in @($Cwds)) {
+                $norm = ConvertTo-NormalizedSubPath ([string]$c)
+                if ($norm) { $seed = $norm.ToLowerInvariant(); break }
+            }
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($seed))
+            $hashNum = [System.BitConverter]::ToUInt32($bytes, 0)
+        } finally {
+            $sha.Dispose()
+        }
+        $isAgyCaller = ([string]$CallerClient).Trim().ToLowerInvariant() -eq "antigravity"
+        $isHeavyModel = Test-AgyHeavyDelegationModel $WantModel
+        $safeSubFloorPct = if ($isAgyCaller) {
+            if ($isHeavyModel) { 12.0 } else { 5.0 }
+        } else {
+            if ($isHeavyModel) { 20.0 } else { 8.0 }
+        }
+
+        $priCand = $null
+        $subCands = New-Object System.Collections.ArrayList
+        foreach ($candItem in $candidates) {
+            if ([bool]$candItem.IsPrimary) { $priCand = $candItem }
+            else { [void]$subCands.Add($candItem) }
+        }
+
+        $hasPri = ($null -ne $priCand)
+        $priRemVal = if ($hasPri) { [double]$priCand.QuotaRemainingPct } else { 0.0 }
+        $priRunVal = if ($hasPri) { [int]$priCand.RunningCount } else { 0 }
+
+        $maxSubRem = 0.0
+        $anySubExpiring = $false
+        $healthySubCount = 0
+        $uncongestedHealthySubCount = 0
+        foreach ($sc in $subCands) {
+            $sRem = [double]$sc.QuotaRemainingPct
+            if ($sRem -gt $maxSubRem) { $maxSubRem = $sRem }
+            if ([bool]$sc.ExpiringSoon) { $anySubExpiring = $true }
+            $canPriRescueThis = ($hasPri -and $priRemVal -ge 40.0 -and (($priRemVal - $sRem) -ge 25.0))
+            $isHealthyHeadroom = ($sRem -ge $safeSubFloorPct) -or (-not $canPriRescueThis)
+            if ($isHealthyHeadroom) {
+                $healthySubCount++
+                if ([int]$sc.RunningCount -lt 2) { $uncongestedHealthySubCount++ }
+            }
+        }
+
+        # 부계정 풀 전체가 2건 이상 병렬 포화 상태이고, 주계정이 유휴(0건) + 잔여 50%+ + 비-Antigravity 호출일 때만 주계정이 버스트를 분담한다.
+        $allHealthySubsCongested = ($healthySubCount -gt 0 -and $uncongestedHealthySubCount -eq 0 -and $hasPri -and (-not $isAgyCaller) -and $priRunVal -eq 0 -and $priRemVal -ge 50.0)
+        # 주계정 자체 리셋이 임박했고 유휴·비-Antigravity 호출이며 모든 부계정보다 잔여 한도가 많고 소멸 임박 부계정이 없을 때만 주계정 잉여분을 먼저 수확한다.
+        $priHarvestSurplus = ($hasPri -and (-not $isAgyCaller) -and $priRunVal -eq 0 -and [bool]$priCand.ExpiringSoon -and (-not $anySubExpiring) -and ($priRemVal -gt $maxSubRem))
+
+        $nCand = $candidates.Count
+        $anchor = [int]($hashNum % [uint32]$nCand)
+        $scored = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $nCand; $i++) {
+            $c = $candidates[$i]
+            $affRank = if ($c.SessionAffinity) { 0 } else { 1 }
+            $tieRank = (($i - $anchor + $nCand) % $nCand)
+            $roleRank = if ([bool]$c.IsPrimary) { 1 } else { 0 }
+            $effUsed = [double]$c.QuotaUsedPct
+            $prioGroup = 2
+            $prioReason = "primary_reserve"
+
+            if ([bool]$c.IsPrimary) {
+                if ($priHarvestSurplus) {
+                    $prioGroup = 0
+                    $prioReason = "primary_expiring_surplus"
+                } else {
+                    $prioGroup = 2
+                    $prioReason = "primary_reserve"
+                }
+            } else {
+                $sRem = [double]$c.QuotaRemainingPct
+                $canPriRescue = ($hasPri -and $priRemVal -ge 40.0 -and (($priRemVal - $sRem) -ge 25.0))
+                $hasSafeHeadroom = ($sRem -ge $safeSubFloorPct) -or (-not $canPriRescue)
+                if (-not $hasSafeHeadroom) {
+                    $prioGroup = 4
+                    $prioReason = "sub_low_headroom"
+                } elseif ($allHealthySubsCongested -and ([int]$c.RunningCount -ge 2)) {
+                    $prioGroup = 3
+                    $prioReason = "sub_pool_congested"
+                } else {
+                    $prioGroup = 1
+                    if ([bool]$c.ExpiringSoon) {
+                        $effUsed = [Math]::Max(0.0, $effUsed - 15.0)
+                        $prioReason = "sub_expiring_soon"
+                    } else {
+                        $prioReason = "sub_priority"
+                    }
+                }
+            }
+
+            $effBucket = [int][Math]::Floor($effUsed / 5.0)
+            $c["AffRank"]          = $affRank
+            $c["PriorityGroup"]    = $prioGroup
+            $c["PriorityReason"]   = $prioReason
+            $c["RoleRank"]         = $roleRank
+            $c["EffectiveUsedPct"] = $effUsed
+            $c["EffectiveBucket"]  = $effBucket
+            $c["TieRank"]          = $tieRank
+            $c["Score"]            = ($affRank * 10000000) + ($prioGroup * 1000000) + ($effBucket * 10000) + ($c.RunningCount * 100) + ($roleRank * 50) + $tieRank
+            [void]$scored.Add($c)
+        }
+        $sorted = @($scored | Sort-Object -Property `
+            @{ Expression = { $_.AffRank }; Ascending = $true }, `
+            @{ Expression = { $_.PriorityGroup }; Ascending = $true }, `
+            @{ Expression = { $_.EffectiveBucket }; Ascending = $true }, `
+            @{ Expression = { $_.RunningCount }; Ascending = $true }, `
+            @{ Expression = { $_.RoleRank }; Ascending = $true }, `
+            @{ Expression = { $_.LastDispatchedTicks }; Ascending = $true }, `
+            @{ Expression = { $_.TieRank }; Ascending = $true })
+    }
+
+    $skippedArr = @($skipped.ToArray())
+    return @{
+        Candidates        = $sorted
+        Skipped           = $skippedArr
+        SlotReasons       = $slotReasons
+        SubPoolSkipReason = $subPoolSkipReason
+        Summary           = (Format-AgyAccountRouteSummary $sorted $skippedArr)
+    }
 }

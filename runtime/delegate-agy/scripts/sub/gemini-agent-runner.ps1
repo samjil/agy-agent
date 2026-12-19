@@ -81,6 +81,49 @@ function Get-GeminiAgentTotalTokens($ResponseObj) {
     return $null
 }
 
+function Get-GeminiAgentUsageBreakdown($ResponseObj) {
+    $out = [ordered]@{
+        Input   = $null
+        Cached  = $null
+        Output  = $null
+        Thought = $null
+        ToolUse = $null
+        Total   = $null
+    }
+    if ($null -eq $ResponseObj) { return $out }
+    $usage = $null
+    if ($ResponseObj -is [System.Collections.IDictionary]) {
+        if ($ResponseObj.Contains('usage')) { $usage = $ResponseObj['usage'] }
+    } elseif ($ResponseObj.PSObject.Properties['usage']) {
+        $usage = $ResponseObj.usage
+    }
+    if ($null -eq $usage) { return $out }
+    $map = [ordered]@{
+        Input   = 'total_input_tokens'
+        Cached  = 'total_cached_tokens'
+        Output  = 'total_output_tokens'
+        Thought = 'total_thought_tokens'
+        ToolUse = 'total_tool_use_tokens'
+        Total   = 'total_tokens'
+    }
+    foreach ($k in $map.Keys) {
+        $field = $map[$k]
+        $raw = $null
+        if ($usage -is [System.Collections.IDictionary]) {
+            if ($usage.Contains($field)) { $raw = $usage[$field] }
+        } elseif ($usage.PSObject.Properties[$field]) {
+            $raw = $usage.$field
+        }
+        if ($null -ne $raw) {
+            $val = 0L
+            if ([int64]::TryParse([string]$raw, [ref]$val)) {
+                $out[$k] = $val
+            }
+        }
+    }
+    return $out
+}
+
 function Invoke-GeminiAgentHttpRequest([string]$Method, [string]$Uri, [string]$ApiKey, [string]$BodyJson = "", [int]$TimeoutSeconds = 60) {
     try {
         [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
@@ -203,6 +246,46 @@ function Stop-GeminiAgentWorkerProcess($WorkerProc) {
     } catch {}
 }
 
+function Resolve-GeminiApiRouteMode {
+    param(
+        [string]$Prompt = "",
+        [string]$Cwd = "",
+        [string]$ModelTier = ""
+    )
+    $body = if ($null -eq $Prompt) { "" } else { [string]$Prompt }
+    while ($body.Length -gt 0) {
+        $parts = $body -split "`r?`n", 2
+        $line = $parts[0]
+        if ($line -match '^\s*$' -or $line -match '^\ufeff?\s*@[A-Za-z0-9_-]+\s*:') {
+            $body = if ($parts.Length -gt 1) { $parts[1] } else { "" }
+        } else {
+            break
+        }
+    }
+    $bodyTrim = $body.Trim()
+    if ([string]::IsNullOrWhiteSpace($bodyTrim)) {
+        return @{ Route = "agent"; Reason = "empty_prompt" }
+    }
+
+    # 파일 확장자 또는 저장소/로컬 경로 참조가 있으면 안전하게 에이전트 경로로 보낸다.
+    if ($bodyTrim -match '(?i)(?:^|[\s"''`(\[\\/])[^\s"''`<>|]+\.(?:ps1|ts|tsx|js|mjs|json|md|cs|py|java|sql|html|css|yml|yaml|xml|toml|sh|bat)(?=$|[\s"''`)\].,:;!?])') {
+        return @{ Route = "agent"; Reason = "file_extension_ref" }
+    }
+    if ($bodyTrim -match '(?i)(?:^|[\s"''`(\[])(?:(?:runtime|viewer-src|tests|docs|src)[\\/]|[A-Za-z]:\\|\.\\|\./)') {
+        return @{ Route = "agent"; Reason = "path_ref" }
+    }
+
+    # 파일·저장소·코드·명령 실행 키워드가 있으면 에이전트 경로로 보낸다.
+    if ($bodyTrim -match '(?:파일|폴더|디렉터리|디렉토리|저장소|리포|코드베이스|수정|고쳐|고치|변경|편집|구현|리팩터|빌드|테스트|시험|실행|커밋|푸시|브랜치|디프|검증|읽어|읽고|조사|검색|찾아)') {
+        return @{ Route = "agent"; Reason = "agent_keyword_ko" }
+    }
+    if ($bodyTrim -match '(?i)\b(?:as-is|to-be|edit|modify|refactor|implement|fix|patch|git|commit|build|test|vitest|pytest|npm|dotnet|powershell|bash|grep|read\s+file|write\s+file)\b') {
+        return @{ Route = "agent"; Reason = "agent_keyword_en" }
+    }
+
+    return @{ Route = "text"; Reason = "pure_text" }
+}
+
 function Test-GeminiApiAgentRoutingEligible {
     param(
         [string]$FirstModel,
@@ -216,18 +299,22 @@ function Test-GeminiApiAgentRoutingEligible {
         [string]$DataDir = "",
         [string]$ConfigDir = "",
         [int]$BriefChars = 0,
-        [int]$MaxBriefChars = 6000
+        [int]$MaxBriefChars = 6000,
+        [string]$Prompt = "",
+        [string]$Cwd = "",
+        [string]$ModelTier = ""
     )
     if ($IsSubWatcher) {
         return @{ Eligible = $false; Reason = "sub_watcher" }
     }
-    if ([string]::IsNullOrWhiteSpace($FirstModel) -or ($FirstModel.Trim() -notmatch '^gemini-4-hydrogen-')) {
-        return @{ Eligible = $false; Reason = "non_hydrogen_model" }
+    $firstTrim = if ([string]::IsNullOrWhiteSpace($FirstModel)) { "" } else { $FirstModel.Trim() }
+    if (-not $firstTrim -or ($firstTrim -notmatch '^(?i)gemini-helium-')) {
+        return @{ Eligible = $false; Reason = "non_helium_model" }
     }
     # 큰 작업은 API 로 보내지 않는다. API 에이전트는 도구를 부를 때마다 대화 전체를 다시 보내므로,
     # 파일을 많이 읽는 작업은 무료 등급 분당 토큰 한도(TPM)에 걸려 멈추다 실패한다. 그런 작업은 부계정 · Claude 경로로 간다.
     # 큰 작업 판정: high · xhigh 단계(build-high · deep 등 여러 파일 · 깊은 추론용) 또는 지시문이 길 때.
-    if ($FirstModel.Trim() -match '^gemini-4-hydrogen-x?high$') {
+    if ($firstTrim -match '^(?i)gemini-helium-x?high$') {
         return @{ Eligible = $false; Reason = "large_task_tier" }
     }
     if ($BriefChars -gt $MaxBriefChars) {
@@ -252,30 +339,118 @@ function Test-GeminiApiAgentRoutingEligible {
     if (-not (Test-GeminiApiKeySet -DataDir $resolvedDataDir)) {
         return @{ Eligible = $false; Reason = "no_api_key" }
     }
-    if ([string]::IsNullOrWhiteSpace([string]$cfg.AgentCliPath) -or -not (Test-Path -LiteralPath ([string]$cfg.AgentCliPath) -PathType Leaf)) {
-        return @{ Eligible = $false; Reason = "no_agent_cli" }
-    }
 
-    $agentId = "antigravity-preview-09-2026"
-    $rpdLimit = 100
+    $agentId = "antigravity-preview-latest"
+    $wantEffort = if ($firstTrim -match '(?i)-medium$') { "medium" } else { "low" }
+    $hasAgentCli = (-not [string]::IsNullOrWhiteSpace([string]$cfg.AgentCliPath) -and (Test-Path -LiteralPath ([string]$cfg.AgentCliPath) -PathType Leaf))
+
+    $agentRpdLimit = 100
     if ($cfg.Limits -and $cfg.Limits.Contains($agentId) -and $cfg.Limits[$agentId].Contains('rpd')) {
         $parsedRpd = 0
         if ([int]::TryParse([string]$cfg.Limits[$agentId]['rpd'], [ref]$parsedRpd) -and $parsedRpd -gt 0) {
-            $rpdLimit = $parsedRpd
+            $agentRpdLimit = $parsedRpd
         }
     }
+
+    $textCandidates = New-Object System.Collections.Generic.List[string]
+    if ($cfg.Contains('TextModels') -and $null -ne $cfg.TextModels) {
+        foreach ($tm in @($cfg.TextModels)) {
+            $tmTrim = ([string]$tm).Trim()
+            if ($tmTrim -and -not ($textCandidates -icontains $tmTrim)) {
+                [void]$textCandidates.Add($tmTrim)
+            }
+        }
+    }
+    if ($textCandidates.Count -eq 0) {
+        [void]$textCandidates.Add("gemini-helium")
+    }
+
+    $routeInfo = if ([string]::IsNullOrWhiteSpace($Prompt)) {
+        @{ Route = "agent"; Reason = "no_prompt" }
+    } else {
+        Resolve-GeminiApiRouteMode -Prompt $Prompt -Cwd $Cwd -ModelTier $ModelTier
+    }
+
+    if ([string]$routeInfo.Route -eq "text") {
+        $lastTextUsed = 0
+        $lastTextLimit = 20
+        foreach ($candTextModel in $textCandidates) {
+            $candRpdLimit = 20
+            if ($cfg.Limits -and $cfg.Limits.Contains($candTextModel) -and $cfg.Limits[$candTextModel].Contains('rpd')) {
+                $parsedTextRpd = 0
+                if ([int]::TryParse([string]$cfg.Limits[$candTextModel]['rpd'], [ref]$parsedTextRpd) -and $parsedTextRpd -gt 0) {
+                    $candRpdLimit = $parsedTextRpd
+                }
+            }
+            $textUsage = Get-GeminiApiUsageToday -Model $candTextModel -DataDir $resolvedDataDir
+            $textUsedToday = [int]$textUsage.Requests
+            $lastTextUsed = $textUsedToday
+            $lastTextLimit = $candRpdLimit
+            if ($textUsedToday -lt $candRpdLimit) {
+                $candDisplay = if ($candTextModel -ieq "gemini-helium") { "gemini-helium (Text) (API)" } else { "$candTextModel (Text) (API)" }
+                # Helium 텍스트 경로에서 quick/low 는 minimal 사고 수준으로 지연·사고 토큰을 최소화하고, Hydrogen 은 minimal 미지원(HTTP 400)이라 low 를 쓴다.
+                $candThinking = if ($candTextModel -ieq "gemini-helium" -and $wantEffort -eq "low") {
+                    "minimal"
+                } else {
+                    $wantEffort
+                }
+                return @{
+                    Eligible       = $true
+                    Reason         = ""
+                    Route          = "text"
+                    RouteReason    = [string]$routeInfo.Reason
+                    TargetModel    = $candTextModel
+                    DisplayModel   = $candDisplay
+                    ThinkingLevel  = $candThinking
+                    CliPath        = [string]$cfg.AgentCliPath
+                    MaxTotalTokens = [int]$cfg.MaxTotalTokens
+                    RpdLimit       = $candRpdLimit
+                    UsedToday      = $textUsedToday
+                }
+            }
+        }
+        if ($hasAgentCli) {
+            $agentUsage = Get-GeminiApiUsageToday -Model $agentId -DataDir $resolvedDataDir
+            $agentUsedToday = [int]$agentUsage.Requests
+            if ($agentUsedToday -lt $agentRpdLimit) {
+                return @{
+                    Eligible       = $true
+                    Reason         = ""
+                    Route          = "agent"
+                    RouteReason    = "text_rpd_fallback"
+                    TargetModel    = $agentId
+                    DisplayModel   = "gemini-4-hydrogen (API)"
+                    ThinkingLevel  = ""
+                    CliPath        = [string]$cfg.AgentCliPath
+                    MaxTotalTokens = [int]$cfg.MaxTotalTokens
+                    RpdLimit       = $agentRpdLimit
+                    UsedToday      = $agentUsedToday
+                }
+            }
+        }
+        return @{ Eligible = $false; Reason = "rpd_limit_reached"; Route = "text"; UsedToday = $lastTextUsed; RpdLimit = $lastTextLimit }
+    }
+
+    if (-not $hasAgentCli) {
+        return @{ Eligible = $false; Reason = "no_agent_cli"; Route = "agent" }
+    }
+
     $todayUsage = Get-GeminiApiUsageToday -Model $agentId -DataDir $resolvedDataDir
     $usedToday = [int]$todayUsage.Requests
-    if ($usedToday -ge $rpdLimit) {
-        return @{ Eligible = $false; Reason = "rpd_limit_reached"; UsedToday = $usedToday; RpdLimit = $rpdLimit }
+    if ($usedToday -ge $agentRpdLimit) {
+        return @{ Eligible = $false; Reason = "rpd_limit_reached"; Route = "agent"; UsedToday = $usedToday; RpdLimit = $agentRpdLimit }
     }
 
     return @{
         Eligible       = $true
         Reason         = ""
+        Route          = "agent"
+        RouteReason    = [string]$routeInfo.Reason
+        TargetModel    = $agentId
+        DisplayModel   = "gemini-4-hydrogen (API)"
         CliPath        = [string]$cfg.AgentCliPath
         MaxTotalTokens = [int]$cfg.MaxTotalTokens
-        RpdLimit       = $rpdLimit
+        RpdLimit       = $agentRpdLimit
         UsedToday      = $usedToday
     }
 }
@@ -329,10 +504,147 @@ function Get-GeminiAgentArgSummary($Args_) {
         $s = $obj.Trim()
         if ($s.StartsWith("{")) { try { $obj = ConvertFrom-Json -InputObject $s -ErrorAction Stop } catch { return $s } } else { return $s }
     }
-    foreach ($k in @("file_path", "path", "command", "pattern", "query", "url", "file")) {
+    foreach ($k in @("file_path", "path", "command", "pattern", "query", "url", "file", "TargetFile", "AbsolutePath", "DirectoryPath", "CommandLine")) {
         if ($obj.PSObject.Properties[$k] -and -not [string]::IsNullOrWhiteSpace([string]$obj.$k)) { return ([string]$obj.$k).Trim() }
     }
     try { return (ConvertTo-Json -InputObject $obj -Compress -Depth 3) } catch { return "" }
+}
+
+function Get-GeminiAgentResponseToolCalls($ResponseObj, [string[]]$Secrets) {
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $ResponseObj -or -not $ResponseObj.PSObject.Properties['steps'] -or $null -eq $ResponseObj.steps) { return @() }
+    foreach ($step in @($ResponseObj.steps)) {
+        if ($null -eq $step) { continue }
+        $stype = if ($step.PSObject.Properties['type'] -and $null -ne $step.type) { ([string]$step.type).Trim() } else { "" }
+        # 도구 결과(function_result)도 name 을 가지므로 호출로 세지 않는다.
+        if ($stype -ieq "model_output" -or $stype -ieq "thought" -or $stype -match 'result') { continue }
+
+        $callName = ""
+        $subObj = $null
+        if ($step.PSObject.Properties['name'] -and -not [string]::IsNullOrWhiteSpace([string]$step.name)) {
+            $callName = ([string]$step.name).Trim()
+        }
+        foreach ($ck in @("function_call", "functionCall", "call")) {
+            if ($step.PSObject.Properties[$ck] -and $null -ne $step.$ck) {
+                $cand = $step.$ck
+                if ($cand.PSObject.Properties['name'] -and -not [string]::IsNullOrWhiteSpace([string]$cand.name)) {
+                    $subObj = $cand
+                    if (-not $callName) { $callName = ([string]$cand.name).Trim() }
+                    break
+                }
+            }
+        }
+        if (-not $callName) { continue }
+
+        $argVal = $null
+        foreach ($src in @($subObj, $step)) {
+            if ($null -eq $src) { continue }
+            foreach ($ak in @("arguments", "args", "input", "parameters")) {
+                if ($src.PSObject.Properties[$ak] -and $null -ne $src.$ak) {
+                    $argVal = $src.$ak
+                    break
+                }
+            }
+            if ($null -ne $argVal) { break }
+        }
+        $det = ((Get-GeminiAgentArgSummary $argVal) -replace '\s+', ' ').Trim()
+        if ($det.Length -gt 120) { $det = $det.Substring(0, 120) }
+        # view_file 의 StartLine · EndLine 은 Agy 경로 기록과 같이 "경로 (시작~끝행)" 으로 붙인다.
+        if ($det -and $null -ne $argVal -and $argVal -isnot [string]) {
+            $sl = $null; $el = $null
+            if ($argVal.PSObject.Properties['StartLine']) { $sl = [string]$argVal.StartLine }
+            if ($argVal.PSObject.Properties['EndLine']) { $el = [string]$argVal.EndLine }
+            if ($sl -match '^\d+$' -and $el -match '^\d+$') { $det = "$det (${sl}~${el}행)" }
+        }
+        [void]$out.Add([ordered]@{
+            name   = (Protect-GeminiAgentSecret $callName $Secrets)
+            detail = (Protect-GeminiAgentSecret $det $Secrets)
+        })
+    }
+    return @($out)
+}
+
+function Merge-GeminiAgentToolDetails($LogSteps, $Calls) {
+    if ($null -eq $LogSteps) { return @() }
+    $callList = @($Calls)
+    if ($callList.Count -eq 0) { return @($LogSteps) }
+    $used = New-Object 'bool[]' $callList.Count
+    foreach ($st in $LogSteps) {
+        if ($null -eq $st) { continue }
+        $isDict = $st -is [System.Collections.IDictionary]
+        $kind = ""
+        $title = ""
+        $detail = ""
+        if ($isDict) {
+            if ($st.Contains('kind') -and $null -ne $st['kind']) { $kind = [string]$st['kind'] }
+            if ($st.Contains('title') -and $null -ne $st['title']) { $title = ([string]$st['title']).Trim() }
+            if ($st.Contains('detail') -and $null -ne $st['detail']) { $detail = ([string]$st['detail']).Trim() }
+        } else {
+            if ($st.PSObject.Properties['kind'] -and $null -ne $st.kind) { $kind = [string]$st.kind }
+            if ($st.PSObject.Properties['title'] -and $null -ne $st.title) { $title = ([string]$st.title).Trim() }
+            if ($st.PSObject.Properties['detail'] -and $null -ne $st.detail) { $detail = ([string]$st.detail).Trim() }
+        }
+        if ($kind -ne "tool" -or [string]::IsNullOrWhiteSpace($title) -or -not [string]::IsNullOrWhiteSpace($detail)) { continue }
+
+        for ($j = 0; $j -lt $callList.Count; $j++) {
+            if ($used[$j]) { continue }
+            $c = $callList[$j]
+            if ($null -eq $c) { continue }
+            $cName = if ($c -is [System.Collections.IDictionary]) {
+                if ($c.Contains('name') -and $null -ne $c['name']) { ([string]$c['name']).Trim() } else { "" }
+            } elseif ($c.PSObject.Properties['name'] -and $null -ne $c.name) {
+                ([string]$c.name).Trim()
+            } else { "" }
+            if ($cName -ne $title) { continue }
+
+            $cDetail = if ($c -is [System.Collections.IDictionary]) {
+                if ($c.Contains('detail') -and $null -ne $c['detail']) { [string]$c['detail'] } else { "" }
+            } elseif ($c.PSObject.Properties['detail'] -and $null -ne $c.detail) {
+                [string]$c.detail
+            } else { "" }
+            $used[$j] = $true
+            if ($isDict) {
+                $st['detail'] = $cDetail
+            } elseif ($st.PSObject.Properties['detail']) {
+                $st.detail = $cDetail
+            }
+            break
+        }
+    }
+    return @($LogSteps)
+}
+
+function Write-GeminiAgentStepsShape([string]$Path, $ResponseObj) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $null -eq $ResponseObj) { return }
+    try {
+        $dir = Split-Path -Parent $Path
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        $shapes = New-Object System.Collections.ArrayList
+        if ($ResponseObj.PSObject.Properties['steps'] -and $null -ne $ResponseObj.steps) {
+            foreach ($step in @($ResponseObj.steps)) {
+                if ($null -eq $step) { continue }
+                $stype = if ($step.PSObject.Properties['type'] -and $null -ne $step.type) { [string]$step.type } else { "" }
+                $keys = New-Object System.Collections.ArrayList
+                foreach ($prop in $step.PSObject.Properties) {
+                    $k = $prop.Name
+                    [void]$keys.Add($k)
+                    $v = $prop.Value
+                    if ($null -ne $v) {
+                        if ($v -is [System.Collections.IDictionary]) {
+                            foreach ($sk in $v.Keys) { [void]$keys.Add("$k.$sk") }
+                        } elseif ($v -is [System.Management.Automation.PSCustomObject]) {
+                            foreach ($sp in $v.PSObject.Properties) { [void]$keys.Add("$k.$($sp.Name)") }
+                        }
+                    }
+                }
+                [void]$shapes.Add([ordered]@{ type = $stype; keys = @($keys) })
+            }
+        }
+        $json = if ($shapes.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($shapes) -Compress -Depth 4 }
+        [System.IO.File]::WriteAllText($Path, $json, (New-Object System.Text.UTF8Encoding($false)))
+    } catch {
+        # 진단 기록 실패는 작업을 막지 않는다.
+    }
 }
 
 function Get-GeminiAgentProgressSteps($ResponseObj, [string[]]$Secrets) {
@@ -387,6 +699,52 @@ function Write-GeminiAgentProgressFile([string]$Path, [string]$TaskId, $Steps, [
     }
 }
 
+# 진행 단계({at, kind, title, detail}) 목록을 완료 기록(tasks.process / Read-AgyProcessSteps) 형식으로 바꾼다.
+function ConvertFrom-GeminiProgressSteps($Steps) {
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $Steps) { return @() }
+    $idx = 0
+    foreach ($st in @($Steps)) {
+        if ($null -eq $st) { continue }
+        $idx++
+        $at = ""
+        $title = ""
+        $detail = ""
+        if ($st -is [System.Collections.IDictionary]) {
+            if ($st.Contains('at') -and $null -ne $st['at']) { $at = [string]$st['at'] }
+            if ($st.Contains('title') -and $null -ne $st['title']) { $title = [string]$st['title'] }
+            if ($st.Contains('detail') -and $null -ne $st['detail']) { $detail = [string]$st['detail'] }
+        } else {
+            if ($st.PSObject.Properties['at'] -and $null -ne $st.at) { $at = [string]$st.at }
+            if ($st.PSObject.Properties['title'] -and $null -ne $st.title) { $title = [string]$st.title }
+            if ($st.PSObject.Properties['detail'] -and $null -ne $st.detail) { $detail = [string]$st.detail }
+        }
+        [void]$out.Add([ordered]@{
+            n      = $idx
+            at     = $at
+            ts     = ""
+            tool   = $title
+            detail = $detail
+            label  = ""
+            think  = ""
+        })
+    }
+    return @($out)
+}
+
+function Read-GeminiProgressFileAsProcess([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    try {
+        $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+        $obj = ConvertFrom-Json -InputObject $raw.TrimStart([char]0xFEFF) -ErrorAction Stop
+        if ($null -eq $obj -or -not $obj.PSObject.Properties['steps'] -or $null -eq $obj.steps) { return @() }
+        return @(ConvertFrom-GeminiProgressSteps $obj.steps)
+    } catch {
+        return @()
+    }
+}
+
 function Invoke-GeminiAgentTask {
     param(
         [Parameter(Mandatory = $true)]
@@ -403,6 +761,8 @@ function Invoke-GeminiAgentTask {
         [int]$MaxTotalTokens = 0,
         [int]$WorkerStartupWaitMs = 4000,
         [int]$PollIntervalMs = 5000,
+        # 진행 없음(작업자 로그 · steps · updated 변화 없음)이 이만큼 이어지면 멈춘 것으로 보고 취소한다. 0 이면 끈다.
+        [int]$StallSec = 240,
         [int]$HttpTimeoutSec = 60,
         [scriptblock]$HttpSender = $null,
         [string]$TaskId = ""
@@ -417,6 +777,11 @@ function Invoke-GeminiAgentTask {
         Status        = "error"
         Text          = ""
         TotalTokens   = $null
+        InputTokens   = $null
+        CachedTokens  = $null
+        OutputTokens  = $null
+        ThoughtTokens = $null
+        ToolUseTokens = $null
         HttpCode      = 0
         Error         = ""
         InteractionId = ""
@@ -424,6 +789,7 @@ function Invoke-GeminiAgentTask {
         ApiRequests   = 0
         ToolCalls     = 0
         HttpCalls     = 0
+        ProcessSteps  = @()
     }
 
     $resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $DataDir.Trim() } else { Get-GeminiDataDir }
@@ -442,7 +808,7 @@ function Invoke-GeminiAgentTask {
     }
 
     $baseUrl = "https://generativelanguage.googleapis.com/v1beta"
-    $agentId = "antigravity-preview-09-2026"
+    $agentId = "antigravity-preview-latest"
     $envId = ""
     $envKey = ""
     $workerProc = $null
@@ -602,10 +968,17 @@ function Invoke-GeminiAgentTask {
 
         $initialStatus = if ($interObj.PSObject.Properties['status'] -and $interObj.status) { ([string]$interObj.status).Trim() } else { "in_progress" }
         if ($initialStatus -and $initialStatus -ine "in_progress") {
+            Write-GeminiAgentStepsShape (Join-Path $logsDir ($logTag + ".steps-shape.json")) $interObj
             $result.HttpCode = [int]$interResp.StatusCode
             $result.Status = $initialStatus
             $result.Text = Get-GeminiAgentOutputText $interObj
-            $result.TotalTokens = Get-GeminiAgentTotalTokens $interObj
+            $usageBr = Get-GeminiAgentUsageBreakdown $interObj
+            $result.TotalTokens   = $usageBr.Total
+            $result.InputTokens   = $usageBr.Input
+            $result.CachedTokens  = $usageBr.Cached
+            $result.OutputTokens  = $usageBr.Output
+            $result.ThoughtTokens = $usageBr.Thought
+            $result.ToolUseTokens = $usageBr.ToolUse
             if ($initialStatus -ieq "completed") {
                 $result.Ok = $true
             } else {
@@ -619,6 +992,8 @@ function Invoke-GeminiAgentTask {
         $deadline = [DateTime]::UtcNow.AddSeconds($effectiveWaitSec)
         $pollFailures = 0
         $maxPollFailures = 3
+        $lastActivitySig = $null
+        $lastActivityAt = [DateTime]::UtcNow
         while ($true) {
             $cancelKind = ""
             if ($CancelFile -and (Test-Path -LiteralPath $CancelFile)) {
@@ -651,7 +1026,7 @@ function Invoke-GeminiAgentTask {
 
             if ($cancelKind) {
                 try {
-                    [void](Invoke-GeminiAgentHttp -Method "POST" -Uri "$baseUrl/interactions/$interactionId`:cancel" -ApiKey $effectiveApiKey -BodyJson "{}" -TimeoutSeconds $HttpTimeoutSec -HttpSender $HttpSender)
+                    [void](Invoke-GeminiAgentHttp -Method "POST" -Uri "$baseUrl/interactions/$interactionId/cancel" -ApiKey $effectiveApiKey -BodyJson "{}" -TimeoutSeconds $HttpTimeoutSec -HttpSender $HttpSender)
                 } catch {}
                 $result.Ok = $false
                 $result.Status = "cancelled"
@@ -703,11 +1078,37 @@ function Invoke-GeminiAgentTask {
                 return $result
             }
 
-            if ($progressPath) {
-                try {
-                    $allSteps = @(Get-GeminiAgentProgressSteps $pollObj $secrets)
-                    # 실행 중에는 응답에 steps 가 없으므로 작업자 로그의 도구 호출을 쓴다(시각은 로그 값 그대로).
-                    $logSteps = @(Get-GeminiAgentWorkerLogSteps $stderrLog $secrets)
+            $curStatus = if ($pollObj.PSObject.Properties['status'] -and $pollObj.status) { ([string]$pollObj.status).Trim() } else { "" }
+            $isTerminal = ($curStatus -ine "in_progress")
+
+            if ($isTerminal) {
+                Write-GeminiAgentStepsShape (Join-Path $logsDir ($logTag + ".steps-shape.json")) $pollObj
+            }
+
+            try {
+                $allSteps = @(Get-GeminiAgentProgressSteps $pollObj $secrets)
+                # 실행 중에는 응답에 steps 가 없으므로 작업자 로그의 도구 호출을 쓴다(시각은 로그 값 그대로).
+                $logSteps = @(Get-GeminiAgentWorkerLogSteps $stderrLog $secrets)
+                if ($isTerminal) {
+                    if ($logSteps.Count -gt $progressSeen) {
+                        for ($pi = $progressSeen; $pi -lt $logSteps.Count; $pi++) { [void]$progressSteps.Add($logSteps[$pi]) }
+                        $progressSeen = $logSteps.Count
+                    } elseif ($logSteps.Count -eq 0 -and $allSteps.Count -gt $progressSeen) {
+                        $nowAt = (Get-Date).ToString("HH:mm:ss")
+                        for ($pi = $progressSeen; $pi -lt $allSteps.Count; $pi++) {
+                            $allSteps[$pi]['at'] = $nowAt
+                            [void]$progressSteps.Add($allSteps[$pi])
+                        }
+                        $progressSeen = $allSteps.Count
+                    }
+                    $calls = @(Get-GeminiAgentResponseToolCalls $pollObj $secrets)
+                    if ($calls.Count -gt 0 -and $progressSteps.Count -gt 0) {
+                        [void](Merge-GeminiAgentToolDetails $progressSteps $calls)
+                    }
+                    if ($progressPath -and $progressSteps.Count -gt 0) {
+                        Write-GeminiAgentProgressFile $progressPath $progressTaskId $progressSteps $progressSeen
+                    }
+                } elseif ($progressPath) {
                     if ($logSteps.Count -gt $progressSeen -and $logSteps.Count -ge $allSteps.Count) {
                         for ($pi = $progressSeen; $pi -lt $logSteps.Count; $pi++) { [void]$progressSteps.Add($logSteps[$pi]) }
                         $progressSeen = $logSteps.Count
@@ -721,18 +1122,44 @@ function Invoke-GeminiAgentTask {
                         $progressSeen = $allSteps.Count
                         Write-GeminiAgentProgressFile $progressPath $progressTaskId $progressSteps $progressSeen
                     }
-                } catch {}
-            }
+                }
+            } catch {}
 
-            $curStatus = if ($pollObj.PSObject.Properties['status'] -and $pollObj.status) { ([string]$pollObj.status).Trim() } else { "" }
             if ($curStatus -ieq "in_progress") {
                 if ($workerProc -and $workerProc.HasExited) {
                     try {
-                        [void](Invoke-GeminiAgentHttp -Method "POST" -Uri "$baseUrl/interactions/$interactionId`:cancel" -ApiKey $effectiveApiKey -BodyJson "{}" -TimeoutSeconds $HttpTimeoutSec -HttpSender $HttpSender)
+                        [void](Invoke-GeminiAgentHttp -Method "POST" -Uri "$baseUrl/interactions/$interactionId/cancel" -ApiKey $effectiveApiKey -BodyJson "{}" -TimeoutSeconds $HttpTimeoutSec -HttpSender $HttpSender)
                     } catch {}
                     $result.Status = "error"
                     $result.Error = "작업자 프로세스가 실행 중 종료되었습니다."
                     return $result
+                }
+                # 멈춤 감지: 서버가 in_progress 만 돌려주는데 작업자 로그(도구 호출 등)와 응답 steps 가
+                # $StallSec 초 동안 그대로면 서버 쪽 에이전트가 멈춘 것으로 보고 취소한다(대기 한도까지 기다리지 않음).
+                if ($StallSec -gt 0) {
+                    $activitySig = ""
+                    try {
+                        $logLen = 0L
+                        foreach ($lp in @($stderrLog, $stdoutLog)) {
+                            if ($lp -and (Test-Path -LiteralPath $lp -PathType Leaf)) { $logLen += (Get-Item -LiteralPath $lp).Length }
+                        }
+                        $stepCount = if ($pollObj.PSObject.Properties['steps'] -and $null -ne $pollObj.steps) { @($pollObj.steps).Count } else { 0 }
+                        $updatedAt = if ($pollObj.PSObject.Properties['updated'] -and $pollObj.updated) { [string]$pollObj.updated } else { "" }
+                        $activitySig = "$logLen|$stepCount|$updatedAt"
+                    } catch {}
+                    if ($activitySig -ne $lastActivitySig) {
+                        $lastActivitySig = $activitySig
+                        $lastActivityAt = [DateTime]::UtcNow
+                    } elseif (([DateTime]::UtcNow - $lastActivityAt).TotalSeconds -ge $StallSec) {
+                        try {
+                            [void](Invoke-GeminiAgentHttp -Method "POST" -Uri "$baseUrl/interactions/$interactionId/cancel" -ApiKey $effectiveApiKey -BodyJson "{}" -TimeoutSeconds $HttpTimeoutSec -HttpSender $HttpSender)
+                        } catch {}
+                        $result.Ok = $false
+                        $result.Status = "cancelled"
+                        $result.CancelReason = "stalled"
+                        $result.Error = "에이전트가 ${StallSec}초 동안 진행이 없어 취소되었습니다."
+                        return $result
+                    }
                 }
                 continue
             }
@@ -740,7 +1167,13 @@ function Invoke-GeminiAgentTask {
             $result.HttpCode = [int]$pollResp.StatusCode
             $result.Status = if ($curStatus) { $curStatus } else { "error" }
             $result.Text = Get-GeminiAgentOutputText $pollObj
-            $result.TotalTokens = Get-GeminiAgentTotalTokens $pollObj
+            $usageBr = Get-GeminiAgentUsageBreakdown $pollObj
+            $result.TotalTokens   = $usageBr.Total
+            $result.InputTokens   = $usageBr.Input
+            $result.CachedTokens  = $usageBr.Cached
+            $result.OutputTokens  = $usageBr.Output
+            $result.ThoughtTokens = $usageBr.Thought
+            $result.ToolUseTokens = $usageBr.ToolUse
             if ($curStatus -ieq "completed") {
                 $result.Ok = $true
             } else {
@@ -758,7 +1191,16 @@ function Invoke-GeminiAgentTask {
             return $result
         }
     } finally {
-        if ($progressPath -and (Test-Path -LiteralPath $progressPath)) { Remove-Item -LiteralPath $progressPath -Force -ErrorAction SilentlyContinue }
+        if ($progressPath -and (Test-Path -LiteralPath $progressPath)) {
+            try {
+                $readProc = @(Read-GeminiProgressFileAsProcess $progressPath)
+                if ($readProc.Count -gt 0) { $result.ProcessSteps = $readProc }
+            } catch {}
+            Remove-Item -LiteralPath $progressPath -Force -ErrorAction SilentlyContinue
+        }
+        if (@($progressSteps).Count -gt @($result.ProcessSteps).Count) {
+            try { $result.ProcessSteps = @(ConvertFrom-GeminiProgressSteps $progressSteps) } catch {}
+        }
         if ($interactionHttpReceived) {
             try {
                 $usedTokens = if ($null -ne $result.TotalTokens) { [int64]$result.TotalTokens } else { 0L }
@@ -767,7 +1209,7 @@ function Invoke-GeminiAgentTask {
                 $result.ToolCalls = $toolCalls
                 $result.ApiRequests = 1 + $toolCalls
                 $result.HttpCalls = [int]$script:GeminiAgentHttpCalls
-                [void](Add-GeminiApiUsage -Model $agentId -Tokens $usedTokens -DataDir $resolvedDataDir -ApiRequests $result.ApiRequests -TaskId $TaskId)
+                [void](Add-GeminiApiUsage -Model $agentId -Tokens $usedTokens -DataDir $resolvedDataDir -ApiRequests $result.ApiRequests -TaskId $TaskId -Failed $(if (-not $result.Ok) { 1 } else { 0 }))
             } catch {}
         }
         Stop-GeminiAgentWorkerProcess $workerProc
@@ -778,6 +1220,189 @@ function Invoke-GeminiAgentTask {
         }
         if ($createdTempCwd -and $workCwd -and (Test-Path -LiteralPath $workCwd)) {
             Remove-Item -LiteralPath $workCwd -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-GeminiTextOutputText($ResponseObj) {
+    if ($null -eq $ResponseObj) { return "" }
+    if ($ResponseObj.PSObject.Properties['output_text'] -and -not [string]::IsNullOrWhiteSpace([string]$ResponseObj.output_text)) {
+        return [string]$ResponseObj.output_text
+    }
+    $fromSteps = Get-GeminiAgentOutputText $ResponseObj
+    if (-not [string]::IsNullOrWhiteSpace($fromSteps)) {
+        return $fromSteps
+    }
+    if ($ResponseObj.PSObject.Properties['outputs'] -and $null -ne $ResponseObj.outputs) {
+        $parts = New-Object System.Collections.ArrayList
+        foreach ($o in @($ResponseObj.outputs)) {
+            if ($null -eq $o) { continue }
+            $otype = if ($o.PSObject.Properties['type']) { [string]$o.type } else { "" }
+            if ($otype -and $otype -ne "text") { continue }
+            if ($o.PSObject.Properties['text'] -and $null -ne $o.text) {
+                [void]$parts.Add([string]$o.text)
+            }
+        }
+        if ($parts.Count -gt 0) { return ($parts -join "") }
+    }
+    return ""
+}
+
+function Invoke-GeminiTextTask {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Brief,
+        [string]$Model = "gemini-helium",
+        [string]$ThinkingLevel = "",
+        [int]$WaitSec = 180,
+        [string]$CancelFile = "",
+        [string]$DataDir = "",
+        [string]$ConfigDir = "",
+        [string]$ApiKey = "",
+        [int]$HttpTimeoutSec = 0,
+        [scriptblock]$HttpSender = $null,
+        [string]$TaskId = "",
+        [int]$Max503Retries = 0,
+        [int]$RetryDelayMs = 2000
+    )
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $script:GeminiAgentHttpCalls = 0
+    $result = [ordered]@{
+        Ok            = $false
+        Status        = "error"
+        Text          = ""
+        Output        = ""
+        TotalTokens   = $null
+        InputTokens   = $null
+        CachedTokens  = $null
+        OutputTokens  = $null
+        ThoughtTokens = $null
+        ToolUseTokens = $null
+        HttpCode      = 0
+        Error         = ""
+        ElapsedSec    = 0.0
+        InteractionId = ""
+        CancelReason  = ""
+        ApiRequests   = 0
+        ToolCalls     = 0
+        HttpCalls     = 0
+        ProcessSteps  = @()
+    }
+
+    $resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $DataDir.Trim() } else { Get-GeminiDataDir }
+    $effectiveApiKey = if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $ApiKey.Trim() } else { Get-GeminiApiKey -DataDir $resolvedDataDir }
+    $targetModel = if (-not [string]::IsNullOrWhiteSpace($Model)) { $Model.Trim() } else { "gemini-4-hydrogen" }
+    $effectiveTimeoutSec = if ($HttpTimeoutSec -gt 0) { $HttpTimeoutSec } else { [Math]::Max(1, [Math]::Min([Math]::Max(1, $WaitSec), 300)) }
+    $secrets = @($effectiveApiKey)
+    $httpReceived = $false
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($effectiveApiKey)) {
+            $result.Error = "Gemini API 키가 설정되어 있지 않습니다."
+            return $result
+        }
+        if ($CancelFile -and (Test-Path -LiteralPath $CancelFile)) {
+            $result.Status = "cancelled"
+            $result.CancelReason = "user"
+            $result.Error = "사용자 요청으로 취소되었습니다."
+            return $result
+        }
+
+        $uri = "https://generativelanguage.googleapis.com/v1beta/interactions"
+        $payload = [ordered]@{
+            model = $targetModel
+            input = $Brief
+            store = $false
+        }
+        $normThink = if ([string]::IsNullOrWhiteSpace($ThinkingLevel)) { "" } else { $ThinkingLevel.Trim().ToLowerInvariant() }
+        if ($normThink -in @("minimal", "low", "medium", "high", "xhigh")) {
+            # 공식 문서(whats-new-gemini-helium.md): minimal 은 gemini-helium 과 gemini-3.5-flash-lite 만 지원하며,
+            # gemini-4-hydrogen/neon/carbon 에 minimal 을 보내면 HTTP 400 이 발생하므로 low 로 안전하게 클램핑한다.
+            if ($normThink -eq "minimal" -and ($targetModel -notmatch '^(?i)gemini-(?:helium|3\.5-flash-lite)$')) {
+                $normThink = "low"
+            }
+            $payload["generation_config"] = [ordered]@{
+                thinking_level = $normThink
+            }
+        }
+        $bodyJson = ConvertTo-Json -InputObject $payload -Compress -Depth 6
+        $resp = $null
+        $maxAttempts = 1 + [Math]::Max(0, $Max503Retries)
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            if ($CancelFile -and (Test-Path -LiteralPath $CancelFile)) {
+                $result.Status = "cancelled"
+                $result.CancelReason = "user"
+                $result.Error = "사용자 요청으로 취소되었습니다."
+                return $result
+            }
+            try {
+                $resp = Invoke-GeminiAgentHttp -Method "POST" -Uri $uri -ApiKey $effectiveApiKey -BodyJson $bodyJson -TimeoutSeconds $effectiveTimeoutSec -HttpSender $HttpSender
+            } catch {
+                $result.Error = Protect-GeminiAgentSecret $_.Exception.Message $secrets
+                return $result
+            }
+            if ($resp.StatusCode -eq 503 -and $attempt -lt $maxAttempts) {
+                if ($RetryDelayMs -gt 0) {
+                    Start-Sleep -Milliseconds $RetryDelayMs
+                }
+                continue
+            }
+            break
+        }
+
+        if ($resp.StatusCode -gt 0) {
+            $httpReceived = $true
+            $result.HttpCode = [int]$resp.StatusCode
+        }
+        if ($resp.StatusCode -lt 200 -or $resp.StatusCode -ge 300) {
+            $result.Error = Get-GeminiAgentErrorMessage $resp.StatusCode $resp.Body $secrets
+            return $result
+        }
+
+        $respObj = $null
+        try {
+            $respObj = ConvertFrom-Json -InputObject ([string]$resp.Body).TrimStart([char]0xFEFF) -ErrorAction Stop
+        } catch {
+            $result.Error = "텍스트 모델 응답을 JSON 으로 해석하지 못했습니다."
+            return $result
+        }
+
+        if ($respObj.PSObject.Properties['id'] -and $respObj.id) {
+            $result.InteractionId = (([string]$respObj.id).Trim() -replace '^interactions/', '')
+        }
+        $usageBr = Get-GeminiAgentUsageBreakdown $respObj
+        $result.TotalTokens   = $usageBr.Total
+        $result.InputTokens   = $usageBr.Input
+        $result.CachedTokens  = $usageBr.Cached
+        $result.OutputTokens  = $usageBr.Output
+        $result.ThoughtTokens = $usageBr.Thought
+        $result.ToolUseTokens = $usageBr.ToolUse
+
+        $respStatus = if ($respObj.PSObject.Properties['status'] -and $respObj.status) { ([string]$respObj.status).Trim() } else { "completed" }
+        $outText = Get-GeminiTextOutputText $respObj
+        $result.Text = $outText
+        $result.Output = $outText
+
+        if ($respStatus -ieq "completed" -or [string]::IsNullOrWhiteSpace($respStatus)) {
+            $result.Status = "completed"
+            $result.Ok = $true
+        } else {
+            $result.Status = $respStatus
+            $result.Ok = $false
+            $result.Error = Get-GeminiAgentErrorMessage $resp.StatusCode $resp.Body $secrets
+        }
+        return $result
+    } finally {
+        $sw.Stop()
+        $result.ElapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        $result.HttpCalls = [int]$script:GeminiAgentHttpCalls
+        if ($httpReceived) {
+            try {
+                $usedTokens = if ($null -ne $result.TotalTokens) { [int64]$result.TotalTokens } else { 0L }
+                $result.ApiRequests = 1
+                [void](Add-GeminiApiUsage -Model $targetModel -Tokens $usedTokens -DataDir $resolvedDataDir -ApiRequests 1 -TaskId $TaskId -Failed $(if (-not $result.Ok) { 1 } else { 0 }))
+            } catch {}
         }
     }
 }

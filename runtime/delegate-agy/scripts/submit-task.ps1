@@ -772,17 +772,18 @@ function Get-BriefTierInfo([string]$Text, $CallerMeta = $null) {
         $rulesLibForSubmit = Join-Path $PSScriptRoot "sub\agy-rules.ps1"
         if (Test-Path -LiteralPath $rulesLibForSubmit -PathType Leaf) { . $rulesLibForSubmit }
     } catch {}
-    $model = ""; $session = ""; $hasCwd = $false; $cmd = ""; $mode = ""; $body = [string]$Text
+    $model = ""; $session = ""; $hasCwd = $false; $cmd = ""; $mode = ""; $account = ""; $body = [string]$Text
     while ($body.Length -gt 0) {
         $parts = $body -split "`r?`n", 2
         $line = $parts[0]
         if ($line -match '^\s*$') { }
-        elseif ($line -match '^﻿?@model:\s*(.+)$') { $model = $Matches[1].Trim() }
-        elseif ($line -match '^﻿?@session:\s*(.+)$') { $session = $Matches[1].Trim() }
-        elseif ($line -match '^﻿?@cwd:\s*(.+)$') { $hasCwd = $true }
-        elseif ($line -match '^﻿?@cmd:\s*(.+)$') { $cmd = $Matches[1].Trim() }
-        elseif ($line -match '^﻿?@mode:\s*(.+)$') { $mode = $Matches[1].Trim() }
-        elseif ($line -match '^﻿?@(raw|upgrade|reason):') { }
+        elseif ($line -match '^\ufeff?\s*@model:\s*(.+)$') { $model = $Matches[1].Trim() }
+        elseif ($line -match '^\ufeff?\s*@session:\s*(.+)$') { $session = $Matches[1].Trim() }
+        elseif ($line -match '^\ufeff?\s*@cwd:\s*(.+)$') { $hasCwd = $true }
+        elseif ($line -match '^\ufeff?\s*@cmd:\s*(.+)$') { $cmd = $Matches[1].Trim() }
+        elseif ($line -match '^\ufeff?\s*@mode:\s*(.+)$') { $mode = $Matches[1].Trim() }
+        elseif ($line -match '^\ufeff?\s*@account:\s*(.+)$') { $account = $Matches[1].Trim() }
+        elseif ($line -match '^\ufeff?\s*@[A-Za-z0-9_-]+\s*:') { }
         else { break }
         $body = if ($parts.Length -gt 1) { $parts[1] } else { "" }
     }
@@ -808,7 +809,11 @@ function Get-BriefTierInfo([string]$Text, $CallerMeta = $null) {
     if ($model) {
         $spec = Resolve-AgyModelSpec $model $cfg
         if ($spec) { $specKind = [string]$spec.Kind }
-        if ($spec -and $spec.Kind -eq "tier") { $tier = [string]$spec.Tier }
+        if ($spec -and $spec.Kind -eq "tier") {
+            $tier = [string]$spec.Tier
+            $resolvedModel = [string]$spec.Model
+            $waitSec = [int]$spec.WaitSec
+        }
         elseif ($spec -and $spec.Kind -eq "model") {
             $tier = [string]$spec.Tier
             $resolvedModel = [string]$spec.Model
@@ -825,7 +830,9 @@ function Get-BriefTierInfo([string]$Text, $CallerMeta = $null) {
         $resolvedModel = [string]$cfg.Tiers[$tier].Model
         $waitSec = [int]$cfg.Tiers[$tier].WaitSec
     }
-    if (-not $session -and $specKind -ne "model" -and (Get-Command Resolve-AgyCallerSameLevelSpec -ErrorAction SilentlyContinue)) {
+    $acctNorm = ([string]$account).Trim().ToLowerInvariant()
+    $isSubTarget = ($acctNorm -eq 'sub' -or $acctNorm -eq 'sub-auto' -or $acctNorm -match '^sub[a-z0-9_-]+$')
+    if (-not $session -and -not $isSubTarget -and $specKind -ne "model" -and (Get-Command Resolve-AgyCallerSameLevelSpec -ErrorAction SilentlyContinue)) {
         $matched = Resolve-AgyCallerSameLevelSpec $cfg @() $CallerMeta $model $tier $specKind
         if ($matched) {
             $tier = [string]$matched.Tier
@@ -836,7 +843,7 @@ function Get-BriefTierInfo([string]$Text, $CallerMeta = $null) {
     if ($cmdName -in @('swarm', 'run-workflow', 'boost')) {
         $waitSec = [Math]::Max($waitSec, 1200)
     }
-    return @{ Tier = $tier; Model = $resolvedModel; WaitSec = $waitSec; Cmd = $cmdDisplay; Mode = $modeName; Session = $session; HasModel = (-not [string]::IsNullOrWhiteSpace($model)) }
+    return @{ Tier = $tier; Model = $resolvedModel; WaitSec = $waitSec; Cmd = $cmdDisplay; Mode = $modeName; Session = $session; Account = $account; Kind = $specKind; HasModel = (-not [string]::IsNullOrWhiteSpace($model)) }
 }
 
 # 주계정이 꺼져 있고 부계정도 없을 때 이 지시문을 Gemini API 에이전트가 받을 수 있는지 본다.
@@ -856,7 +863,9 @@ function Test-SubmitApiOnlyEligible([string]$Text) {
         if (-not (Test-Path -LiteralPath $runnerLib -PathType Leaf)) { return @{ Eligible = $false; Reason = "no_runner_lib" } }
         . $runnerLib
         # @session 은 이어 갈 대화가 있을 수 있어 API(새 대화만 가능)로 보내지 않는다.
-        $elig = Test-GeminiApiAgentRoutingEligible -FirstModel ([string]$info.Model) -RequestedAccount $acct -Cmd ([string]$info.Cmd) -Mode ([string]$info.Mode) -ConversationId ([string]$info.Session)
+        $cwds = @(Get-TaskCwdsFromText $Text)
+        $firstCwd = if ($cwds.Count -gt 0) { [string]$cwds[0] } else { "" }
+        $elig = Test-GeminiApiAgentRoutingEligible -FirstModel ([string]$info.Model) -RequestedAccount $acct -Cmd ([string]$info.Cmd) -Mode ([string]$info.Mode) -ConversationId ([string]$info.Session) -Prompt $Text -Cwd $firstCwd -ModelTier ([string]$info.Tier)
         $elig['Model'] = [string]$info.Model
         return $elig
     } catch {
@@ -1136,7 +1145,7 @@ function Complete-CancelledTask([string]$Id, [string]$Reason, $Claim = $null) {
             $tPath = if ($hasBridgeTrCancel) { $bridgeTrCancel } else { Get-AgyTranscriptPath $agyHomeDir $convId }
             if ($tPath -and (Test-Path -LiteralPath $tPath -PathType Leaf)) {
                 $since = if ($session -and $startedDt) { $startedDt.AddSeconds(-5) } else { $null }
-                $processSteps = @((Read-AgyProcessSteps $tPath 0 1500 500 300 $since).Steps)
+                $processSteps = @((Read-AgyProcessSteps $tPath 0 1500 4000 300 $since).Steps)
             }
         } catch {}
     }
@@ -1355,7 +1364,33 @@ if ($ids.Count -eq 0) {
     } elseif ([Console]::IsInputRedirected) {
         $text = (Read-AllStdin).TrimStart([char]0xFEFF)
     }
+    if ($null -ne $text -and $text.IndexOf([char]0) -ge 0) {
+        $text = $text.Replace([string][char]0, '')
+        Write-SubmitErrorLine "[경고] 지시문에 NUL 문자(\0)가 들어 있어 제거했습니다. 셸 이스케이프(\0, \v 등)가 깨지지 않도록 작은따옴표 heredoc(<<'EOF' 또는 @'...'@)을 사용하세요."
+    }
     if (-not $text -or -not $text.Trim()) { Stop-WithCode 3 "지시문이 비었습니다. 표준입력(heredoc)이나 -File 로 지시문을 주세요." }
+    try {
+        $lintLib = Join-Path $PSScriptRoot "sub\agy-brief-lint.ps1"
+        if (Test-Path -LiteralPath $lintLib -PathType Leaf) {
+            . $lintLib
+            $splitDir = Split-AgyBriefDirectiveLines $text
+            if ($splitDir.Changed) {
+                $text = $splitDir.Text
+                $isKorean = ((Get-AgyReplyLanguage) -eq "Korean")
+                $prefix = if ($isKorean) { "[브리프 점검] " } else { "[Brief check] " }
+                $pairs = foreach ($orig in @($splitDir.Fixed)) {
+                    $pieces = @((Split-AgyBriefDirectiveLines $orig).Text -split "\r?\n")
+                    "$orig → " + ($pieces -join " / ")
+                }
+                $msg = if ($isKorean) {
+                    $prefix + "한 줄에 붙여 쓴 지시를 나눴습니다: " + ($pairs -join "; ")
+                } else {
+                    $prefix + "Split combined directive line: " + ($pairs -join "; ")
+                }
+                Write-SubmitErrorLine $msg
+            }
+        }
+    } catch {}
     if ($Model -or @($Cwd).Count -gt 0) {
         $hasHeaderCwd = $false
         $hasHeaderModel = $false
@@ -1499,7 +1534,7 @@ if ($ids.Count -eq 0) {
         if ($null -ne $updateGate) {
             Write-Output "===UPDATE_AVAILABLE==="
             Write-Output ("설치본 {0} · 최신 {1}" -f $updateGate.Installed, $updateGate.Latest)
-            Write-Output "업데이트: PowerShell 에서 irm https://raw.githubusercontent.com/samjil/agy-agent/main/install.ps1 | iex  (또는 뷰어 http://127.0.0.1:8787 의 업데이트 버튼)"
+            Write-Output "업데이트: PowerShell 에서 irm https://raw.githubusercontent.com/samjil/agy-agent/main/install.ps1 | iex  (또는 뷰어 http://127.0.0.1:44080 의 업데이트 버튼)"
             Write-Output "이 안내는 같은 버전에 24시간에 한 번만 나옵니다. 업데이트하지 않고 진행하려면 같은 위임을 다시 보내세요."
             $script:LastSubmitExitCode = 5
             return
@@ -1620,7 +1655,7 @@ if ($ids.Count -eq 0) {
                         $submitApiCfg = Get-GeminiApiConfig
                         $submitDataDir = (Get-AgyLayout $script:RuntimeDirResolved).DataDir
                         if ($submitApiCfg -and [bool]$submitApiCfg.TierDecision -and (Test-GeminiApiKeySet -DataDir $submitDataDir)) {
-                            $tierDisplay = "자동(Decision 1 판정, 규칙 판정 {0})" -f $tierInfo.Tier
+                            $tierDisplay = "자동(Decision 2 판정 우선, 규칙 폴백 {0})" -f $tierInfo.Tier
                         }
                     }
                 } catch {}
@@ -1899,7 +1934,7 @@ foreach ($id in $ids) {
                         $usedAcct = if ($qRow.PSObject.Properties['account'] -and $qRow.account) { [string]$qRow.account } else { "primary" }
                         $usedMod = if ($qRow.PSObject.Properties['model'] -and $qRow.model) { [string]$qRow.model } else { "" }
                         if ($usedAcct -eq "primary") {
-                            Write-SubmitErrorLine "[계정 폴백 경고] $id : 부계정($fbFrom) 한도 소진/미응답으로 주 계정($usedMod)으로 폴백 실행했습니다. 다음 턴 전에 switch-sub-agy.ps1 로 부계정 로그인을 교체하세요."
+                            Write-SubmitErrorLine "[계정 폴백 경고] $id : $fbFrom 한도 소진/미응답으로 주 계정($usedMod)에서 실행했습니다."
                         } else {
                             Write-SubmitErrorLine "[부계정 알림] $id : $fbFrom 한도 소진/미응답으로 $usedAcct($usedMod) 에서 실행되었습니다."
                         }
@@ -1982,7 +2017,7 @@ function Get-SubmitSubAccountStatus([string]$RuntimeDir = "") {
         $isAuthReq = ($null -ne $st -and [bool](Get-AgySubObjProp $st "auth_required" $false)) -or ($null -ne $qt -and [bool](Get-AgySubObjProp $qt "auth_required" $false))
         if ($isAuthReq) { continue }
         $rawModels = @(Get-AgySubSlotAvailableModels $lay)
-        $mList = @($rawModels | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^gemini-4-(hydrogen|neon|carbon)-(low|medium|high|xhigh)$' } | Select-Object -Unique)
+        $mList = @($rawModels | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^gemini-(?:helium|4-(?:hydrogen|neon|carbon))-(low|medium|high|xhigh)$' } | Select-Object -Unique)
         if ($mList.Count -eq 0) { continue }
         [void]$parts.Add(("{0}: {1}" -f $sid, ($mList -join ",")))
     }

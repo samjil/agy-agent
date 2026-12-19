@@ -26,6 +26,47 @@ function Test-AgyBriefLintEnabled {
     return -not ($v -match '^(?i:off|0|false|no)$')
 }
 
+# 한 줄에 붙여 쓴 위임 지시(@이름: 값 @이름2: 값2)를 워처가 읽을 수 있게 줄로 나눈다.
+# 맨 위 지시 줄 구역(빈 줄 건너뛰고 ^\s*\ufeff?@[A-Za-z]+\s*: 로 시작하는 줄들)만 보며, 첫 본문 줄부터는 손대지 않는다.
+function Split-AgyBriefDirectiveLines([string]$Text) {
+    if ([string]::IsNullOrEmpty($Text)) {
+        return @{ Text = [string]$Text; Changed = $false; Fixed = @() }
+    }
+    $eol = if ($Text -match "`r`n") { "`r`n" } else { "`n" }
+    $lines = ([string]$Text) -split "\r?\n"
+    $knownPattern = '(?<=\s)(?=@(?i:model|cwd|cmd|mode|session|reason|raw|upgrade|account|runner)\s*:)'
+    $outLines = New-Object System.Collections.ArrayList
+    $fixed = New-Object System.Collections.ArrayList
+    $changed = $false
+    $inHeader = $true
+    foreach ($line in $lines) {
+        if ($inHeader) {
+            if ($line -match '^\s*$') {
+                [void]$outLines.Add($line)
+                continue
+            }
+            if ($line -match '^\s*\ufeff?@[A-Za-z]+\s*:') {
+                $pieces = [regex]::Split($line, $knownPattern)
+                if ($pieces.Count -gt 1) {
+                    $changed = $true
+                    [void]$fixed.Add($line.Trim())
+                    foreach ($p in $pieces) {
+                        $tp = $p.Trim()
+                        if ($tp) { [void]$outLines.Add($tp) }
+                    }
+                } else {
+                    [void]$outLines.Add($line)
+                }
+                continue
+            }
+            $inHeader = $false
+        }
+        [void]$outLines.Add($line)
+    }
+    $resultText = if ($changed) { $outLines -join $eol } else { [string]$Text }
+    return @{ Text = $resultText; Changed = $changed; Fixed = @($fixed.ToArray()) }
+}
+
 # 지시문을 지시어 줄과 본문으로 나눈다(워처가 읽는 규칙: 맨 위의 `@이름: 값` 줄들, `@` 로 시작하지 않는 첫 줄부터가 본문).
 function Split-AgyBriefDirectives([string]$Text) {
     $directives = @{}

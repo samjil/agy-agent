@@ -82,6 +82,60 @@ function Update-SubAuthStatus([switch]$Force) {
     } catch {}
 }
 
+$script:PausedQuotaStamp = ""
+$script:PausedQuotaProc = $null
+# 꺼짐(pause.flag) 동안에도 로그인된 계정이면 quota-refresh.signal 을 받아 한도만 한 번 잰다. 워처는 띄우지 않는다.
+# 로그아웃(auth_required · signed_in=false)이면 신호를 그대로 두어 켜질 때 원래 흐름(깨움)에 맡긴다.
+function Invoke-PausedQuotaRefresh {
+    $sig = [string]$layout.QuotaRefreshSignal
+    if (-not [System.IO.File]::Exists($sig)) { $script:PausedQuotaStamp = ""; return }
+    $item = Get-Item -LiteralPath $sig -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return }
+    $stamp = "{0}|{1}" -f $item.Length, $item.LastWriteTimeUtc.Ticks
+    if ($stamp -eq $script:PausedQuotaStamp) { return }
+    if ($null -ne $script:PausedQuotaProc) {
+        $running = $false
+        try { $running = -not $script:PausedQuotaProc.HasExited } catch {}
+        if ($running) { return }
+        try { $script:PausedQuotaProc.Dispose() } catch {}
+        $script:PausedQuotaProc = $null
+    }
+    $state = Read-BridgeJson $layout.StateFile
+    if ($null -ne $state -and [bool](Get-AgySubObjProp $state "auth_required" $false)) { return }
+    $auth = Read-BridgeJson (Join-Path $layout.StatusDir "auth-status.json")
+    if ($null -ne $auth -and -not [bool](Get-AgySubObjProp $auth "signed_in" $true)) { return }
+
+    $workerPath = Join-Path $PSScriptRoot "agy-task-worker.ps1"
+    if (-not (Test-Path -LiteralPath $workerPath -PathType Leaf)) { return }
+    $usageArgs = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $workerPath,
+        "-SubSlot", $layout.SlotId,
+        "-SubBridgeDir", $bridgeRoot,
+        "-SubUsageTaskId", ("paused_" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()),
+        "-SubUsageSlotFile", $layout.QuotaFile
+    )
+    try {
+        $qpsi = New-Object System.Diagnostics.ProcessStartInfo
+        $qpsi.FileName = "powershell.exe"
+        $qpsi.Arguments = (@($usageArgs | ForEach-Object { ConvertTo-SupervisorArg ([string]$_) }) -join ' ')
+        $qpsi.UseShellExecute = $false
+        $qpsi.CreateNoWindow = $true
+        $qpsi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $qpsi.WorkingDirectory = [string]$layout.SlotRoot
+        $script:PausedQuotaProc = [System.Diagnostics.Process]::Start($qpsi)
+        Write-SupervisorLog "꺼짐 상태에서 quota-refresh.signal 감지 -> 한도만 측정"
+    } catch {
+        Write-SupervisorLog ("꺼짐 상태 한도 측정 시작 실패: " + $_.Exception.Message)
+    }
+    try {
+        Remove-Item -LiteralPath $sig -Force -ErrorAction Stop
+        $script:PausedQuotaStamp = ""
+    } catch {
+        # 지우지 못하면 같은 신호로 다시 재지 않게 표시만 남긴다.
+        $script:PausedQuotaStamp = $stamp
+    }
+}
+
 Write-SupervisorHeartbeat
 $script:InitialAuthWaitChecked = $false
 Update-SubAuthStatus -Force
@@ -93,6 +147,7 @@ while ($true) {
         if (Test-Path -LiteralPath $stopFlag) { break }
         Write-SupervisorHeartbeat
         Update-SubAuthStatus
+        Invoke-PausedQuotaRefresh
         Start-Sleep -Milliseconds $waitSleepMs
     }
     if (Test-Path -LiteralPath $stopFlag) { break }
@@ -176,6 +231,8 @@ while ($true) {
             if (-not (Test-Path -LiteralPath $layout.PauseFlag)) {
                 $wakeReason = Get-AgySubSupervisorWakeReason $layout $script:LastLaunchUtc
                 if ($wakeReason) { break }
+            } else {
+                Invoke-PausedQuotaRefresh
             }
             Start-Sleep -Milliseconds $idlePollMs
         }

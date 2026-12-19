@@ -771,15 +771,42 @@ function Get-AgyToolBody($call, [string]$Detail = "", [string]$Label = "") {
 
     switch ($n) {
         'edit_file' {
-            $old = & $getRaw $a 'Target'
-            $new = & $getRaw $a 'Replacement'
-            if ($old -ne "" -or $new -ne "") {
-                $body.edits = @([ordered]@{
-                    from = $null
-                    to   = $null
-                    old  = (Limit-AgyBodyText $old)
-                    new  = (Limit-AgyBodyText $new)
-                })
+            $editsList = New-Object System.Collections.ArrayList
+            $rawEdits = $null
+            if ($a -is [System.Collections.IDictionary]) {
+                if ($a.Contains('Edits')) { $rawEdits = $a['Edits'] }
+            } elseif ($a.PSObject.Properties['Edits']) {
+                $rawEdits = $a.Edits
+            }
+            if ($null -ne $rawEdits) {
+                foreach ($ch in @($rawEdits)) {
+                    if ($null -eq $ch) { continue }
+                    if ($editsList.Count -ge $script:AgyBodyMaxEdits) { break }
+                    $old = & $getRaw $ch 'Target'
+                    $new = & $getRaw $ch 'Replacement'
+                    if ($old -eq "" -and $new -eq "") { continue }
+                    [void]$editsList.Add([ordered]@{
+                        from = $null
+                        to   = $null
+                        old  = (Limit-AgyBodyText $old)
+                        new  = (Limit-AgyBodyText $new)
+                    })
+                }
+            }
+            if ($editsList.Count -eq 0) {
+                $old = & $getRaw $a 'Target'
+                $new = & $getRaw $a 'Replacement'
+                if ($old -ne "" -or $new -ne "") {
+                    [void]$editsList.Add([ordered]@{
+                        from = $null
+                        to   = $null
+                        old  = (Limit-AgyBodyText $old)
+                        new  = (Limit-AgyBodyText $new)
+                    })
+                }
+            }
+            if ($editsList.Count -gt 0) {
+                $body.edits = @($editsList)
             }
         }
         { $_ -in @('replace_file_content', 'multi_replace_file_content') } {
@@ -1042,7 +1069,7 @@ function Get-AgyTranscriptPath([string]$AgyHome, [string]$ConversationId) {
 #   한 위임의 과정이 1,500 단계를 넘으면 앞 300번과 뒤 1,200번을 남기고 가운데는 생략 표지([ordered]@{ skipped = N }) 하나로 접습니다.
 #   Since 를 주면 그 시각(로컬) 이전의 단계는 상한을 세기 전에 건너뜁니다(이어 보낸 세션에서 이번 위임만 볼 때).
 function Read-AgyProcessSteps {
-    param([string]$Path, [long]$FromOffset = 0, [int]$MaxSteps = 1500, [int]$ThinkingMax = 500, [int]$SayMax = 300, $Since = $null)
+    param([string]$Path, [long]$FromOffset = 0, [int]$MaxSteps = 1500, [int]$ThinkingMax = 4000, [int]$SayMax = 300, $Since = $null)
     $res = [ordered]@{ Steps = @(); Offset = $FromOffset }
     if (-not $Path) { return $res }
     $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
@@ -1479,7 +1506,7 @@ function Get-AgyCancelledWorkText([string]$AgyHome, [string]$ConversationId, $Si
     }
 
     # 1) 진행 단계 요약 (생략 표지 { skipped = N } 는 제외)
-    $rawSteps = @((Read-AgyProcessSteps $tp 0 1500 500 300 $Since).Steps)
+    $rawSteps = @((Read-AgyProcessSteps $tp 0 1500 4000 300 $Since).Steps)
     $steps = New-Object System.Collections.ArrayList
     foreach ($s in $rawSteps) {
         if ($null -eq $s) { continue }

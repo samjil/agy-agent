@@ -20,21 +20,22 @@ $script:AgyModelsScriptDir = $PSScriptRoot
 function Get-AgyModelsBuiltinConfig {
     return @{
         tiers = [ordered]@{
-            "quick"          = @{ model = "gemini-4-hydrogen-low";        fallback = @("gemini-4-hydrogen-medium", "gemini-4-neon-low");                               wait_sec = 180 }
-            "build"          = @{ model = "gemini-4-hydrogen-medium";     fallback = @("gemini-4-hydrogen-high", "gemini-4-neon-low");                                 wait_sec = 480 }
-            "build-high"     = @{ model = "gemini-4-hydrogen-high";       fallback = @("gemini-4-hydrogen-medium", "gemini-4-neon-medium");                            wait_sec = 600 }
-            "build-hard"     = @{ model = "gemini-4-neon-medium";         fallback = @("gemini-4-neon-high", "gemini-4-hydrogen-xhigh", "gemini-4-carbon-medium");     wait_sec = 720 }
-            "feature"        = @{ model = "gemini-pro-orchestrator-neon"; fallback = @("gemini-4-neon-high", "gemini-pro-orchestrator", "gemini-4-hydrogen-high");     wait_sec = 1200 }
-            "feature-carbon" = @{ model = "gemini-pro-orchestrator";      fallback = @("gemini-4-carbon-high", "gemini-pro-orchestrator-neon", "gemini-4-neon-high");  wait_sec = 1200 }
-            "think"          = @{ model = "gemini-4-neon-high";           fallback = @("gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-4-hydrogen-high");      wait_sec = 1200 }
-            "think-carbon"   = @{ model = "gemini-4-carbon-high";         fallback = @("gemini-4-carbon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh");         wait_sec = 1200 }
-            "deep"           = @{ model = "gemini-4-neon-xhigh";          fallback = @("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-xhigh");       wait_sec = 1200 }
+            "quick"          = @{ model = "gemini-helium-low";            fallback = @("gemini-helium-medium", "gemini-4-neon-low");                                 wait_sec = 180 }
+            "build"          = @{ model = "gemini-helium-medium";         fallback = @("gemini-helium-high", "gemini-4-neon-low");                                   wait_sec = 480 }
+            "build-high"     = @{ model = "gemini-helium-high";           fallback = @("gemini-helium-medium", "gemini-4-neon-medium");                              wait_sec = 600 }
+            "build-hard"     = @{ model = "gemini-4-neon-medium";         fallback = @("gemini-4-neon-high", "gemini-helium-xhigh", "gemini-4-carbon-medium");       wait_sec = 720 }
+            "feature"        = @{ model = "gemini-pro-orchestrator-neon"; fallback = @("gemini-4-neon-high", "gemini-pro-orchestrator", "gemini-helium-high");       wait_sec = 1200 }
+            "feature-carbon" = @{ model = "gemini-pro-orchestrator";      fallback = @("gemini-4-carbon-high", "gemini-pro-orchestrator-neon", "gemini-4-neon-high"); wait_sec = 1200 }
+            "think"          = @{ model = "gemini-4-neon-high";           fallback = @("gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-high");        wait_sec = 1200 }
+            "think-carbon"   = @{ model = "gemini-4-carbon-high";         fallback = @("gemini-4-carbon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh");       wait_sec = 1200 }
+            "deep"           = @{ model = "gemini-4-neon-xhigh";          fallback = @("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-xhigh");         wait_sec = 1200 }
         }
         escalate        = @{ "build" = "build-hard"; "build-high" = "build-hard"; "build-hard" = "deep" }
         auto            = @{ read = "quick"; write = "build" }
         aliases         = @{ low = "quick"; medium = "build"; high = "build-hard"; "think-argon" = "think-carbon"; "feature-argon" = "feature-carbon" }
         translate       = "quick"
         allowed         = @(
+            "gemini-helium-low", "gemini-helium-medium", "gemini-helium-high", "gemini-helium-xhigh",
             "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
             "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
             "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
@@ -522,15 +523,23 @@ function Get-AgyMissingTierModels($Config, [string[]]$Available) {
 }
 
 # 화면 · 로그용 짧은 이름(gemini- 접두사만 뺀다): gemini-4-hydrogen-xhigh -> 4-hydrogen-extra, gemini-4-neon-xhigh -> 4-neon-extra,
-# gemini-4-carbon-high -> 4-carbon-high, gemini-4-neon-medium -> 4-neon-medium, gemini-4-hydrogen (API) · antigravity-preview-09-2026 -> 4-hydrogen (API),
+# gemini-4-carbon-high -> 4-carbon-high, gemini-4-neon-medium -> 4-neon-medium,
+# gemini-4-hydrogen (Text) · gemini-4-hydrogen (Text) (API) -> 4-hydrogen (Text) (API),
+# gemini-4-hydrogen (API) · antigravity-preview-latest · antigravity-preview-09-2026 -> 4-hydrogen (API),
 # gemini-decision-1 -> decision-1 (API), gemini-3.5-flash-lite -> 3.5-flash-lite (API),
 # gemini-pro-orchestrator-neon -> orchestrator-neon, gemini-pro-orchestrator -> orchestrator-carbon,
 # gemini-pro-orchestrator-argon -> orchestrator-argon (예전 g1-pro -> orchestrator, gemini-3.8-flash-medium -> 3.8-flash-medium). 모르는 이름은 그대로.
 function Get-AgyModelShortName([string]$Model) {
     $m = ([string]$Model).Trim()
-    # Google AI Studio 한도 표의 이름. 기록에는 예전 문자열(gemini-4-hydrogen (API))이 그대로 남으므로 표시에서만 바꾼다.
-    if ($m -match '^(?i)(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-09-2026(?:\s*\(API\))?)$') { return "4-hydrogen (API)" }
-    if ($m -match '^(?i)gemini-(decision-1|3\.5-flash-lite)$') { return ("{0} (API)" -f $Matches[1].ToLowerInvariant()) }
+    # Google AI Studio 한도 표의 이름. 기록에는 예전 문자열(gemini-4-hydrogen (API), antigravity-preview-09-2026)이 그대로 남으므로 표시에서만 바꾼다.
+    if ($m -match '^(?i)gemini-helium\s*\(Text\)(?:\s*\(API\))?$') { return "helium (Text) (API)" }
+    if ($m -match '^(?i)gemini-helium\s*\(API\)$') { return "helium (API)" }
+    if ($m -match '^(?i)gemini-4-hydrogen\s*\(Text\)(?:\s*\(API\))?$') { return "4-hydrogen (Text) (API)" }
+    if ($m -match '^(?i)(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-(?:latest|09-2026)(?:\s*\(API\))?)$') { return "4-hydrogen (API)" }
+    if ($m -match '^(?i)gemini-(decision-[12]|3\.5-flash-lite)$') { return ("{0} (API)" -f $Matches[1].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-helium(?:-tiered)?-xhigh$') { return "helium-extra" }
+    if ($m -match '^(?i)gemini-helium(?:-tiered)?-(\w+)$') { return ("helium-{0}" -f $Matches[1].ToLowerInvariant()) }
+    if ($m -match '^(?i)gemini-helium(\s*\(API\))?$') { return ("helium{0}" -f $(if ($Matches[1]) { " (API)" } else { "" })) }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$') { return ("4-{0}-extra" -f $Matches[1].ToLowerInvariant()) }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-(\w+)$') { return ("4-{0}-{1}" -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()) }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$') { return ("4-{0}{1}" -f $Matches[1].ToLowerInvariant(), $(if ($Matches[2]) { " (API)" } else { "" })) }
@@ -584,11 +593,15 @@ function Resolve-AgyCallerSameLevelSpec($Config, [string[]]$Available = @(), $Ca
         if (-not $reqTrim) {
             if ($CurrentTier -eq "quick") { return $null }
             switch ($normModel) {
+                "gemini-helium-low"            { $targetTier = "quick" }
+                "gemini-helium-medium"         { $targetTier = "build" }
+                "gemini-helium-high"           { $targetTier = "build-high" }
+                "gemini-helium-xhigh"          { $targetTier = "build-high"; $customChain = @("gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium") }
                 "gemini-4-hydrogen-low"        { $targetTier = "quick" }
                 "gemini-4-hydrogen-medium"     { $targetTier = "build" }
                 "gemini-4-hydrogen-high"       { $targetTier = "build-high" }
-                "gemini-4-hydrogen-xhigh"      { $targetTier = "build-high"; $customChain = @("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium") }
-                "gemini-4-neon-low"            { $targetTier = "build-hard"; $customChain = @("gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-hydrogen-high") }
+                "gemini-4-hydrogen-xhigh"      { $targetTier = "build-high"; $customChain = @("gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium") }
+                "gemini-4-neon-low"            { $targetTier = "build-hard"; $customChain = @("gemini-4-neon-low", "gemini-4-neon-medium", "gemini-helium-high") }
                 "gemini-4-neon-medium"         { $targetTier = "build-hard" }
                 "gemini-4-neon-high"           { $targetTier = "think" }
                 "gemini-4-neon-xhigh"          { $targetTier = "deep" }
@@ -599,9 +612,9 @@ function Resolve-AgyCallerSameLevelSpec($Config, [string[]]$Available = @(), $Ca
                 "gemini-4-carbon-high"         { $targetTier = "think-carbon" }
             }
         } elseif ($CurrentTier -eq "build") {
-            if ($normModel -in @("gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh")) {
+            if ($normModel -in @("gemini-helium-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh")) {
                 $targetTier = "build-high"
-                $customChain = @("gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium")
+                $customChain = @("gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium")
             } elseif ($normModel -match '-(high|xhigh)$' -or $normModel -like 'gemini-pro-orchestrator*') {
                 $targetTier = "build-high"
             }

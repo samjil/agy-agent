@@ -19,7 +19,7 @@ if errorlevel 1 (
     exit /b 1
 )
 set "OPEN_BROWSER=1"
-set "PORT=8787"
+set "PORT=44080"
 set "EXPECT_PORT="
 for %%A in (%*) do (
     if defined EXPECT_PORT (
@@ -33,6 +33,6 @@ for %%A in (%*) do (
         if /i "%%~A"=="-Port" set "EXPECT_PORT=1"
     )
 )
-echo(%PORT%| findstr /r "^[0-9][0-9]*$" >nul || set "PORT=8787"
+echo(%PORT%| findstr /r "^[0-9][0-9]*$" >nul || set "PORT=44080"
 if "%OPEN_BROWSER%"=="1" start "" /b cmd /c "ping -n 2 127.0.0.1 >nul & start "" http://127.0.0.1:%PORT%"
 node --expose-gc "%~dp0server.mjs" %*

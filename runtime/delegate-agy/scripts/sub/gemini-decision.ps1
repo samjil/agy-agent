@@ -1,5 +1,6 @@
 ﻿# gemini-decision.ps1
-# Gemini Decision 1(gemini-decision-1) 으로 위임 단계를 자동 판정하고 판정 이력을 기록합니다.
+# Gemini Decision 2(gemini-decision-2) 원자적 다중 질문(Atomic 4-Question Batch)으로
+# 위임 단계(quick..deep)를 자동 판정·보정(Workhorse 는 Helium 단일)하고 판정 이력을 기록합니다.
 # dot-source 해서 씁니다: `. (Join-Path $PSScriptRoot "gemini-decision.ps1")`
 
 if (-not (Get-Command Get-GeminiApiKey -ErrorAction SilentlyContinue)) {
@@ -15,18 +16,45 @@ if (-not (Get-Command Add-GeminiApiUsage -ErrorAction SilentlyContinue)) {
     }
 }
 
-$script:GeminiDecisionInstructions = "아래는 코딩 에이전트에게 맡길 작업 지시문이다. 결과 품질을 지키면서 가장 싸고 빠른 단계를 고르라. 명세가 분명한 단순 작업에 비싼 단계를 고르지 말고, 어렵거나 범위가 넓은 작업에 싼 단계를 고르지 마라."
-
-$script:GeminiDecisionCriteriaMap = @{
-    "quick"          = "읽기 전용의 짧은 일 — 조회 · 요약 · 번역 · 형식 변환 · 짧은 질문"
-    "build"          = "명세가 분명한 단순 구현 — 보일러플레이트 · 단위 테스트 · 간단한 UI · 정해진 반복 수정(파일 몇 개)"
-    "build-high"     = "여러 파일이지만 명세가 분명하고 추론이 조금 더 필요한 구현"
-    "build-hard"     = "여러 파일 수정 · 리팩터링 · 디버깅 · 경계 상황이 많은 구현"
-    "feature"        = "에이전트가 스스로 작업을 나누고 계획해야 하는 여러 파일 기능 개발"
-    "feature-carbon" = "어려운 아키텍처 · 초기 설계까지 포함한 여러 파일 기능 개발"
-    "think"          = "읽기 전용 설계 검토 · 어려운 버그 원인 찾기 · 상의"
-    "think-carbon"   = "아키텍처 결정 · 원인을 모르는 여러 서비스 버그 · 어려운 레거시 로직 분석(가장 비쌈)"
-    "deep"           = "파일은 적지만 극단적 논리 — 알고리즘 · 동시성 · 파서 · 상태 기계 · 수치 정밀도 · 성능 목표"
+# 공식 Decisions API 권장 설계(Atomic checks, composed in code + 고정 배치 형태 유지):
+# 단일 요청에서 input 토큰은 1회만 과금되며, 직교하는 4개 원자 질문을 한 번에 평가해 코드에서 단계를 조합한다.
+function New-GeminiDecisionAtomicQuestions {
+    return [ordered]@{
+        is_read_only = [ordered]@{
+            type         = "noul"
+            instructions = "이 작업이 파일이나 저장소를 전혀 수정하지 않는 순수 읽기·조회·분석·요약·번역·질답 작업인가?"
+            criteria     = [ordered]@{
+                true_description  = "파일 생성·수정·삭제·커밋 없이 읽기, 검색, 분석, 요약, 번역, 설명, 질답만 수행함"
+                false_description = "코드·문서·설정 파일을 생성·수정·삭제하거나 상태를 바꾸는 구현·패치·리팩터링 작업임"
+            }
+        }
+        needs_deep_consultation = [ordered]@{
+            type         = "noul"
+            instructions = "원인 위치를 모르는 난해한 장애의 근본 원인 진단, 아키텍처 트레이드오프 설계, 또는 고위험 보안·마이그레이션 심층 자문이 핵심인가?"
+            criteria     = [ordered]@{
+                true_description  = "수정 위치나 해법이 미정인 복합 아키텍처 결정, 다중 모듈 원인 불명 버그 진단, 심층 설계 검토"
+                false_description = "대상과 목표가 정해져 있는 일반 조회·요약·구현·단위 테스트·리팩터링·명확한 버그 수정"
+            }
+        }
+        needs_autonomous_planning = [ordered]@{
+            type         = "noul"
+            instructions = "지시문에 파일별 변경 명세가 주어지지 않아 에이전트가 스스로 요구사항을 여러 파일 단위로 분해하고 하위 작업 계획을 세워 구현해야 하는 중대형 기능 개발인가?"
+            criteria     = [ordered]@{
+                true_description  = "여러 파일에 걸친 새 기능이나 중대형 리팩터링인데 구체적 파일별 수정 명세 없이 상위 목표만 주어져 자체 작업 분할·계획이 필요함"
+                false_description = "단일/소수 파일 작업이거나, 고칠 파일과 변경 내용(AS-IS/TO-BE)이 지시문에 이미 명시되어 있음"
+            }
+        }
+        reasoning_depth = [ordered]@{
+            type         = "score"
+            instructions = "이 작업을 오류 없이 완수하는 데 필요한 논리·추론 깊이를 0~3 단계로 평가하라."
+            criteria     = @(
+                "단순 조회 · 요약 · 번역 · 형식 변환 · 1~2줄 기계적 수정",
+                "명세가 분명한 일반 함수·컴포넌트 구현 · 단위 테스트 · 단일 모듈 수정",
+                "다중 파일 정합성 · 비동기/상태 경계 조건 · 까다로운 파서·정규식·리팩터링",
+                "극단적 난이도 — 복잡한 알고리즘 · 동시성/락 · 인증/보안/결제 · DB 마이그레이션 · 깊은 레거시 결합"
+            )
+        }
+    }
 }
 
 function Protect-GeminiDecisionSecret([string]$Text, [string[]]$Secrets) {
@@ -153,6 +181,185 @@ function ConvertTo-GeminiDecisionDouble($Val, [ref]$OutDouble) {
     return $true
 }
 
+function Get-GeminiDecisionNoulField($AnswersObj, [string]$Name) {
+    if ($null -eq $AnswersObj -or -not $AnswersObj.PSObject.Properties[$Name]) { return $null }
+    $ans = $AnswersObj.$Name
+    if ($null -eq $ans -or -not $ans.PSObject.Properties['noul']) { return $null }
+    $v = 0.0
+    if (-not (ConvertTo-GeminiDecisionDouble $ans.noul ([ref]$v))) { return $null }
+    if ($v -lt 0.0 -or $v -gt 1.0) { return $null }
+    $c = [Math]::Max($v, 1.0 - $v)
+    if ($ans.PSObject.Properties['confidence'] -and $null -ne $ans.confidence) {
+        $cv = 0.0
+        if (ConvertTo-GeminiDecisionDouble $ans.confidence ([ref]$cv)) {
+            if ($cv -ge 0.0 -and $cv -le 1.0) { $c = $cv }
+        }
+    }
+    return @{ Value = $v; Confidence = $c }
+}
+
+function Get-GeminiDecisionScoreField($AnswersObj, [string]$Name, [double]$MaxScore = 3.0) {
+    if ($null -eq $AnswersObj -or -not $AnswersObj.PSObject.Properties[$Name]) { return $null }
+    $ans = $AnswersObj.$Name
+    if ($null -eq $ans -or -not $ans.PSObject.Properties['score']) { return $null }
+    $s = 0.0
+    if (-not (ConvertTo-GeminiDecisionDouble $ans.score ([ref]$s))) { return $null }
+    if ($s -lt 0.0 -or $s -gt ($MaxScore + 0.001)) { return $null }
+    $probs = @()
+    if ($ans.PSObject.Properties['probabilities'] -and $null -ne $ans.probabilities) {
+        foreach ($pItem in @($ans.probabilities)) {
+            $pv = 0.0
+            if (ConvertTo-GeminiDecisionDouble $pItem ([ref]$pv)) { $probs += $pv }
+        }
+    }
+    $c = 0.75
+    if ($probs.Count -gt 0) {
+        $c = [double](($probs | Measure-Object -Maximum).Maximum)
+    }
+    if ($ans.PSObject.Properties['confidence'] -and $null -ne $ans.confidence) {
+        $cv = 0.0
+        if (ConvertTo-GeminiDecisionDouble $ans.confidence ([ref]$cv)) {
+            if ($cv -ge 0.0 -and $cv -le 1.0) { $c = $cv }
+        }
+    }
+    return @{ Score = [Math]::Min($MaxScore, [Math]::Max(0.0, $s)); Confidence = $c; Probabilities = $probs }
+}
+
+# 4개 원자 질문 응답을 결정론적 규칙으로 조합해 단계(Tier)와 분기 확신도를 산출한다. Workhorse 엔진은 항상 helium.
+function Resolve-GeminiAtomicTierDecision($Signals, [bool]$HasFolder, [string[]]$AllowedTiers) {
+    $engine = "helium"
+    $isRead = (-not $HasFolder) -or ([double]$Signals.IsReadOnly -ge 0.60)
+    $deep   = [double]$Signals.NeedsDeepConsultation
+    $plan   = [double]$Signals.NeedsAutonomousPlanning
+    $depth  = [double]$Signals.ReasoningDepth
+
+    $candidates = @()
+    $branchConf = 0.0
+
+    if ($isRead) {
+        if ($deep -ge 0.55 -or $depth -ge 2.0) {
+            if ($depth -ge 2.55 -and $deep -ge 0.70) {
+                $candidates = @("think-carbon", "think", "quick")
+            } else {
+                $candidates = @("think", "think-carbon", "quick")
+            }
+        } else {
+            $candidates = @("quick", "think")
+        }
+        if (-not $HasFolder) {
+            $branchConf = (0.50 * [double]$Signals.NeedsDeepConsultationConf) + (0.50 * [double]$Signals.ReasoningDepthConf)
+        } else {
+            $branchConf = (0.35 * [double]$Signals.IsReadOnlyConf) + (0.30 * [double]$Signals.NeedsDeepConsultationConf) + (0.35 * [double]$Signals.ReasoningDepthConf)
+        }
+    } else {
+        if ($plan -ge 0.60) {
+            if ($depth -ge 2.30 -or $deep -ge 0.65) {
+                $candidates = @("feature-carbon", "feature", "build-hard", "build-high", "build")
+            } else {
+                $candidates = @("feature", "feature-carbon", "build-hard", "build-high", "build")
+            }
+            $branchConf = (0.35 * [double]$Signals.IsReadOnlyConf) + (0.35 * [double]$Signals.NeedsAutonomousPlanningConf) + (0.30 * [double]$Signals.ReasoningDepthConf)
+        } elseif ($deep -ge 0.70 -and $depth -ge 2.55) {
+            $candidates = @("deep", "think-carbon", "build-hard", "build-high", "build")
+            $branchConf = (0.30 * [double]$Signals.IsReadOnlyConf) + (0.35 * [double]$Signals.NeedsDeepConsultationConf) + (0.35 * [double]$Signals.ReasoningDepthConf)
+        } else {
+            if ($depth -lt 1.35) {
+                $candidates = @("build", "build-high", "build-hard", "quick")
+            } elseif ($depth -lt 2.10) {
+                $candidates = @("build-high", "build", "build-hard")
+            } elseif ($depth -lt 2.65) {
+                $candidates = @("build-hard", "deep", "build-high", "build")
+            } else {
+                $candidates = @("deep", "build-hard", "build-high", "build")
+            }
+            $branchConf = (0.30 * [double]$Signals.IsReadOnlyConf) + (0.20 * [double]$Signals.NeedsAutonomousPlanningConf) + (0.50 * [double]$Signals.ReasoningDepthConf)
+        }
+    }
+
+    $branchConf = [Math]::Round([Math]::Max(0.0, [Math]::Min(1.0, $branchConf)), 4)
+    $matchedTier = ""
+    foreach ($cand in $candidates) {
+        foreach ($at in @($AllowedTiers)) {
+            if ($at -ieq $cand) {
+                $matchedTier = $at
+                break
+            }
+        }
+        if ($matchedTier) { break }
+    }
+
+    return @{
+        Tier       = $matchedTier
+        IdealTier  = if ($candidates.Count -gt 0) { [string]$candidates[0] } else { "" }
+        Engine     = $engine
+        Confidence = $branchConf
+    }
+}
+
+# 방식 ②: 호출자가 @model: <단계>(예: build, quick, build-high, build-hard)를 적었을 때
+# Decision 2 판정을 난이도 단계 보정에 반영한다(Workhorse 엔진은 항상 helium).
+# - 상위 전문 단계(feature, feature-carbon, think, think-carbon, deep) 명시 시에는 단계를 낮추지 않는다.
+# - 읽기 단계(quick) 명시 시에는 쓰기 단계로 바꾸지 않고, 심층 상담이 필요한 경우에만 think/think-carbon 으로 승격한다.
+# - 일반 구현 단계(build, build-high, build-hard) 명시 시에는 쓰기 단계 트랙 안에서 Decision 2 난이도에 맞춰 보정한다.
+function Resolve-GeminiRequestedTierRefinement {
+    param(
+        [string]$RequestedTier = "",
+        [string]$RawModelDirective = "",
+        $DecisionResult = $null,
+        [string[]]$AllowedTiers = @()
+    )
+    $req = ([string]$RequestedTier).Trim().ToLowerInvariant()
+
+    if ($null -eq $DecisionResult -or -not [bool]$DecisionResult.Ok -or [string]::IsNullOrWhiteSpace([string]$DecisionResult.Tier)) {
+        return @{
+            Applied       = $false
+            Tier          = $req
+            Engine        = "helium"
+            ChangedTier   = $false
+            ChangedEngine = $false
+        }
+    }
+
+    $decTier = ([string]$DecisionResult.Tier).Trim().ToLowerInvariant()
+    $conf = if ($DecisionResult.Contains('Confidence')) { [double]$DecisionResult.Confidence } else { 0.0 }
+
+    $finalTier = $req
+    $specialistTiers = @("feature", "feature-carbon", "think", "think-carbon", "deep")
+    $writeLadder = @("build", "build-high", "build-hard", "feature", "feature-carbon", "deep")
+
+    if ($req -in $specialistTiers) {
+        if ($req -eq "think" -and $decTier -eq "think-carbon" -and $conf -ge 0.70) {
+            $finalTier = "think-carbon"
+        } elseif ($req -eq "feature" -and $decTier -eq "feature-carbon" -and $conf -ge 0.70) {
+            $finalTier = "feature-carbon"
+        }
+    } elseif ($req -eq "quick") {
+        if ($decTier -in @("think", "think-carbon") -and $conf -ge 0.65) {
+            $finalTier = $decTier
+        }
+    } elseif ($req -in @("build", "build-high", "build-hard")) {
+        if ($decTier -in $writeLadder) {
+            if ($req -eq "build-hard" -and $decTier -in @("build", "build-high") -and $conf -lt 0.70) {
+                $finalTier = $req
+            } else {
+                $finalTier = $decTier
+            }
+        }
+    }
+
+    if (@($AllowedTiers).Count -gt 0 -and -not (@($AllowedTiers) -icontains $finalTier)) {
+        $finalTier = $req
+    }
+
+    return @{
+        Applied       = $true
+        Tier          = $finalTier
+        Engine        = "helium"
+        ChangedTier   = ($finalTier -ine $req)
+        ChangedEngine = $false
+    }
+}
+
 function Invoke-GeminiTierDecision {
     param(
         [string]$Text = "",
@@ -167,16 +374,19 @@ function Invoke-GeminiTierDecision {
 
     $result = [ordered]@{
         Ok            = $false
+        Model         = "gemini-decision-2"
         Tier          = ""
+        Engine        = "helium"
         Confidence    = 0.0
         Probabilities = @{}
+        Signals       = @{}
         Reason        = ""
         HttpCode      = 0
         Error         = ""
         TotalTokens   = $null
     }
 
-    $decisionModel = "gemini-decision-1"
+    $decisionModel = "gemini-decision-2"
     $decisionUri = "https://generativelanguage.googleapis.com/v1beta/decisions"
     $effectiveTimeout = if ($TimeoutSec -gt 0) { $TimeoutSec } else { 15 }
     $secrets = @()
@@ -185,9 +395,14 @@ function Invoke-GeminiTierDecision {
 
     try {
         $cfg = Get-GeminiApiConfig -ConfigDir $ConfigDir
+        if ($cfg -and $cfg.Contains('DecisionModel') -and -not [string]::IsNullOrWhiteSpace([string]$cfg['DecisionModel'])) {
+            $decisionModel = ([string]$cfg['DecisionModel']).Trim()
+        }
+        $result.Model = $decisionModel
+
         if ($cfg -and $cfg.Contains('TierDecision') -and -not [bool]$cfg['TierDecision']) {
             $result.Reason = "disabled"
-            $result.Error = "Gemini Decision 1 단계 판정이 설정에서 꺼져 있습니다."
+            $result.Error = "Gemini Decision 단계 판정이 설정에서 꺼져 있습니다."
             return $result
         }
 
@@ -211,11 +426,11 @@ function Invoke-GeminiTierDecision {
         $usedToday = if ($todayUsage -and $todayUsage.Contains('Requests')) { [int]$todayUsage['Requests'] } else { 0 }
         if ($usedToday -ge $rpdLimit) {
             $result.Reason = "rpd_limit_reached"
-            $result.Error = "Gemini Decision 1 일일 한도($rpdLimit회)에 도달했습니다."
+            $result.Error = "Gemini Decision ($decisionModel) 일일 한도($rpdLimit회)에 도달했습니다."
             return $result
         }
 
-        $minConfidence = 0.5
+        $minConfidence = 0.55
         if ($cfg -and $cfg.Contains('TierDecisionMinConfidence') -and $null -ne $cfg['TierDecisionMinConfidence']) {
             $parsedMinConf = 0.0
             if (ConvertTo-GeminiDecisionDouble $cfg['TierDecisionMinConfidence'] ([ref]$parsedMinConf)) {
@@ -237,16 +452,6 @@ function Invoke-GeminiTierDecision {
             return $result
         }
 
-        $criteria = [ordered]@{}
-        foreach ($tn in $cleanTiers) {
-            $lower = $tn.ToLowerInvariant()
-            if ($script:GeminiDecisionCriteriaMap.ContainsKey($lower)) {
-                $criteria[$tn] = $script:GeminiDecisionCriteriaMap[$lower]
-            } else {
-                $criteria[$tn] = "$tn 단계"
-            }
-        }
-
         $folderLine = if ($HasFolder) {
             "작업 폴더 접근: 있음(파일을 고칠 수 있음)"
         } else {
@@ -261,20 +466,14 @@ function Invoke-GeminiTierDecision {
         $payload = [ordered]@{
             model     = $decisionModel
             input     = $inputText
-            questions = [ordered]@{
-                tier = [ordered]@{
-                    type         = "choice"
-                    instructions = $script:GeminiDecisionInstructions
-                    criteria     = $criteria
-                }
-            }
+            questions = (New-GeminiDecisionAtomicQuestions)
         }
         $bodyJson = ConvertTo-Json -InputObject $payload -Compress -Depth 8
 
         $resp = Invoke-GeminiDecisionHttp -Method "POST" -Uri $decisionUri -ApiKey $effectiveApiKey -BodyJson $bodyJson -TimeoutSeconds $effectiveTimeout -HttpSender $HttpSender
         if ($null -eq $resp -or $resp.StatusCode -le 0) {
             $result.Reason = "exception"
-            $result.Error = "Decision 1 HTTP 응답을 받지 못했습니다."
+            $result.Error = "Decision API HTTP 응답을 받지 못했습니다."
             return $result
         }
 
@@ -304,65 +503,50 @@ function Invoke-GeminiTierDecision {
             return $result
         }
 
-        if ($null -eq $respObj) {
+        if ($null -eq $respObj -or -not ($respObj.PSObject.Properties['answers'] -and $null -ne $respObj.answers)) {
             $result.Reason = "bad_response"
-            $result.Error = "Decision 1 응답을 JSON 으로 해석하지 못했습니다."
+            $result.Error = "Decision API 응답에 answers 가 없습니다."
             return $result
         }
 
-        if (-not ($respObj.PSObject.Properties['answers'] -and $null -ne $respObj.answers -and $respObj.answers.PSObject.Properties['tier'] -and $null -ne $respObj.answers.tier)) {
+        $ansObj = $respObj.answers
+        $qRead   = Get-GeminiDecisionNoulField $ansObj "is_read_only"
+        $qDeep   = Get-GeminiDecisionNoulField $ansObj "needs_deep_consultation"
+        $qPlan   = Get-GeminiDecisionNoulField $ansObj "needs_autonomous_planning"
+        $qDepth  = Get-GeminiDecisionScoreField $ansObj "reasoning_depth" 3.0
+
+        if ($null -eq $qRead -or $null -eq $qDeep -or $null -eq $qPlan -or $null -eq $qDepth) {
             $result.Reason = "bad_response"
-            $result.Error = "Decision 1 응답에 answers.tier 가 없습니다."
+            $result.Error = "Decision API 응답에 필수 원자 질문(is_read_only · needs_deep_consultation · needs_autonomous_planning · reasoning_depth)이 누락되었습니다."
             return $result
         }
-        $tierAns = $respObj.answers.tier
-        if (-not ($tierAns.PSObject.Properties['choice'] -and -not [string]::IsNullOrWhiteSpace([string]$tierAns.choice))) {
-            $result.Reason = "bad_response"
-            $result.Error = "Decision 1 응답에 answers.tier.choice 가 없습니다."
-            return $result
-        }
-        $choice = ([string]$tierAns.choice).Trim()
 
-        $probs = [ordered]@{}
-        if ($tierAns.PSObject.Properties['probabilities'] -and $null -ne $tierAns.probabilities) {
-            foreach ($pp in $tierAns.probabilities.PSObject.Properties) {
-                $pk = ([string]$pp.Name).Trim()
-                if (-not $pk) { continue }
-                $pv = 0.0
-                if (ConvertTo-GeminiDecisionDouble $pp.Value ([ref]$pv)) {
-                    $probs[$pk] = $pv
-                }
-            }
+        $signals = [ordered]@{
+            IsReadOnly                  = [Math]::Round([double]$qRead.Value, 4)
+            IsReadOnlyConf              = [Math]::Round([double]$qRead.Confidence, 4)
+            NeedsDeepConsultation       = [Math]::Round([double]$qDeep.Value, 4)
+            NeedsDeepConsultationConf   = [Math]::Round([double]$qDeep.Confidence, 4)
+            NeedsAutonomousPlanning     = [Math]::Round([double]$qPlan.Value, 4)
+            NeedsAutonomousPlanningConf = [Math]::Round([double]$qPlan.Confidence, 4)
+            ReasoningDepth              = [Math]::Round([double]$qDepth.Score, 4)
+            ReasoningDepthConf          = [Math]::Round([double]$qDepth.Confidence, 4)
         }
-        $result.Probabilities = $probs
+        $result.Signals = $signals
 
-        $conf = 0.0
-        if ($tierAns.PSObject.Properties['confidence'] -and $null -ne $tierAns.confidence) {
-            $cv = 0.0
-            if (ConvertTo-GeminiDecisionDouble $tierAns.confidence ([ref]$cv)) {
-                $conf = $cv
-            }
-        }
+        $composed = Resolve-GeminiAtomicTierDecision $signals $HasFolder @($cleanTiers.ToArray())
+        $result.Engine = [string]$composed.Engine
+        $result.Confidence = [double]$composed.Confidence
 
-        $matchedTier = ""
-        foreach ($tn in $cleanTiers) {
-            if ($tn -ieq $choice) {
-                $matchedTier = $tn
-                break
-            }
-        }
-        if (-not $matchedTier) {
+        if (-not $composed.Tier) {
             $result.Reason = "invalid_tier"
-            $result.Confidence = $conf
-            $result.Error = Protect-GeminiDecisionSecret ("Decision 1 이 허용되지 않은 단계 '$choice' 를 선택했습니다.") $secrets
+            $result.Error = Protect-GeminiDecisionSecret ("Decision 2 조합 결과('$($composed.IdealTier)')가 허용된 단계 목록에 없습니다.") $secrets
             return $result
         }
 
-        $result.Tier = $matchedTier
-        $result.Confidence = $conf
-        if ($conf -lt $minConfidence) {
+        $result.Tier = [string]$composed.Tier
+        if ($result.Confidence -lt $minConfidence) {
             $result.Reason = "low_confidence"
-            $result.Error = "Decision 1 확신도($($conf.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)))가 기준($minConfidence) 미만입니다."
+            $result.Error = "Decision 2 확신도($($result.Confidence.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)))가 기준($minConfidence) 미만입니다."
             return $result
         }
 
@@ -378,7 +562,8 @@ function Invoke-GeminiTierDecision {
         if ($httpResponseReceived) {
             try {
                 $usedTokens = if ($null -ne $result.TotalTokens) { [int64]$result.TotalTokens } else { 0L }
-                [void](Add-GeminiApiUsage -Model $decisionModel -Tokens $usedTokens -DataDir $resolvedDataDir)
+                $decisionFailed = if (-not $result.Ok -and [string]$result.Reason -ne 'low_confidence') { 1 } else { 0 }
+                [void](Add-GeminiApiUsage -Model $decisionModel -Tokens $usedTokens -DataDir $resolvedDataDir -Failed $decisionFailed)
             } catch {}
         }
     }
@@ -390,7 +575,9 @@ function Write-GeminiTierDecisionRecord {
         [string]$Requested = "",
         $Result = $null,
         [string]$Mode = "auto",
-        [string]$RuntimeDir = ""
+        [string]$RuntimeDir = "",
+        [string]$AppliedTier = "",
+        [string]$AppliedEngine = ""
     )
     try {
         if ([string]::IsNullOrWhiteSpace($RuntimeDir)) { return }
@@ -401,45 +588,73 @@ function Write-GeminiTierDecisionRecord {
         $path = Join-Path $logsDir "tier-decisions.jsonl"
 
         $decided = ""
+        $engine = ""
+        $model = "gemini-decision-2"
         $conf = 0.0
         $ok = $false
         $reason = ""
+        $httpCode = 0
+        $errText = ""
         $tokens = 0L
+        $signals = $null
+
+        $getField = {
+            param($obj, [string]$name)
+            if ($null -eq $obj) { return $null }
+            if ($obj -is [System.Collections.IDictionary]) {
+                if ($obj.Contains($name)) { return $obj[$name] }
+                return $null
+            }
+            if ($obj.PSObject.Properties[$name]) { return $obj.$name }
+            return $null
+        }
 
         if ($null -ne $Result) {
-            if ($Result -is [System.Collections.IDictionary]) {
-                if ($Result.Contains('Tier') -and $null -ne $Result['Tier']) { $decided = [string]$Result['Tier'] }
-                if ($Result.Contains('Confidence') -and $null -ne $Result['Confidence']) { $conf = [double]$Result['Confidence'] }
-                if ($Result.Contains('Ok') -and $null -ne $Result['Ok']) { $ok = [bool]$Result['Ok'] }
-                if ($Result.Contains('Reason') -and $null -ne $Result['Reason']) { $reason = [string]$Result['Reason'] }
-                if ($Result.Contains('TotalTokens') -and $null -ne $Result['TotalTokens']) {
-                    $t = 0L
-                    if ([int64]::TryParse([string]$Result['TotalTokens'], [ref]$t)) { $tokens = $t }
-                }
-            } else {
-                if ($Result.PSObject.Properties['Tier'] -and $null -ne $Result.Tier) { $decided = [string]$Result.Tier }
-                if ($Result.PSObject.Properties['Confidence'] -and $null -ne $Result.Confidence) { $conf = [double]$Result.Confidence }
-                if ($Result.PSObject.Properties['Ok'] -and $null -ne $Result.Ok) { $ok = [bool]$Result.Ok }
-                if ($Result.PSObject.Properties['Reason'] -and $null -ne $Result.Reason) { $reason = [string]$Result.Reason }
-                if ($Result.PSObject.Properties['TotalTokens'] -and $null -ne $Result.TotalTokens) {
-                    $t = 0L
-                    if ([int64]::TryParse([string]$Result.TotalTokens, [ref]$t)) { $tokens = $t }
-                }
+            $vTier = & $getField $Result 'Tier'
+            if ($null -ne $vTier) { $decided = [string]$vTier }
+            $vEng = & $getField $Result 'Engine'
+            if ($null -ne $vEng) { $engine = [string]$vEng }
+            $vMod = & $getField $Result 'Model'
+            if ($null -ne $vMod -and -not [string]::IsNullOrWhiteSpace([string]$vMod)) { $model = [string]$vMod }
+            $vConf = & $getField $Result 'Confidence'
+            if ($null -ne $vConf) { $conf = [double]$vConf }
+            $vOk = & $getField $Result 'Ok'
+            if ($null -ne $vOk) { $ok = [bool]$vOk }
+            $vReason = & $getField $Result 'Reason'
+            if ($null -ne $vReason) { $reason = [string]$vReason }
+            $vHttp = & $getField $Result 'HttpCode'
+            if ($null -ne $vHttp) { [void][int]::TryParse([string]$vHttp, [ref]$httpCode) }
+            $vErr = & $getField $Result 'Error'
+            if ($null -ne $vErr) { $errText = [string]$vErr }
+            $vTok = & $getField $Result 'TotalTokens'
+            if ($null -ne $vTok) {
+                $t = 0L
+                if ([int64]::TryParse([string]$vTok, [ref]$t)) { $tokens = $t }
             }
+            $signals = & $getField $Result 'Signals'
         }
 
+        $finalDecided = if (-not [string]::IsNullOrWhiteSpace($AppliedTier)) { $AppliedTier } else { $decided }
+        $finalEngine = if (-not [string]::IsNullOrWhiteSpace($AppliedEngine)) { $AppliedEngine } else { $engine }
+
         $entry = [ordered]@{
-            ts         = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
-            task_id    = [string]$TaskId
-            mode       = [string]$Mode
-            requested  = [string]$Requested
-            decided    = $decided
-            confidence = $conf
-            ok         = $ok
-            reason     = $reason
-            tokens     = $tokens
+            ts          = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+            task_id     = [string]$TaskId
+            model       = $model
+            mode        = [string]$Mode
+            requested   = [string]$Requested
+            decided     = $finalDecided
+            raw_decided = $decided
+            engine      = $finalEngine
+            confidence  = $conf
+            ok          = $ok
+            reason      = $reason
+            http_code   = $httpCode
+            error       = $errText
+            tokens      = $tokens
+            signals     = $signals
         }
-        $line = ConvertTo-Json -InputObject $entry -Compress
+        $line = ConvertTo-Json -InputObject $entry -Compress -Depth 6
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         for ($try = 0; $try -lt 5; $try++) {
             try {

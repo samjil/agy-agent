@@ -94,6 +94,19 @@ if ((Test-Path -LiteralPath (Join-Path $subCfgDirUninst "models.local.json") -Pa
             }
             $sharedDelDir = if ($uninstCfg.SubAccounts.SharedDelegateDir) { [string]$uninstCfg.SubAccounts.SharedDelegateDir } else { "C:\ProgramData\samjil\delegate-agy" }
             Write-Host "[i] 공용 부계정 스크립트($sharedDelDir) 정리가 필요하면 관리자 PowerShell에서 삭제해 주세요." -ForegroundColor Cyan
+            # Windows 계정은 남기므로 로그인 화면에서 숨겼던 설정은 되돌린다(HKLM 이라 관리자 권한이 없으면 안내만)
+            $logonListKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList"
+            foreach ($slot in @($uninstCfg.SubAccounts.Slots)) {
+                $wu = [string]$slot.WindowsUser
+                if (-not $wu -or -not (Test-Path -LiteralPath $logonListKey)) { continue }
+                if ($null -eq (Get-ItemProperty -LiteralPath $logonListKey -Name $wu -ErrorAction SilentlyContinue)) { continue }
+                try {
+                    Remove-ItemProperty -LiteralPath $logonListKey -Name $wu -ErrorAction Stop
+                    Write-Host "[+] 로그인 화면 숨김 해제: $wu" -ForegroundColor Green
+                } catch {
+                    Write-Host "[i] 로그인 화면 숨김($wu) 해제는 관리자 PowerShell에서 실행해 주세요: Remove-ItemProperty -Path '$logonListKey' -Name '$wu'" -ForegroundColor Yellow
+                }
+            }
             Write-Host "[i] 부계정 작업 이력($subBridgeRoot) 과 Windows 계정은 데이터 보존을 위해 남겼습니다." -ForegroundColor Cyan
         }
     } catch {}

@@ -615,7 +615,7 @@ function New-QaRecordFromRow($r, [string]$QuestionPath = "", [string]$ExplicitTr
                 $since = $tsDate.AddSeconds(-($el + 5))
             } catch {}
         }
-        $processSteps = @((Read-AgyProcessSteps $tPath 0 $QaProcessMaxSteps 500 300 $since).Steps)
+        $processSteps = @((Read-AgyProcessSteps $tPath 0 $QaProcessMaxSteps 4000 300 $since).Steps)
     }
 
     $rowDict = [ordered]@{
@@ -778,7 +778,7 @@ function Save-TaskFinishModels([string]$TaskId, $Row, $ProcessSteps = $null, [st
 # 작업자가 작업 하나를 끝낼 때의 마무리: 지시파일을 processed 로 옮기고, 그 작업의 행(사용량 행은 Write-UsageRow 가 먼저 넣었다)에
 # 질문·답·과정을 채운다. 작업자는 작업마다 새 프로세스라 전체 기록을 읽지 않고 이 한 건만 다룬다.
 # 사용량 행이 없거나 채우다 오류가 나면 미완료 작업 전체를 채우는 보충(Update-QAReport)으로 물러선다.
-function Complete-TaskQaRecord([string]$TaskId, [string]$SourcePath, [string]$DonePath, [string]$ExplicitTranscriptPath = "", $ExplicitModels = $null, $ExplicitContextTokens = $null, $ExplicitContextSize = $null) {
+function Complete-TaskQaRecord([string]$TaskId, [string]$SourcePath, [string]$DonePath, [string]$ExplicitTranscriptPath = "", $ExplicitModels = $null, $ExplicitContextTokens = $null, $ExplicitContextSize = $null, $ExplicitProcess = $null) {
     if ($SourcePath -and (Test-Path -LiteralPath $SourcePath)) {
         Move-Item -LiteralPath $SourcePath -Destination $DonePath -Force
     }
@@ -805,6 +805,10 @@ function Complete-TaskQaRecord([string]$TaskId, [string]$SourcePath, [string]$Do
         }
         if ($script:OverwroteDeadClaimTaskId -eq $TaskId) { $script:OverwroteDeadClaimTaskId = "" }
         $rec = New-QaRecordFromRow $row $DonePath $ExplicitTranscriptPath
+        $hasRecProcess = ($rec.Contains('process') -and $null -ne $rec['process'] -and @($rec['process']).Count -gt 0)
+        if (-not $hasRecProcess -and $null -ne $ExplicitProcess -and @($ExplicitProcess).Count -gt 0) {
+            $rec['process'] = @($ExplicitProcess)
+        }
         $writeMode = if ($overwriteDeadClaim) { 'Upsert' } else { 'FillIfIncomplete' }
         if ((Write-QaRecordToDb $AgyDbPath $rec $writeMode) -eq 'pending') { Log "기록을 DB 에 바로 쓰지 못해 pending 폴더에 두었습니다: $TaskId" }
         $rowAcct = if ($row.PSObject.Properties['account'] -and $row.account) { [string]$row.account } else { "primary" }
@@ -1014,10 +1018,12 @@ $AgyConversationWindowSeconds = 120
 #
 # 반환: @{ TimedOut = $true/$false; Raw = <agy 표준출력(문자열)> }
 function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [string]$initialProbeState = "") {
-    # agy 에 넘길 인자 하나를 명령줄 조각으로 만든다(공백·따옴표·끝의 역슬래시를 Windows 규칙대로 감싼다).
+    # agy 에 넘길 인자 하나를 명령줄 조각으로 만든다(공백·따옴표·끝의 역슬래시를 Windows 규칙대로 감싸고, CreateProcessW 명령줄 절단을 막기 위해 NUL 을 제거한다).
     function ConvertTo-AgyCommandLineArg([string]$Arg) {
         if ($null -eq $Arg) { return '""' }
-        if ($Arg.Length -gt 0 -and $Arg -notmatch '[\s"]') { return $Arg }
+        if ($Arg.IndexOf([char]0) -ge 0) { $Arg = $Arg.Replace([string][char]0, '') }
+        if ($Arg.Length -eq 0) { return '""' }
+        if ($Arg -notmatch '[\s"]') { return $Arg }
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.Append('"')
         $backslashes = 0
@@ -1391,6 +1397,8 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
     }
     # 끝났다: 남은 출력을 마저 받는다(비동기로 읽던 스트림이 닫힐 때까지).
     try { $proc.WaitForExit() } catch {}
+    $exitCode = $null
+    try { $exitCode = [int]$proc.ExitCode } catch { $exitCode = $null }
     if ($script:IsSubWatcher -and $convId -and $script:CurrentTaskId) {
         [void](Sync-SubTranscriptMirror $agyHome $convId $script:CurrentTaskId $lastMirrorLen)
     }
@@ -1408,10 +1416,10 @@ function Invoke-AgyOnce($agyArgs, $errFile, $workDir, [string]$marker = "", [str
     # Claude 의 점검 루프는 비어 있지 않은 error.log 를 보면 "오류"로 끝내므로, 성공했는데 agy 가 남긴 잡음(stderr)이
     # 응답 파일보다 먼저 보이면 잘못된 오류가 된다.
     if ([string]::IsNullOrWhiteSpace($outText)) {
-        return @{ TimedOut = $false; Raw = $null; StdErr = $errText; ConversationId = $convId }
+        return @{ TimedOut = $false; Raw = $null; StdErr = $errText; ConversationId = $convId; ExitCode = $exitCode }
     }
     # 하나의 문자열로 돌려준다(줄 배열로 넘기면 ConvertFrom-Json 이 줄마다 따로 해석해 배열이 되어 필드를 못 읽는다).
-    return @{ TimedOut = $false; Raw = $outText.Trim(); StdErr = $errText; ConversationId = $convId }
+    return @{ TimedOut = $false; Raw = $outText.Trim(); StdErr = $errText; ConversationId = $convId; ExitCode = $exitCode }
 }
 
 # $conversationId가 없으면: 모델 순서($modelChain, 단계의 주 모델 + 폴백)를 차례로 시도합니다.
@@ -1445,9 +1453,10 @@ function Get-AgyPromptMarker([string]$Prompt) {
 }
 
 # 이 지시문을 어떤 방식으로 넘길지 정한다. OtherMarkers: 지금 도는 다른 작업들의 표식, OtherCount: 지금 도는 다른 작업 수.
-# 돌려주는 값: @{ Mode = 'inline'|'file'; Marker = <인라인일 때의 표식>; Reason = 'long'|'at'|'marker'|'no-marker'|'' }
+# 돌려주는 값: @{ Mode = 'inline'|'file'; Marker = <인라인일 때의 표식>; Reason = 'long'|'nul'|'at'|'marker'|'no-marker'|'' }
 function Get-AgyPromptDelivery([string]$Prompt, [string[]]$OtherMarkers, [int]$OtherCount) {
     if ($Prompt.Length -gt $InlinePromptMaxChars) { return @{ Mode = 'file'; Marker = ''; Reason = 'long' } }
+    if ($Prompt.IndexOf([char]0) -ge 0) { return @{ Mode = 'file'; Marker = ''; Reason = 'nul' } }
     if ($Prompt.TrimStart().StartsWith('@')) { return @{ Mode = 'file'; Marker = ''; Reason = 'at' } }
     $marker = Get-AgyPromptMarker $Prompt
     if (-not $marker) {
@@ -1474,6 +1483,78 @@ function Get-OtherRunningMarkers([string]$ExceptTaskId) {
         }
     }
     return @{ Markers = $markers; Total = $total }
+}
+
+function ConvertFrom-AgyJsonOutput([string]$RawText) {
+    if ([string]::IsNullOrWhiteSpace($RawText)) { return $null }
+    $trimmed = $RawText.Trim()
+    try {
+        $direct = $trimmed | ConvertFrom-Json -ErrorAction Stop
+        if ($direct -is [System.Management.Automation.PSCustomObject]) { return $direct }
+    } catch {}
+    # 표준출력 앞뒤에 경고/로그 줄이 섞여 나온 경우 마지막 JSON 객체 줄 또는 '{' 시작 블록에서 추출을 시도한다.
+    $lines = @($trimmed -split "`r?`n")
+    for ($li = $lines.Count - 1; $li -ge 0; $li--) {
+        $ln = $lines[$li].Trim()
+        if ($ln.StartsWith('{') -and $ln.EndsWith('}')) {
+            try {
+                $obj = $ln | ConvertFrom-Json -ErrorAction Stop
+                if ($obj -is [System.Management.Automation.PSCustomObject] -and (
+                    $null -ne $obj.PSObject.Properties['status'] -or
+                    $null -ne $obj.PSObject.Properties['response'] -or
+                    $null -ne $obj.PSObject.Properties['error'] -or
+                    $null -ne $obj.PSObject.Properties['conversation_id']
+                )) {
+                    return $obj
+                }
+            } catch {}
+        }
+    }
+    $braceMatches = [regex]::Matches($trimmed, '(?m)^[ \t]*\{')
+    for ($bi = $braceMatches.Count - 1; $bi -ge 0; $bi--) {
+        $sub = $trimmed.Substring($braceMatches[$bi].Index).Trim()
+        try {
+            $obj2 = $sub | ConvertFrom-Json -ErrorAction Stop
+            if ($obj2 -is [System.Management.Automation.PSCustomObject] -and (
+                $null -ne $obj2.PSObject.Properties['status'] -or
+                $null -ne $obj2.PSObject.Properties['response'] -or
+                $null -ne $obj2.PSObject.Properties['error'] -or
+                $null -ne $obj2.PSObject.Properties['conversation_id']
+            )) {
+                return $obj2
+            }
+        } catch {}
+    }
+    return $null
+}
+
+function Format-AgyNonJsonErrorMessage($Call, [string]$RawText) {
+    $exitPart = if ($null -ne $Call -and $Call.ContainsKey('ExitCode') -and $null -ne $Call.ExitCode) { "종료코드 $($Call.ExitCode)" } else { "" }
+    $rawTrim = if ($RawText) { $RawText.Trim() } else { "" }
+    $errTrim = if ($null -ne $Call -and $Call.StdErr) { ([string]$Call.StdErr).Trim() } else { "" }
+    $rawSnip = if ([string]::IsNullOrWhiteSpace($rawTrim)) { "" } else {
+        $s = ([regex]::Replace($rawTrim, '\s+', ' ')).Trim()
+        if ($s.Length -gt 200) { $s.Substring(0, 200) + "..." } else { $s }
+    }
+    $errSnip = if ([string]::IsNullOrWhiteSpace($errTrim)) { "" } else {
+        $s2 = ([regex]::Replace($errTrim, '\s+', ' ')).Trim()
+        if ($s2.Length -gt 200) { $s2.Substring(0, 200) + "..." } else { $s2 }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($rawSnip) -and -not [string]::IsNullOrWhiteSpace($errSnip)) {
+        $meta = if ($exitPart) { "표준출력 비어 있음, $exitPart" } else { "표준출력 비어 있음" }
+        return "Agy 응답을 JSON으로 해석할 수 없음 ($meta): $errSnip"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rawSnip) -and -not [string]::IsNullOrWhiteSpace($errSnip)) {
+        $meta = if ($exitPart) { " ($exitPart)" } else { "" }
+        return "Agy 응답을 JSON으로 해석할 수 없음${meta}: $rawSnip [stderr: $errSnip]"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($rawSnip)) {
+        $meta = if ($exitPart) { " ($exitPart)" } else { "" }
+        return "Agy 응답을 JSON으로 해석할 수 없음${meta}: $rawSnip"
+    }
+    $emptyMeta = if ($exitPart) { "표준출력·표준오류 비어 있음, $exitPart" } else { "표준출력·표준오류 비어 있음" }
+    return "Agy 응답을 JSON으로 해석할 수 없음 ($emptyMeta)"
 }
 
 function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFile, [string]$conversationId = "", [string]$knownModel = "", [string]$taskId = "", [string]$promptFile = "", [string[]]$modelChain = @(), [string]$tier = "", [string]$slashCommand = "", [string]$executionMode = "") {
@@ -1534,6 +1615,7 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
         }
         $candidateTransientRetried = $false
         $modelSucceededOrBlocked = $false
+        $allowNonJsonFallback = $false
         while ($true) {
         $result.Attempts++
         $result.TriedModels += $candidate
@@ -1589,7 +1671,8 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
         } else {
             $inlinePrompt
         }
-        $agyArgs = @('-p', $promptArg, '--output-format', 'json')
+        # 제어 플래그(--output-format · --model · --mode · --add-dir · --dangerously-skip-permissions)를 항상 -p 앞에 둔다.
+        $agyArgs = @('--output-format', 'json')
 
         if ($conversationId) { $agyArgs += @('--conversation', $conversationId) } else { $agyArgs += @('--model', $candidate) }
         if ($executionMode)  { $agyArgs += @('--mode', $executionMode) }
@@ -1597,6 +1680,8 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
         foreach ($dir in @($targetCwd)) { if ($dir) { $agyArgs += @('--add-dir', [string]$dir) } }
 
         if ($skipPerm)  { $agyArgs += '--dangerously-skip-permissions' }
+
+        $agyArgs += @('-p', $promptArg)
 
         # 동시에 도는 다른 작업과 대화를 헷갈리지 않게, 이 호출의 질문에만 들어 있는 글(표식)을 함께 넘긴다:
         # 파일 참조면 그 파일 이름, 인라인이면 지시문 첫 줄(따옴표·역슬래시 앞까지, 12자 이상일 때만).
@@ -1648,7 +1733,7 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
                     }
                 }
                 Log ("  멈춤 확인: 이어서 물음 {0}/{1} (대화 {2})" -f $askCount, $maxAsks, $resumeConvId)
-                $resumeArgs = @('--conversation', $resumeConvId, '-p', $askPrompt, '--output-format', 'json')
+                $resumeArgs = @('--output-format', 'json', '--conversation', $resumeConvId)
                 $resumeModel = if ($conversationId) { $knownModel } else { $candidate }
                 if ($resumeModel -and $resumeModel -ne '(continue)' -and $resumeModel -ne '(session)') {
                     $resumeArgs += @('--model', $resumeModel)
@@ -1656,6 +1741,7 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
                 if ($executionMode) { $resumeArgs += @('--mode', $executionMode) }
                 foreach ($dir in @($targetCwd)) { if ($dir) { $resumeArgs += @('--add-dir', [string]$dir) } }
                 if ($skipPerm) { $resumeArgs += '--dangerously-skip-permissions' }
+                $resumeArgs += @('-p', $askPrompt)
                 $currentArgs = $resumeArgs
                 $currentMarker = ""
                 $currentInitialProbe = "asked"
@@ -1686,22 +1772,31 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
 
         $raw = $call.Raw
 
-        $json = $null
-
-        try { $json = $raw | ConvertFrom-Json -ErrorAction Stop } catch { $json = $null }
+        $json = ConvertFrom-AgyJsonOutput ([string]$raw)
 
         if ($null -eq $json) {
 
-            # JSON 파싱 자체가 실패 - agy 실행이 비정상 종료된 경우. 모델 문제가 아닐 가능성이
-            # 높으므로 다음 모델로 넘어가지 않고 여기서 중단합니다.
+            # JSON 파싱 자체가 실패 - agy 실행이 비정상 종료됐거나 비JSON 오류문을 낸 경우.
+            # 표준오류·표준출력을 기록하고, 일시 오류나 한도·과부하 신호가 들어 있을 때만 재시도/폴백을 허용한다.
             $result.RawJson = $raw
             if ($call.ExecutionError) {
                 $result.ErrorMessage = "Agy 실행 오류: $($call.ExecutionError)"
                 Log "  오류: $($call.ExecutionError)"
-            } else {
-                $result.ErrorMessage = "Agy 응답을 JSON으로 해석할 수 없음"
+                break
             }
-
+            $result.ErrorMessage = Format-AgyNonJsonErrorMessage $call ([string]$raw)
+            Log "  오류: $($result.ErrorMessage)"
+            $diagParts = @($raw, $call.StdErr) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+            $errText = ($diagParts -join "`n").Trim()
+            if (-not $candidateTransientRetried -and $errText -match '(?i)(empty conversation id|authentication failed or timed out|stream was interrupted|connection (?:reset|closed))') {
+                $candidateTransientRetried = $true
+                Log "  일시적 오류 감지(비JSON 출력) -> 2초 후 같은 모델($candidate)로 1회 재시도합니다"
+                Start-Sleep -Seconds 2
+                continue
+            }
+            if ($errText -and (Test-AgyFallbackError $errText $candidate)) {
+                $allowNonJsonFallback = $true
+            }
             break
 
         }
@@ -1803,7 +1898,7 @@ function Invoke-AgyWithFallback($safePrompt, $targetCwd, [bool]$skipPerm, $errFi
 
         if ($modelSucceededOrBlocked) { break }
         if ($call.TimedOut) { break }
-        if ($null -eq $json) { break }
+        if ($null -eq $json -and -not $allowNonJsonFallback) { break }
 
         $isLast = ($ci -eq ($candidates.Count - 1))
         $isQuotaExhausted = Test-AgyQuotaExhaustedError $errText
@@ -3279,9 +3374,13 @@ function Invoke-BridgeSubAccountPool {
         [switch]$FamilyFallback,
         [string]$FallbackFromBase = "",
         [string]$FallbackReasonText = "",
-        [string]$FallbackMainModel = ""
+        [string]$FallbackMainModel = "",
+        [object[]]$PlannedSlots = $null,
+        $InitialSlotReasons = $null,
+        [string[]]$ExcludeSlotIds = @(),
+        [bool]$ExactModelOnly = $false
     )
-    $noRoute = @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = ""; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = [ordered]@{} }
+    $noRoute = @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = ""; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = [ordered]@{}; TriedSlots = @() }
     if ($script:IsSubWatcher -or -not (Get-Command Test-AgySubAccountCandidate -ErrorAction SilentlyContinue)) { return $noRoute }
 
     $cfgNow = Get-WatcherModelConfig
@@ -3303,13 +3402,28 @@ function Invoke-BridgeSubAccountPool {
     $hChain = @()
     $slotOrder = @()
     $slotReasons = [ordered]@{}
+    if ($null -ne $InitialSlotReasons) {
+        if ($InitialSlotReasons -is [System.Collections.IDictionary]) {
+            foreach ($ik in $InitialSlotReasons.Keys) {
+                $iks = ([string]$ik).Trim()
+                $ivs = ([string]$InitialSlotReasons[$ik]).Trim()
+                if ($iks -and $ivs) { $slotReasons[$iks] = $ivs }
+            }
+        } elseif ($InitialSlotReasons.PSObject) {
+            foreach ($ip in $InitialSlotReasons.PSObject.Properties) {
+                $iks = ([string]$ip.Name).Trim()
+                $ivs = ([string]$ip.Value).Trim()
+                if ($iks -and $ivs) { $slotReasons[$iks] = $ivs }
+            }
+        }
+    }
 
     if ($FamilyFallback) {
         if (-not (Get-Command Resolve-AgySubFallbackPlan -ErrorAction SilentlyContinue)) { return $noRoute }
-        $plan = Resolve-AgySubFallbackPlan $subCfg $bridgeRoot $FallbackMainModel $Cwds $SlashCmd $ExistingSession $Upgrade $TaskId ([datetime]::UtcNow) $primaryQuotaForPool
+        $plan = Resolve-AgySubFallbackPlan $subCfg $bridgeRoot $FallbackMainModel $Cwds $SlashCmd $ExistingSession $Upgrade $TaskId ([datetime]::UtcNow) $primaryQuotaForPool $ExcludeSlotIds
         $planReasons = if ($plan -and $plan.ContainsKey('SlotReasons') -and $null -ne $plan.SlotReasons) { $plan.SlotReasons } else { [ordered]@{} }
         if (-not $plan.Ok) {
-            return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = "sub_fallback_unavailable"; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = [string]$plan.Reason; SlotReasons = $planReasons }
+            return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = "sub_fallback_unavailable"; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = [string]$plan.Reason; SlotReasons = $planReasons; TriedSlots = @() }
         }
         foreach ($pk in $planReasons.Keys) {
             $slotReasons[[string]$pk] = [string]$planReasons[$pk]
@@ -3323,11 +3437,11 @@ function Invoke-BridgeSubAccountPool {
 
         if ($isExplicitSub) {
             if (-not $subCfg -or -not $subCfg.Enabled -or @($subCfg.Slots).Count -eq 0) {
-                return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = $reqAcct; AccountNote = "sub_disabled"; SubSlotsLabel = $reqAcct; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = $slotReasons }
+                return @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = $reqAcct; AccountNote = "sub_disabled"; SubSlotsLabel = $reqAcct; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = $slotReasons; TriedSlots = @() }
             }
             $hChain = @($ModelChain | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim() })
             if ($hChain.Count -eq 0) {
-                $buildModel = if ($cfgNow -and $cfgNow.Tiers -and $cfgNow.Tiers.Contains("build") -and $cfgNow.Tiers["build"].Model) { [string]$cfgNow.Tiers["build"].Model } else { "gemini-4-hydrogen-medium" }
+                $buildModel = if ($cfgNow -and $cfgNow.Tiers -and $cfgNow.Tiers.Contains("build") -and $cfgNow.Tiers["build"].Model) { [string]$cfgNow.Tiers["build"].Model } else { "gemini-helium-medium" }
                 $hChain = @($buildModel)
             }
         } else {
@@ -3348,59 +3462,70 @@ function Invoke-BridgeSubAccountPool {
     $fbPrefix      = if ($FamilyFallback -and $FallbackFromBase) { @($FallbackFromBase) } else { @() }
 
     if (-not $FamilyFallback) {
-        $selectForReq = {
-            $allOrdered = @(Select-AgySubSlotOrder $subCfg $bridgeRoot $Cwds $TaskId $ExistingSession ([datetime]::UtcNow) 60 $primaryQuotaForPool)
-            if ($isPinnedSlot) {
-                return @($allOrdered | Where-Object { ([string]$_.Id).Trim().ToLowerInvariant() -eq $reqAcct })
+        if ($null -ne $PlannedSlots -and @($PlannedSlots).Count -gt 0) {
+            $slotOrder = @($PlannedSlots)
+        } else {
+            $selectForReq = {
+                $allOrdered = @(Select-AgySubSlotOrder $subCfg $bridgeRoot $Cwds $TaskId $ExistingSession ([datetime]::UtcNow) 60 $primaryQuotaForPool)
+                if ($isPinnedSlot) {
+                    return @($allOrdered | Where-Object { ([string]$_.Id).Trim().ToLowerInvariant() -eq $reqAcct })
+                }
+                if ($isExplicitSub -and $hChain.Count -gt 0) {
+                    $wantModel = [string]$hChain[0]
+                    return @($allOrdered | Where-Object {
+                        $sLay = Get-AgySubSlotLayout $bridgeRoot ([string]$_.Id)
+                        $avail = @(Get-AgySubSlotAvailableModels $sLay)
+                        if ($avail.Count -gt 0) {
+                            if ($avail -icontains $wantModel) { return $true }
+                            if (-not $ExactModelOnly -and (Get-Command Select-AgySubFamilyModel -ErrorAction SilentlyContinue)) {
+                                return [bool](Select-AgySubFamilyModel $wantModel $avail)
+                            }
+                            return $false
+                        }
+                        return $true
+                    })
+                }
+                return $allOrdered
             }
-            if ($isExplicitSub -and $hChain.Count -gt 0) {
-                $wantModel = [string]$hChain[0]
-                return @($allOrdered | Where-Object {
-                    $sLay = Get-AgySubSlotLayout $bridgeRoot ([string]$_.Id)
-                    $sSt  = Read-BridgeJson $sLay.StateFile
-                    if ($null -ne $sSt -and $sSt.PSObject.Properties['models'] -and @($sSt.models).Count -gt 0) {
-                        $mArr = @($sSt.models | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
-                        return ($mArr -contains $wantModel.ToLowerInvariant())
-                    }
-                    return $true
-                })
-            }
-            return $allOrdered
-        }
-        $slotOrder = @(& $selectForReq)
+            $slotOrder = @(& $selectForReq)
 
-        if ($slotOrder.Count -eq 0) {
-            $busyWaitStart = Get-Date
-            $busyState = Get-AgySubSlotsBusyState $subCfg $bridgeRoot ([datetime]::UtcNow) 60 $primaryQuotaForPool
-            while ($busyState.HasBusyHealthySlot -and (((Get-Date) - $busyWaitStart).TotalSeconds -lt 20) -and -not (Test-Path -LiteralPath $primaryCancel -PathType Leaf)) {
-                Start-Sleep -Milliseconds 500
-                $slotOrder = @(& $selectForReq)
-                if ($slotOrder.Count -gt 0) { break }
+            if ($slotOrder.Count -eq 0) {
+                $busyWaitStart = Get-Date
                 $busyState = Get-AgySubSlotsBusyState $subCfg $bridgeRoot ([datetime]::UtcNow) 60 $primaryQuotaForPool
+                while ($busyState.HasBusyHealthySlot -and (((Get-Date) - $busyWaitStart).TotalSeconds -lt 20) -and -not (Test-Path -LiteralPath $primaryCancel -PathType Leaf)) {
+                    Start-Sleep -Milliseconds 500
+                    $slotOrder = @(& $selectForReq)
+                    if ($slotOrder.Count -gt 0) { break }
+                    $busyState = Get-AgySubSlotsBusyState $subCfg $bridgeRoot ([datetime]::UtcNow) 60 $primaryQuotaForPool
+                }
             }
-        }
 
-        if (Get-Command Get-AgySubSlotSkipInfo -ErrorAction SilentlyContinue) {
-            $plannedIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($so in $slotOrder) {
-                $soId = ([string]$so.Id).Trim()
-                if ($soId) { [void]$plannedIds.Add($soId) }
-            }
-            $nowSkipUtc = [datetime]::UtcNow
-            foreach ($s in @($subCfg.Slots)) {
-                $sId = ([string](Get-AgySubObjProp $s "Id" "")).Trim()
-                if (-not $sId -or $plannedIds.Contains($sId)) { continue }
-                if ($isPinnedSlot -and ($sId.ToLowerInvariant() -ne $reqAcct)) { continue }
-                $skipInfo = Get-AgySubSlotSkipInfo $s $bridgeRoot $nowSkipUtc 60 $primaryQuotaForPool
-                if ($null -ne $skipInfo) {
-                    if ($skipInfo.Code) { $slotReasons[$sId] = [string]$skipInfo.Code }
-                } elseif ($isExplicitSub -and $hChain.Count -gt 0) {
-                    $sLay = Get-AgySubSlotLayout $bridgeRoot $sId
-                    $sSt  = Read-BridgeJson $sLay.StateFile
-                    if ($null -ne $sSt -and $sSt.PSObject.Properties['models'] -and @($sSt.models).Count -gt 0) {
-                        $mArr = @($sSt.models | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
-                        if ($mArr -notcontains ([string]$hChain[0]).ToLowerInvariant()) {
-                            $slotReasons[$sId] = Get-AgySubFailureReasonCode "같은 계열 모델 없음"
+            if (Get-Command Get-AgySubSlotSkipInfo -ErrorAction SilentlyContinue) {
+                $plannedIds = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($so in $slotOrder) {
+                    $soId = ([string]$so.Id).Trim()
+                    if ($soId) { [void]$plannedIds.Add($soId) }
+                }
+                $nowSkipUtc = [datetime]::UtcNow
+                foreach ($s in @($subCfg.Slots)) {
+                    $sId = ([string](Get-AgySubObjProp $s "Id" "")).Trim()
+                    if (-not $sId -or $plannedIds.Contains($sId)) { continue }
+                    if ($isPinnedSlot -and ($sId.ToLowerInvariant() -ne $reqAcct)) { continue }
+                    $skipInfo = Get-AgySubSlotSkipInfo $s $bridgeRoot $nowSkipUtc 60 $primaryQuotaForPool
+                    if ($null -ne $skipInfo) {
+                        if ($skipInfo.Code) { $slotReasons[$sId] = [string]$skipInfo.Code }
+                    } elseif ($isExplicitSub -and $hChain.Count -gt 0) {
+                        $sLay = Get-AgySubSlotLayout $bridgeRoot $sId
+                        $avail = @(Get-AgySubSlotAvailableModels $sLay)
+                        if ($avail.Count -gt 0) {
+                            $wantModel = [string]$hChain[0]
+                            $hasFam = ($avail -icontains $wantModel)
+                            if (-not $hasFam -and -not $ExactModelOnly -and (Get-Command Select-AgySubFamilyModel -ErrorAction SilentlyContinue)) {
+                                $hasFam = [bool](Select-AgySubFamilyModel $wantModel $avail)
+                            }
+                            if (-not $hasFam) {
+                                $slotReasons[$sId] = Get-AgySubFailureReasonCode "같은 계열 모델 없음"
+                            }
                         }
                     }
                 }
@@ -3410,8 +3535,15 @@ function Invoke-BridgeSubAccountPool {
 
     foreach ($slotObj in $slotOrder) {
         $sid = [string]$slotObj.Id
-        $slotModel = if ($FamilyFallback) { [string]$slotObj.Model } elseif ($hChain.Count -gt 0) { [string]$hChain[0] } else { "" }
-        $slotChain = if ($FamilyFallback) { @($slotModel) } else { @($hChain) }
+        $objModel = [string](Get-AgySubObjProp $slotObj "Model" "")
+        $slotModel = if ($FamilyFallback) { [string]$slotObj.Model } elseif ($objModel) { $objModel } elseif ($hChain.Count -gt 0) { [string]$hChain[0] } else { "" }
+        if ($FamilyFallback) {
+            $slotChain = @($slotModel)
+        } elseif ($objModel -and ($hChain.Count -eq 0 -or ($hChain[0] -ine $objModel))) {
+            $slotChain = @(@($objModel) + @($hChain | Where-Object { $_ -ine $objModel }))
+        } else {
+            $slotChain = @($hChain)
+        }
         $slotLay = Get-AgySubSlotLayout $bridgeRoot $sid
         Initialize-AgySubSlotDirectories $slotLay | Out-Null
 
@@ -3635,6 +3767,7 @@ function Invoke-BridgeSubAccountPool {
             SlotLayout        = $slotLay
             Reason            = ""
             SlotReasons       = $slotReasons
+            TriedSlots        = @(@($failedSlots) + @($sid))
         }
     }
 
@@ -3652,6 +3785,7 @@ function Invoke-BridgeSubAccountPool {
             SlotLayout        = $null
             Reason            = ("재위임한 부계정({0})이 응답 없음 또는 한도/인증 오류" -f $failedJoin)
             SlotReasons       = $slotReasons
+            TriedSlots        = @($failedSlots)
         }
     }
 
@@ -3676,7 +3810,7 @@ function Invoke-BridgeSubAccountPool {
     # 진행 중 카드에서도 부계정별 실패 사유가 보이도록 claim 에 account_note 를 같이 남긴다(작업 기록과 같은 형식)
     $claimAccNote = ""
     if ($allFbStr -and (Get-Command Format-AgyAccountNoteWithSlotReasons -ErrorAction SilentlyContinue)) {
-        try { $claimAccNote = Format-AgyAccountNoteWithSlotReasons "부계정($allFbStr) 한도 소진/미응답으로 주 계정 폴백" $slotReasons } catch {}
+        try { $claimAccNote = Format-AgyAccountNoteWithSlotReasons "$allFbStr 한도 소진/미응답으로 주 계정에서 실행 중" $slotReasons } catch {}
     }
     Write-RunningClaim $TaskId @{
         account           = "primary"
@@ -3699,6 +3833,7 @@ function Invoke-BridgeSubAccountPool {
         SlotLayout        = $null
         Reason            = ""
         SlotReasons       = $slotReasons
+        TriedSlots        = @($failedSlots)
     }
 }
 
@@ -3753,7 +3888,7 @@ function Convert-SubBridgeCallToAgyResult($BridgeCall, [string]$ModelTier, [stri
         TotTok               = $sr.total_tokens
         AgyDuration          = $sr.agy_duration
         ElapsedSec           = if ($null -ne $sr.elapsed_sec) { [double]$sr.elapsed_sec } elseif ($null -ne $sr.agy_duration) { [double]$sr.agy_duration } else { 0 }
-        ErrorMessage         = [string]$sr.error_message
+        ErrorMessage         = $(if ($null -ne $sr.error_message) { [regex]::Replace([string]$sr.error_message, '^Agy 실행 실패 \(시도한 모델: [^)]*\) - ', '') } else { "" })
         ConversationId       = [string]$sr.conversation_id
         SessionRenewed       = if ($sr.PSObject.Properties['session_renewed'] -and $null -ne $sr.session_renewed) { [bool]$sr.session_renewed } else { $false }
         StdErr               = $brErrText
@@ -3922,9 +4057,11 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         Log "  -> 모델 승격(@upgrade): 세션 '$sessionName' 의 대화(ID: $oldConversation)를 이어가지 않고 $requestedModel 로 새 대화를 시작합니다(이전 질문·답 $($history.Count)쌍을 지시문에 붙임)"
     }
 
-    # 모델을 지정하지 않았고 새 대화(@session 없음)면 Gemini Decision 1 판정을 먼저 시도하고, 안 되면 규칙(agy-autotier.ps1)으로 단계를 자동 선택한다.
-    # 규칙 선택은 quick(읽기만 하는 짧은 일) / build(파일을 바꾸는 일)만 고른다.
-    # 이어가는 세션은 시작할 때의 모델을 유지한다.
+    # 모델을 지정하지 않았고 새 대화(@session 없음)면 Gemini Decision 2 원자적 4문항 판정을 먼저 시도하고, 안 되면 규칙(agy-autotier.ps1)으로 단계를 자동 선택한다.
+    # 단계(@model: build 등, Kind=tier)를 지정한 새 대화는 방식 ②에 따라 Decision 2 로 난이도 단계를 실제 보정한다(Workhorse 는 Helium 단일).
+    # 구체 모델 ID(@model: gemini-helium-medium 등, Kind=model)를 직접 지정한 경우에는 Decision 2 를 호출하지 않고 지정 모델을 그대로 쓴다.
+    # Decision 2 판정이 적용된 경우(또는 @account: sub* 부계정 지정 시)에는 caller_level_match 가 결과를 덮어쓰지 않는다(Decision 2 판정 우선).
+    $decisionApplied = $false
     if (-not $requestedModel -and -not $sessionName -and (Test-AgyAutoTierEnabled)) {
         $hasFolderA = (@($targetCwds).Count -gt 0)
         $cfgA = Get-WatcherModelConfig
@@ -3935,22 +4072,23 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 $tierNamesA = if ($cfgA -and $cfgA.Tiers) { @($cfgA.Tiers.Keys) } else { @() }
                 $decRes = Invoke-GeminiTierDecision -Text $promptText -HasFolder $hasFolderA -TierNames $tierNamesA -DataDir $Layout.DataDir
             } catch {
-                $decRes = [ordered]@{ Ok = $false; Tier = ""; Confidence = 0.0; Probabilities = @{}; Reason = "exception"; HttpCode = 0; Error = [string]$_.Exception.Message; TotalTokens = $null }
+                $decRes = [ordered]@{ Ok = $false; Tier = ""; Engine = "helium"; Confidence = 0.0; Probabilities = @{}; Signals = @{}; Reason = "exception"; HttpCode = 0; Error = [string]$_.Exception.Message; TotalTokens = $null }
             }
         }
         if ($null -ne $decRes -and $decRes.Ok -and $decRes.Tier) {
+            $decisionApplied = $true
             $modelTier = [string]$decRes.Tier
             $modelChain = @(Get-AgyTierChain $cfgA $modelTier $availA)
             $confStr = ([double]$decRes.Confidence).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
-            Log ("  -> 모델 자동 선택(Decision 1): {0} (확신 {1}) -> {2}" -f $modelTier, $confStr, ($modelChain -join ' -> '))
+            Log ("  -> 모델 자동 선택(Decision 2): {0} (확신 {1}) -> {2}" -f $modelTier, $confStr, ($modelChain -join ' -> '))
             if (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue) {
-                Write-GeminiTierDecisionRecord -TaskId $baseName -Requested "" -Result $decRes -Mode "auto" -RuntimeDir $RuntimeDir
+                Write-GeminiTierDecisionRecord -TaskId $baseName -Requested "" -Result $decRes -Mode "auto" -RuntimeDir $RuntimeDir -AppliedTier $modelTier -AppliedEngine "helium"
             }
         } else {
             $autoTier = Get-AgyAutoTier $promptText $hasFolderA
             $modelTier = [string]$autoTier.Tier
             $modelChain = @(Get-AgyTierChain $cfgA $modelTier $availA)
-            $decSkipNote = if ($null -ne $decRes) { " (Decision 1 안 씀: $([string]$decRes.Reason))" } else { "" }
+            $decSkipNote = if ($null -ne $decRes) { " (Decision 2 안 씀: $([string]$decRes.Reason))" } else { "" }
             Log ("  -> 모델 자동 선택: {0} ({1}) -> {2}{3}" -f $modelTier, $autoTier.Reason, ($modelChain -join ' -> '), $decSkipNote)
             if ($null -ne $decRes -and ([string]$decRes.Reason -notin @("disabled", "no_api_key")) -and (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue)) {
                 Write-GeminiTierDecisionRecord -TaskId $baseName -Requested "" -Result $decRes -Mode "auto" -RuntimeDir $RuntimeDir
@@ -3965,26 +4103,36 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         $modelChain = @($knownModel)
     }
 
-    if (-not $script:IsSubWatcher -and $requestedModel -and -not $conversationId -and ($modelCheck.Kind -eq "tier" -or $modelCheck.Kind -eq "model") -and (Get-Command Invoke-GeminiTierDecision -ErrorAction SilentlyContinue)) {
+    if (-not $script:IsSubWatcher -and $requestedModel -and -not $conversationId -and ($modelCheck.Kind -eq "tier") -and (Get-Command Invoke-GeminiTierDecision -ErrorAction SilentlyContinue)) {
         try {
             $cfgS = Get-WatcherModelConfig
+            $availS = @(Get-WatcherAvailableModels)
             $tierNamesS = if ($cfgS -and $cfgS.Tiers) { @($cfgS.Tiers.Keys) } else { @() }
-            $requestedLabelS = if ($modelCheck.Kind -eq "model") { [string]$requestedModel } elseif ($modelTier) { [string]$modelTier } else { ([string]$directives.Model).Trim() }
+            $requestedLabelS = if ($modelTier) { [string]$modelTier } else { ([string]$directives.Model).Trim() }
             $secRes = Invoke-GeminiTierDecision -Text $promptText -HasFolder (@($targetCwds).Count -gt 0) -TierNames $tierNamesS -DataDir $Layout.DataDir
             if ($null -ne $secRes -and $secRes.Ok -and $secRes.Tier) {
+                $decisionApplied = $true
+                $refined = if (Get-Command Resolve-GeminiRequestedTierRefinement -ErrorAction SilentlyContinue) {
+                    Resolve-GeminiRequestedTierRefinement -RequestedTier $modelTier -RawModelDirective ([string]$directives.Model) -DecisionResult $secRes -AllowedTiers $tierNamesS
+                } else {
+                    @{ Applied = $true; Tier = $modelTier; Engine = [string]$secRes.Engine; ChangedTier = $false; ChangedEngine = $false }
+                }
+                $modelTier = [string]$refined.Tier
+                $modelChain = @(Get-AgyTierChain $cfgS $modelTier $availS)
+                if ($modelChain.Count -gt 0) { $requestedModel = [string]$modelChain[0] }
                 $confStrS = ([double]$secRes.Confidence).ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture)
-                Log ("  -> Decision 1 제2의견: {0} (확신 {1}) / 지정: {2}" -f [string]$secRes.Tier, $confStrS, $requestedLabelS)
+                Log ("  -> Decision 2 단계 보정(지정 {0}): {1} (확신 {2}) -> {3}" -f $requestedLabelS, $modelTier, $confStrS, ($modelChain -join ' -> '))
                 if (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue) {
-                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "second_opinion" -RuntimeDir $RuntimeDir
+                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "refine" -RuntimeDir $RuntimeDir -AppliedTier $modelTier -AppliedEngine "helium"
                 }
             } elseif ($null -ne $secRes) {
-                Log ("  -> Decision 1 제2의견 안 씀: {0}" -f [string]$secRes.Reason)
+                Log ("  -> Decision 2 단계 보정 안 씀: {0}" -f [string]$secRes.Reason)
                 if (([string]$secRes.Reason -notin @("disabled", "no_api_key")) -and (Get-Command Write-GeminiTierDecisionRecord -ErrorAction SilentlyContinue)) {
-                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "second_opinion" -RuntimeDir $RuntimeDir
+                    Write-GeminiTierDecisionRecord -TaskId $baseName -Requested $requestedLabelS -Result $secRes -Mode "refine" -RuntimeDir $RuntimeDir
                 }
             }
         } catch {
-            Log "  -> Decision 1 제2의견 안 씀: exception"
+            Log "  -> Decision 2 단계 보정 안 씀: exception"
         }
     }
 
@@ -3995,7 +4143,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             $callerMetaObj = [System.IO.File]::ReadAllText($cmPath, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
         }
     } catch { $callerMetaObj = $null }
-    if (-not $conversationId -and $modelCheck.Kind -ne "model" -and $null -ne $callerMetaObj -and (Get-Command Resolve-AgyCallerSameLevelSpec -ErrorAction SilentlyContinue)) {
+    $reqAcctForCaller = ([string]$directives.Account).Trim().ToLowerInvariant()
+    $isSubTargetForCaller = ($reqAcctForCaller -eq "sub" -or $reqAcctForCaller -eq "sub-auto" -or ($reqAcctForCaller -match '^sub[a-z0-9_-]+$'))
+    if (-not $decisionApplied -and -not $isSubTargetForCaller -and -not $conversationId -and $modelCheck.Kind -ne "model" -and $null -ne $callerMetaObj -and (Get-Command Resolve-AgyCallerSameLevelSpec -ErrorAction SilentlyContinue)) {
         $matchedSpec = Resolve-AgyCallerSameLevelSpec (Get-WatcherModelConfig) @(Get-WatcherAvailableModels) $callerMetaObj ([string]$directives.Model) $modelTier ([string]$modelCheck.Kind)
         if ($matchedSpec) {
             $prevTier = $modelTier
@@ -4071,6 +4221,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
     $subExplicitModels = $null
     $subExplicitCtx = $null
     $subExplicitCtxSize = $null
+    $apiExplicitProcess = $null
     $mainSkippedByKnownExhaustion = $false
     $subFallbackTried = $false
     $subFallbackFailNote = ""
@@ -4100,6 +4251,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             if ($defChain.Count -gt 0) { [string]$defChain[0] } else { "" }
         }
         if (-not $script:IsSubWatcher -and (Get-Command Test-GeminiApiAgentRoutingEligible -ErrorAction SilentlyContinue) -and (Get-Command Invoke-GeminiAgentTask -ErrorAction SilentlyContinue)) {
+            $apiCwd = if (@($targetCwds).Count -gt 0) { [string]$targetCwds[0] } else { "" }
             $apiElig = Test-GeminiApiAgentRoutingEligible `
                 -FirstModel $effectiveFirstModel `
                 -RequestedAccount $rawRequestedAccount `
@@ -4110,11 +4262,17 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 -ConversationId $conversationId `
                 -IsSubWatcher $false `
                 -BriefChars ([string]$promptForAgy).Length `
-                -DataDir $Layout.DataDir
-            if (-not $apiElig.Eligible -and [string]$apiElig.Reason -ne "non_hydrogen_model") {
+                -DataDir $Layout.DataDir `
+                -Prompt ([string]$promptText) `
+                -Cwd $apiCwd `
+                -ModelTier ([string]$modelTier)
+            if (-not $apiElig.Eligible -and ([string]$apiElig.Reason -notin @("non_helium_model", "non_hydrogen_model", "non_workhorse_model"))) {
                 Log ("  -> Gemini API 건너뜀: {0} ({1})" -f [string]$apiElig.Reason, $effectiveFirstModel)
             }
             if ($apiElig.Eligible) {
+                $apiIsText = ($apiElig.Contains('Route') -and ([string]$apiElig.Route -eq "text"))
+                $apiDisplayModel = if ($apiElig.Contains('DisplayModel') -and $apiElig.DisplayModel) { [string]$apiElig.DisplayModel } elseif ($apiIsText) { "gemini-helium (Text) (API)" } else { "gemini-4-hydrogen (API)" }
+                $apiThinkingLevel = if ($apiElig.Contains('ThinkingLevel') -and $apiElig.ThinkingLevel) { [string]$apiElig.ThinkingLevel } else { "" }
                 $apiWaitSec = 480
                 try {
                     $apiTierCfg = Get-WatcherModelConfig
@@ -4122,25 +4280,25 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                         $apiWaitSec = [int]$apiTierCfg.Tiers[$modelTier].WaitSec
                     }
                 } catch {}
-                $apiCwd = if (@($targetCwds).Count -gt 0) { [string]$targetCwds[0] } else { "" }
                 $apiCancelMarker = Join-Path $RunningDir ("{0}.cancel" -f $baseName)
                 if ($baseName) {
                     try {
                         Write-RunningClaim $baseName @{
-                            model      = "gemini-4-hydrogen (API)"
+                            model      = $apiDisplayModel
                             tier       = [string]$modelTier
                             account    = "api"
                             attempt    = 1
-                            tried      = "gemini-4-hydrogen (API)"
+                            tried      = $apiDisplayModel
                             started_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
                         }
                     } catch {}
                 }
-                Log ("  -> Gemini API 에이전트 실행 시도: {0} -> gemini-4-hydrogen (API) (대기 한도 {1}초)" -f $effectiveFirstModel, $apiWaitSec)
+                $apiKindLabel = if ($apiIsText) { "텍스트 모델" } else { "에이전트" }
+                Log ("  -> Gemini API {0} 실행 시도: {1} -> {2} (대기 한도 {3}초)" -f $apiKindLabel, $effectiveFirstModel, $apiDisplayModel, $apiWaitSec)
                 $apiSw = [Diagnostics.Stopwatch]::StartNew()
                 $apiRes = $null
-                # 같은 API 모델(에이전트)의 작업은 한 번에 하나씩 보낸다. 다른 모델(번역 · 판단 1 등)은 막지 않는다.
-                $apiSlotModel = "antigravity-preview-09-2026"
+                # 같은 API 모델의 작업은 한 번에 하나씩 보낸다. 다른 모델(Helium 텍스트 · 에이전트 · 번역 · Decision 2 등)은 막지 않는다.
+                $apiSlotModel = if ($apiElig.Contains('TargetModel') -and $apiElig.TargetModel) { [string]$apiElig.TargetModel } elseif ($apiIsText) { "gemini-helium" } else { "antigravity-preview-latest" }
                 $apiSlotHeld = $false
                 $apiRunWaitSec = $apiWaitSec
                 try {
@@ -4177,6 +4335,11 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                                 Status        = "cancelled"
                                 Text          = ""
                                 TotalTokens   = $null
+                                InputTokens   = $null
+                                CachedTokens  = $null
+                                OutputTokens  = $null
+                                ThoughtTokens = $null
+                                ToolUseTokens = $null
                                 HttpCode      = 0
                                 Error         = $slotError
                                 InteractionId = ""
@@ -4186,14 +4349,25 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                         }
                     }
                     if ($null -eq $apiRes) {
-                        $apiRes = Invoke-GeminiAgentTask `
-                            -Brief $promptForAgy `
-                            -Cwd $apiCwd `
-                            -Model $effectiveFirstModel `
-                            -WaitSec $apiRunWaitSec `
-                            -CancelFile $apiCancelMarker `
-                            -DataDir $Layout.DataDir `
-                            -TaskId $baseName
+                        if ($apiIsText -and (Get-Command Invoke-GeminiTextTask -ErrorAction SilentlyContinue)) {
+                            $apiRes = Invoke-GeminiTextTask `
+                                -Brief $promptText `
+                                -Model $apiSlotModel `
+                                -ThinkingLevel $apiThinkingLevel `
+                                -WaitSec $apiRunWaitSec `
+                                -CancelFile $apiCancelMarker `
+                                -DataDir $Layout.DataDir `
+                                -TaskId $baseName
+                        } else {
+                            $apiRes = Invoke-GeminiAgentTask `
+                                -Brief $promptForAgy `
+                                -Cwd $apiCwd `
+                                -Model $effectiveFirstModel `
+                                -WaitSec $apiRunWaitSec `
+                                -CancelFile $apiCancelMarker `
+                                -DataDir $Layout.DataDir `
+                                -TaskId $baseName
+                        }
                     }
                 } catch {
                     $apiRes = [ordered]@{
@@ -4201,6 +4375,11 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                         Status        = "error"
                         Text          = ""
                         TotalTokens   = $null
+                        InputTokens   = $null
+                        CachedTokens  = $null
+                        OutputTokens  = $null
+                        ThoughtTokens = $null
+                        ToolUseTokens = $null
                         HttpCode      = 0
                         Error         = [string]$_.Exception.Message
                         InteractionId = ""
@@ -4212,13 +4391,30 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 }
                 $apiSw.Stop()
                 $apiElapsed = [math]::Round($apiSw.Elapsed.TotalSeconds, 1)
+                if ($null -ne $apiRes -and $apiRes -is [System.Collections.IDictionary] -and $apiRes.Contains('ProcessSteps') -and $null -ne $apiRes['ProcessSteps'] -and @($apiRes['ProcessSteps']).Count -gt 0) {
+                    $apiExplicitProcess = @($apiRes['ProcessSteps'])
+                } elseif ($apiCancelMarker -and (Get-Command Read-GeminiProgressFileAsProcess -ErrorAction SilentlyContinue)) {
+                    $apiProgPath = ($apiCancelMarker -replace '\.cancel$', '.progress')
+                    if (Test-Path -LiteralPath $apiProgPath -PathType Leaf) {
+                        $readApiProc = @(Read-GeminiProgressFileAsProcess $apiProgPath)
+                        if ($readApiProc.Count -gt 0) { $apiExplicitProcess = $readApiProc }
+                        Remove-Item -LiteralPath $apiProgPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
 
                 if ($null -ne $apiRes -and $apiRes.Ok -and ([string]$apiRes.Status -ieq "completed")) {
                     $apiHandled = $true
                     $taskAccount = "api"
                     $apiTok = if ($null -ne $apiRes.TotalTokens) { [int64]$apiRes.TotalTokens } else { $null }
+                    $apiInRaw = if ($apiRes.Contains('InputTokens') -and $null -ne $apiRes.InputTokens) { [int64]$apiRes.InputTokens } else { $null }
+                    $apiCachedTok = if ($apiRes.Contains('CachedTokens') -and $null -ne $apiRes.CachedTokens) { [int64]$apiRes.CachedTokens } else { $null }
+                    $apiInTok = if ($null -ne $apiInRaw) {
+                        if ($null -ne $apiCachedTok) { [Math]::Max(0L, $apiInRaw - $apiCachedTok) } else { $apiInRaw }
+                    } else { $null }
+                    $apiOutTok = if ($apiRes.Contains('OutputTokens') -and $null -ne $apiRes.OutputTokens) { [int64]$apiRes.OutputTokens } else { $null }
+                    $apiThinkTok = if ($apiRes.Contains('ThoughtTokens') -and $null -ne $apiRes.ThoughtTokens) { [int64]$apiRes.ThoughtTokens } else { $null }
                     $apiResponseText = [string]$apiRes.Text
-                    if ($apiCwd -and ([string]$modelTier -ine "quick")) {
+                    if (-not $apiIsText -and $apiCwd -and ([string]$modelTier -ine "quick")) {
                         # 지시문의 검증 절에서 안전한 테스트 · 빌드 명령을 뽑아 작업 폴더에서 직접 돌리고, 돌렸으면 "[미검증]" 대신 그 결과를 붙인다.
                         $apiVerifyHdr = $null
                         if (Get-Command Add-GeminiApiVerificationHeader -ErrorAction SilentlyContinue) {
@@ -4239,19 +4435,23 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     # 이 작업의 API 요청 수(추정)를 기록에 남긴다. 자세한 값은 <데이터>\cache\gemini-api-usage.json 의 models.<id>.apiRequests · tasks[] 에도 있다.
                     $apiReqCount = if ($apiRes.Contains('ApiRequests') -and $null -ne $apiRes.ApiRequests) { [int]$apiRes.ApiRequests } else { 0 }
                     if ($apiReqCount -gt 0) {
-                        $apiReqNote = "API 요청 약 {0}회(interaction 1 + 도구 호출 {1})" -f $apiReqCount, [int]$apiRes.ToolCalls
+                        $apiReqNote = if ($apiIsText) {
+                            "API 요청 {0}회(텍스트)" -f $apiReqCount
+                        } else {
+                            "API 요청 약 {0}회(interaction 1 + 도구 호출 {1})" -f $apiReqCount, [int]$apiRes.ToolCalls
+                        }
                         $taskAccountNote = if ([string]$taskAccountNote) { "$taskAccountNote; $apiReqNote" } else { $apiReqNote }
                     }
                     $agyResult = [ordered]@{
                         Success        = $true
                         Response       = $apiResponseText
                         RawJson        = ""
-                        ModelUsed      = "gemini-4-hydrogen (API)"
+                        ModelUsed      = $apiDisplayModel
                         Attempts       = 1
-                        TriedModels    = @("gemini-4-hydrogen (API)")
-                        InTok          = $null
-                        OutTok         = $null
-                        ThinkTok       = $null
+                        TriedModels    = @($apiDisplayModel)
+                        InTok          = $apiInTok
+                        OutTok         = $apiOutTok
+                        ThinkTok       = $apiThinkTok
                         TotTok         = $apiTok
                         AgyDuration    = $apiElapsed
                         ElapsedSec     = $apiElapsed
@@ -4265,6 +4465,17 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                         TimedOutReason = ""
                         Runner         = ""
                     }
+                    if ($null -eq $subExplicitModels -or @($subExplicitModels).Count -eq 0) {
+                        $apiSteps = if ($apiRes.Contains('ToolCalls') -and $null -ne $apiRes.ToolCalls) { [int]$apiRes.ToolCalls } else { 0 }
+                        $subExplicitModels = @([ordered]@{
+                            Model    = $apiDisplayModel
+                            Input    = if ($null -ne $apiInTok) { [int64]$apiInTok } else { 0L }
+                            Cache    = if ($null -ne $apiCachedTok) { [int64]$apiCachedTok } else { 0L }
+                            Output   = if ($null -ne $apiOutTok) { [int64]$apiOutTok } else { 0L }
+                            Thinking = if ($null -ne $apiThinkTok) { [int64]$apiThinkTok } else { 0L }
+                            Steps    = $apiSteps
+                        })
+                    }
                 } elseif ($null -ne $apiRes -and ([string]$apiRes.Status -ieq "cancelled") -and (([string]$apiRes.CancelReason -eq "user") -or (Test-Path -LiteralPath $apiCancelMarker))) {
                     $apiHandled = $true
                     $taskAccount = "api"
@@ -4277,9 +4488,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                         Success        = $false
                         Response       = $cancelMsg
                         RawJson        = ""
-                        ModelUsed      = "gemini-4-hydrogen (API)"
+                        ModelUsed      = $apiDisplayModel
                         Attempts       = 1
-                        TriedModels    = @("gemini-4-hydrogen (API)")
+                        TriedModels    = @($apiDisplayModel)
                         InTok          = $null
                         OutTok         = $null
                         ThinkTok       = $null
@@ -4304,7 +4515,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     }
                     $apiFallbackNote = "api_fallback:$fbReason"
                     # 실패한 API 모델도 시도한 모델에 남긴다(부계정 경로까지 실패해 모델을 하나도 못 띄워도 기록에 보이도록).
-                    $apiFailedTried = @("gemini-4-hydrogen (API)")
+                    $apiFailedTried = @($apiDisplayModel)
                     Log ("  -> Gemini API 실패($fbReason)로 Agy 계정 경로로 폴백합니다")
                     if ($baseName) {
                         try {
@@ -4322,7 +4533,8 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
         # 부계정에는 주계정의 사용 가능 모델 목록으로 줄이기 전의 단계 체인을 넘긴다. 부계정 워처가 자기 목록으로 다시 거른다.
         # (주계정 주간 한도 소진으로 Neon · Carbon 이 목록에서 빠졌을 때 build-hard 가 hydrogen-xhigh 만 남아 부계정으로 가던 문제)
         $bridgeChain = @($modelChain)
-        if ($modelTier -and -not $conversationId -and ([string]$modelCheck.Kind -ne 'model')) {
+        $isExactModelReq = ([string]$modelCheck.Kind -eq 'model')
+        if ($modelTier -and -not $conversationId -and -not $isExactModelReq) {
             try {
                 $fullChain = @(Get-AgyTierChain (Get-WatcherModelConfig) $modelTier @())
                 # 주계정 목록으로 거른 결과(체인의 부분집합)일 때만 바꾼다. 호출 모델 동급 맞춤 등으로 일부러 정한 체인은 그대로 둔다.
@@ -4333,7 +4545,81 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 }
             } catch {}
         }
-        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account)
+        $noBridgeRoute = @{ Handled = $false; FallbackToPrimary = $false; Account = "primary"; FallbackFrom = ""; AccountNote = ""; SubSlotsLabel = ""; Result = $null; TranscriptPath = ""; SlotLayout = $null; Reason = ""; SlotReasons = [ordered]@{}; TriedSlots = @() }
+        $bridgeCall = $noBridgeRoute
+        $cfgForRoute = Get-WatcherModelConfig
+        $subCfgRoute = if ($cfgForRoute) { $cfgForRoute.SubAccounts } else { $null }
+        $reqDirAcct = ([string]$directives.Account).Trim().ToLowerInvariant()
+        if (-not $script:IsSubWatcher -and $null -ne $subCfgRoute -and $subCfgRoute.Enabled -and @($subCfgRoute.Slots).Count -gt 0 -and (Get-Command Get-AgyAccountRouteOrder -ErrorAction SilentlyContinue)) {
+            $priQuotaForRoute = $null
+            try {
+                $priQuotaRoutePath = if ($RuntimeDir) { Join-Path $RuntimeDir "agy-quota.json" } else { "" }
+                if ($priQuotaRoutePath -and (Test-Path -LiteralPath $priQuotaRoutePath -PathType Leaf)) {
+                    $priQuotaForRoute = Read-BridgeJson $priQuotaRoutePath
+                }
+            } catch { $priQuotaForRoute = $null }
+            $callerClientForRoute = ""
+            if ($null -ne $callerMetaObj -and (Get-Command Get-AgyMetaFieldValue -ErrorAction SilentlyContinue)) {
+                $callerClientForRoute = (Get-AgyMetaFieldValue $callerMetaObj 'src_client').Trim()
+            }
+            $routeWantModel = if (@($bridgeChain).Count -gt 0) { [string]$bridgeChain[0] } else { "" }
+            $routeOrder = Get-AgyAccountRouteOrder `
+                -SubCfg $subCfgRoute `
+                -BridgeRoot (Get-AgySubBridgeRoot $subCfgRoute) `
+                -WantModel $routeWantModel `
+                -Cwds $targetCwds `
+                -SlashCmd $effectiveSlashCmd `
+                -ExistingSession $existingSession `
+                -Upgrade ([bool]$modelCheck.Upgrade) `
+                -TaskId $baseName `
+                -RequestedAccount $reqDirAcct `
+                -PrimaryQuota $priQuotaForRoute `
+                -PrimaryModels @(Get-WatcherAvailableModels) `
+                -RuntimeDir $RuntimeDir `
+                -RunningDir $RunningDir `
+                -ExactModelOnly $isExactModelReq `
+                -CallerClient $callerClientForRoute
+            $topReasonNote = ""
+            if (@($routeOrder.Candidates).Count -gt 0) {
+                $topPrioReason = [string](Get-AgySubObjProp $routeOrder.Candidates[0] "PriorityReason" "")
+                if ($topPrioReason -and $topPrioReason -ne "sub_priority") {
+                    $topReasonNote = " [$topPrioReason]"
+                }
+            }
+            Log ("  계정 순서(남은 한도): {0}{1}" -f [string]$routeOrder.Summary, $topReasonNote)
+
+            if ([string]::IsNullOrWhiteSpace($reqDirAcct)) {
+                $routeCands = @($routeOrder.Candidates)
+                $priIdx = -1
+                for ($ci = 0; $ci -lt $routeCands.Count; $ci++) {
+                    if ([bool](Get-AgySubObjProp $routeCands[$ci] "IsPrimary" $false)) { $priIdx = $ci; break }
+                }
+                if ($priIdx -eq 0) {
+                    $bridgeCall = $noBridgeRoute
+                } elseif ($priIdx -gt 0) {
+                    $subBeforePrimary = if ([bool]$subCfgRoute.FallbackToPrimary) {
+                        @($routeCands[0..($priIdx - 1)])
+                    } else {
+                        @($routeCands | Where-Object { -not [bool](Get-AgySubObjProp $_ "IsPrimary" $false) })
+                    }
+                    $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount "" -PlannedSlots $subBeforePrimary -InitialSlotReasons $routeOrder.SlotReasons -ExactModelOnly $isExactModelReq
+                } else {
+                    $subOnlyCands = @($routeCands | Where-Object { -not [bool](Get-AgySubObjProp $_ "IsPrimary" $false) })
+                    $hasBusySub = (@($routeOrder.Skipped | Where-Object { [bool](Get-AgySubObjProp $_ "IsBusy" $false) }).Count -gt 0)
+                    if ($subOnlyCands.Count -gt 0) {
+                        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount "" -PlannedSlots $subOnlyCands -InitialSlotReasons $routeOrder.SlotReasons -ExactModelOnly $isExactModelReq
+                    } elseif ($hasBusySub) {
+                        $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount "" -ExactModelOnly $isExactModelReq
+                    } else {
+                        $bridgeCall = $noBridgeRoute
+                    }
+                }
+            } elseif ($reqDirAcct -ne "primary") {
+                $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount $reqDirAcct -ExactModelOnly $isExactModelReq
+            }
+        } else {
+            $bridgeCall = Invoke-BridgeSubAccountPool -TaskId $baseName -SessionName $sessionName -ConversationId $conversationId -KnownModel $knownModel -PromptForAgy $promptForAgy -RawPromptPreview $promptText -Cwds $targetCwds -ModelChain $bridgeChain -ModelTier $modelTier -SlashCmd $effectiveSlashCmd -ExecutionMode $effectiveMode -ExistingSession $existingSession -Upgrade ([bool]$modelCheck.Upgrade) -RequestedAccount ([string]$directives.Account) -ExactModelOnly $isExactModelReq
+        }
         if ($bridgeCall.Handled) {
             $conv = Convert-SubBridgeCallToAgyResult $bridgeCall $modelTier $conversationId
             $agyResult = $conv.AgyResult
@@ -4346,7 +4632,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             if ($taskFallbackFrom) {
                 $baseAccNote = "$taskFallbackFrom 한도 소진/미응답으로 $taskAccount 에서 실행됨"
                 $taskAccountNote = Format-AgyAccountNoteWithSlotReasons $baseAccNote $bridgeCall.SlotReasons
-                Log "[부계정 대체 경고] $taskAccountNote"
+                Log "[계정 전환] $taskAccountNote"
             }
         } elseif ($bridgeCall.FallbackFrom -and -not $bridgeCall.FallbackToPrimary) {
             $taskAccount = "primary"
@@ -4393,7 +4679,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             if ($bridgeCall.FallbackFrom) {
                 $taskAccount = "primary"
                 $taskFallbackFrom = [string]$bridgeCall.FallbackFrom
-                $baseAccNote = "부계정($taskFallbackFrom) 한도 소진/미응답으로 주 계정 폴백"
+                $baseAccNote = "$taskFallbackFrom 한도 소진/미응답으로 주 계정에서 실행됨"
                 $taskAccountNote = Format-AgyAccountNoteWithSlotReasons $baseAccNote $bridgeCall.SlotReasons
                 Log "[계정 폴백 경고] $taskAccountNote"
                 if ($existingSession -and $conversationId -and $existingSession.PSObject.Properties['account'] -and ([string]$existingSession.account -notin @('', 'primary'))) {
@@ -4533,6 +4819,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                 } catch { $mainSkippedByNear = $false; if ($null -ne $agyResult -and -not $agyResult.Success -and -not $agyResult.ErrorMessage) { $agyResult = $null } }
             }
             if ($null -eq $agyResult) {
+                if (-not $script:IsSubWatcher -and $RuntimeDir -and (Get-Command Set-AgyPrimaryDispatched -ErrorAction SilentlyContinue)) {
+                    try { [void](Set-AgyPrimaryDispatched $RuntimeDir) } catch {}
+                }
                 $agyResult = Invoke-AgyWithFallback -safePrompt $safePrompt -targetCwd $targetCwds -skipPerm:$SkipPermissions -errFile $errFile -conversationId $conversationId -knownModel $knownModel -taskId $baseName -promptFile $tempPromptFile -modelChain $modelChain -tier $modelTier -slashCommand $effectiveSlashCmd -executionMode $effectiveMode
                 if ($null -ne $agyResult) {
                     $agyResult.Runner = "print"
@@ -4548,9 +4837,22 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             } elseif ($null -ne $agyResult -and (Get-Command Get-AgyAccountFailureKind -ErrorAction SilentlyContinue)) {
                 Get-AgyAccountFailureKind ([string]$agyResult.ErrorMessage)
             } else { "" }
+            $triedSubIds = @(if ($bridgeCall -and $bridgeCall.ContainsKey('TriedSlots') -and $null -ne $bridgeCall.TriedSlots) { @($bridgeCall.TriedSlots) } else { @() })
+            $hasUntriedSubSlots = $false
+            if ($null -ne $subCfgRoute -and $subCfgRoute.Enabled) {
+                foreach ($rs in @($subCfgRoute.Slots)) {
+                    $rsId = ([string](Get-AgySubObjProp $rs "Id" "")).Trim()
+                    if ($rsId -and ($triedSubIds -inotcontains $rsId)) { $hasUntriedSubSlots = $true; break }
+                }
+            }
+            $canTrySubFallback = if ($null -ne $subCfgRoute -and $subCfgRoute.Enabled -and @($subCfgRoute.Slots).Count -gt 0) {
+                $hasUntriedSubSlots
+            } else {
+                [string]::IsNullOrWhiteSpace([string]$bridgeCall.FallbackFrom)
+            }
             if (-not $script:IsSubWatcher -and
                 [string]::IsNullOrWhiteSpace([string]$directives.Account) -and
-                [string]::IsNullOrWhiteSpace([string]$bridgeCall.FallbackFrom) -and
+                $canTrySubFallback -and
                 -not $subFallbackTried -and
                 $null -ne $agyResult -and
                 -not $agyResult.Success -and
@@ -4561,6 +4863,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
 
                 $subFallbackTried = $true
                 $reasonLabel = Get-AgyAccountFailureLabel $accountFailKind
+                $fbBaseStr = if ($bridgeCall.FallbackFrom) { "$($bridgeCall.FallbackFrom)," + ("primary:" + $mainModel) } else { ("primary:" + $mainModel) }
                 $bridgeCall2 = Invoke-BridgeSubAccountPool `
                     -TaskId $baseName `
                     -SessionName $sessionName `
@@ -4577,9 +4880,10 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     -Upgrade ([bool]$modelCheck.Upgrade) `
                     -RequestedAccount "" `
                     -FamilyFallback `
-                    -FallbackFromBase ("primary:" + $mainModel) `
+                    -FallbackFromBase $fbBaseStr `
                     -FallbackReasonText $reasonLabel `
-                    -FallbackMainModel $mainModel
+                    -FallbackMainModel $mainModel `
+                    -ExcludeSlotIds $triedSubIds
 
                 if ($bridgeCall2.Handled) {
                     $conv2 = Convert-SubBridgeCallToAgyResult $bridgeCall2 $modelTier $conversationId
@@ -4678,9 +4982,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     Log ("Gemini 마지막 재시도 결과: {0}" -f $(if ($lastRes.Success) { "ok" } else { "실패" }))
                 }
             }
-            if ($bridgeCall.FallbackFrom) {
+            if ($bridgeCall.FallbackFrom -and $taskAccount -eq "primary") {
                 $fbModel = if ($agyResult.ModelUsed) { [string]$agyResult.ModelUsed } elseif ($modelChain.Count -gt 0) { [string]$modelChain[0] } else { "default" }
-                $accountFallbackBanner = "> [경고: 부계정($($bridgeCall.SubSlotsLabel)) 한도 소진/미응답으로 주 계정($fbModel)으로 폴백 실행했습니다. 다음 턴 전에 부계정을 다른 Google 계정으로 로그인하면 다음 위임부터 다시 부계정으로 실행합니다.]`r`n`r`n"
+                $accountFallbackBanner = "> [계정 전환: $($bridgeCall.SubSlotsLabel) 한도 소진/미응답으로 주 계정($fbModel)에서 실행했습니다.]`r`n`r`n"
             }
         }
         }
@@ -4966,7 +5270,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
     }
 
     # 지시파일을 processed 로 옮긴 뒤에 기록 저장소에 덧붙여야 방금 처리한 작업의 질문 내용도 바로 담긴다.
-    Complete-TaskQaRecord $baseName $file.FullName $doneFile $subTranscriptPath $subExplicitModels $subExplicitCtx $subExplicitCtxSize
+    Complete-TaskQaRecord $baseName $file.FullName $doneFile $subTranscriptPath $subExplicitModels $subExplicitCtx $subExplicitCtxSize $apiExplicitProcess
 }
 
 # 작업자 모드: 지시파일 하나만 처리하고 끝낸다(워처 본체는 시작하지 않는다)

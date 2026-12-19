@@ -7,7 +7,7 @@
 #   .\ensure-viewer-running.ps1                  # 꺼져 있으면 창 없이 켜고, 응답할 때까지 기다림
 #   .\ensure-viewer-running.ps1 -CheckOnly       # 켜지 않고 상태만 출력
 #   .\ensure-viewer-running.ps1 -Stop            # 창 없이 떠 있는 뷰어를 종료(창이 없어서 Ctrl+C 로 끌 수 없으므로). -Port 의 뷰어만 끕니다
-#   .\ensure-viewer-running.ps1 -Port 9000       # 포트 지정(기본 8787)
+#   .\ensure-viewer-running.ps1 -Port 9000       # 포트 지정(기본 44080)
 #
 # 출력과 종료 코드:
 #   ALIVE   (0)  이미 떠 있음(켜지 않음)           DEAD    (1)  꺼져 있음(-CheckOnly)
@@ -17,7 +17,7 @@
 # 창이 뜨지 않게 하는 방법: WScript.Shell.Run(명령, 0)으로 숨김 실행합니다(콘솔 창을 만들지 않음). 실패하면 Start-Process -WindowStyle Hidden 으로 대체합니다.
 
 param(
-    [int]$Port = 8787,
+    [int]$Port = 44080,
     [switch]$CheckOnly = $false,
     [switch]$Stop = $false,
     [int]$WaitSeconds = 30,
@@ -26,6 +26,8 @@ param(
     [string]$ViewerArgs = ""
 )
 
+$DefaultViewerPort = 44080
+$LegacyViewerPort = 8787
 $ViewerScript = Join-Path $PSScriptRoot "server.mjs"
 
 # 테스트용 폴링 간격(ms) 환경변수 SAMJIL_TEST_VIEWER_POLL_MS 를 읽는다. 미설정이면 0.
@@ -133,14 +135,14 @@ function Start-ViewerHidden([string]$ViewerScript, [int]$Port, [string]$ViewerAr
     }
 }
 
-# 명령줄이 이 포트의 뷰어를 가리키는지. 포트를 따로 주지 않고 켠 뷰어는 기본 포트(8787)의 것이다.
+# 명령줄이 이 포트의 뷰어를 가리키는지. 포트를 따로 주지 않고 켠 뷰어는 기본 포트($DefaultViewerPort)의 것이다.
 function Test-ViewerCommandLineForPort([string]$CommandLine, [int]$Port) {
     if (-not $CommandLine) { return $false }
     if ($CommandLine -match '(?:--port|-Port)[\s=]+(\d+)') { return ([int]$Matches[1] -eq $Port) }
-    return ($Port -eq 8787)
+    return ($Port -eq $DefaultViewerPort)
 }
 
-# node.exe 명령줄이 우리 뷰어인지 판별한다(--port 미지정 기본 8787 매칭 시 타 프로젝트의 node server.mjs 오종료 방지).
+# node.exe 명령줄이 우리 뷰어인지 판별한다(--port 미지정 기본 포트 매칭 시 타 프로젝트의 node server.mjs 오종료 방지).
 function Test-ViewerNodeProcess([string]$CommandLine) {
     if (-not $CommandLine -or $CommandLine -notmatch 'server\.mjs') { return $false }
     if ($CommandLine -match '(?:--port|-Port)[\s=]+\d+') { return $true }
@@ -150,14 +152,56 @@ function Test-ViewerNodeProcess([string]$CommandLine) {
     return $false
 }
 
-# 이 포트의 뷰어 프로세스(node server.mjs, 교체 중 옛 powershell serve-viewer.ps1, cmd serve-viewer.bat)를 찾는다. 다른 포트의 뷰어는 건드리지 않는다.
+# 이 설치 위치의 server.mjs($ScriptPath 전체 경로)를 옛 기본 포트($LegacyViewerPort)로 돌리는 node 명령줄인지 판별한다.
+# 다른 폴더의 뷰어 · 다른 프로그램 · 다른 포트로 일부러 켠 뷰어는 매칭하지 않는다.
+function Test-LegacyViewerCommandLine([string]$CommandLine, [string]$ScriptPath = $ViewerScript) {
+    if (-not $CommandLine -or -not $ScriptPath) { return $false }
+    $idx = $CommandLine.IndexOf($ScriptPath, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($idx -lt 0) { return $false }
+    if ($idx -gt 0) {
+        $prevCh = $CommandLine[$idx - 1]
+        if ($prevCh -ne '"' -and $prevCh -ne "'" -and -not [char]::IsWhiteSpace($prevCh)) { return $false }
+    }
+    $afterIdx = $idx + $ScriptPath.Length
+    if ($afterIdx -lt $CommandLine.Length) {
+        $nextCh = $CommandLine[$afterIdx]
+        if ($nextCh -ne '"' -and $nextCh -ne "'" -and -not [char]::IsWhiteSpace($nextCh)) { return $false }
+    }
+    return ($CommandLine -match '(?:--port|-Port)[\s=]+(\d+)' -and [int]$Matches[1] -eq $LegacyViewerPort)
+}
+
+# 대상 포트가 기본 포트일 때만 이 설치 위치의 server.mjs 를 옛 포트($LegacyViewerPort)로 돌리는 node 프로세스를 찾는다.
+function Get-LegacyViewerProcesses([int]$Port, [string]$ScriptPath = $ViewerScript) {
+    if ($Port -ne $DefaultViewerPort) { return @() }
+    return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessId -ne $PID -and $_.Name -eq 'node.exe' -and $_.CommandLine -and
+        (Test-LegacyViewerCommandLine $_.CommandLine $ScriptPath)
+    })
+}
+
+# 기본 포트 이전 정리: 같은 설치 위치의 옛 포트($LegacyViewerPort) 뷰어 node 프로세스를 종료한다.
+function Stop-LegacyViewerProcesses([int]$Port, [string]$ScriptPath = $ViewerScript) {
+    $legacy = @(Get-LegacyViewerProcesses $Port $ScriptPath)
+    foreach ($p in $legacy) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    return $legacy.Count
+}
+
+# 이 포트의 뷰어 프로세스(node server.mjs, 교체 중 옛 powershell serve-viewer.ps1, cmd serve-viewer.bat)를 찾는다.
+# 대상 포트가 기본 포트이면 이 설치 위치의 server.mjs 를 옛 포트($LegacyViewerPort)로 돌리는 node 프로세스도 함께 찾는다.
+# 다른 폴더의 뷰어 · 다른 프로그램 · 다른 포트의 뷰어는 건드리지 않는다.
 function Get-ViewerProcesses([int]$Port) {
     return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         $_.ProcessId -ne $PID -and $_.CommandLine -and (
-            ($_.Name -eq 'node.exe' -and (Test-ViewerNodeProcess $_.CommandLine)) -or
-            ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'serve-viewer\.ps1') -or
-            ($_.Name -eq 'cmd.exe' -and $_.CommandLine -match 'serve-viewer\.bat')) -and
-        (Test-ViewerCommandLineForPort $_.CommandLine $Port)
+            (
+                (
+                    ($_.Name -eq 'node.exe' -and (Test-ViewerNodeProcess $_.CommandLine)) -or
+                    ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'serve-viewer\.ps1') -or
+                    ($_.Name -eq 'cmd.exe' -and $_.CommandLine -match 'serve-viewer\.bat')
+                ) -and (Test-ViewerCommandLineForPort $_.CommandLine $Port)
+            ) -or (
+                $Port -eq $DefaultViewerPort -and $_.Name -eq 'node.exe' -and (Test-LegacyViewerCommandLine $_.CommandLine)
+            )
+        )
     })
 }
 
@@ -173,7 +217,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 0
     }
 
-    if (Test-ViewerAlive $Port) { Write-Output "ALIVE"; exit 0 }
+    if (Test-ViewerAlive $Port) {
+        # 기본 포트 기동 시 이미 새 뷰어가 떠 있으면, 같은 설치 위치의 옛 포트 뷰어만 정리한다(-CheckOnly 는 아무것도 끄지 않음).
+        if (-not $CheckOnly) { [void](Stop-LegacyViewerProcesses $Port) }
+        Write-Output "ALIVE"
+        exit 0
+    }
     if ($CheckOnly) { Write-Output "DEAD"; exit 1 }
 
     $nodeCheck = Test-ViewerNodeRuntime
@@ -198,7 +247,12 @@ if ($MyInvocation.InvocationName -ne '.') {
     $maxTries = [Math]::Max(1, [int][Math]::Ceiling(($WaitSeconds * 1000) / [double]$pollMs))
     for ($i = 0; $i -lt $maxTries; $i++) {
         Start-Sleep -Milliseconds $pollMs
-        if (Test-ViewerAlive $Port) { Write-Output "STARTED"; exit 0 }
+        if (Test-ViewerAlive $Port) {
+            # 새 뷰어가 응답한 뒤에 같은 설치 위치의 옛 포트 뷰어를 끈다.
+            [void](Stop-LegacyViewerProcesses $Port)
+            Write-Output "STARTED"
+            exit 0
+        }
     }
     Write-Output "FAILED"
     [Console]::Error.WriteLine("뷰어를 켰지만 ${WaitSeconds}초 안에 http://127.0.0.1:$Port 가 응답하지 않았습니다.")

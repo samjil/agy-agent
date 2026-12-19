@@ -14,6 +14,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$USERPROFILE/.samjil/de
 | `DEAD` | 1 | not running: submit anyway (`submit-task.ps1` starts it, or runs the task directly when it cannot start) |
 | `MANUAL_STOP` | 2 | stopped with `stop-agy.ps1`: submit anyway — `submit-task.ps1` clears `manual_stop.flag` and starts it, or runs the task directly when it cannot start. Never ask or do the job yourself just because the watcher is off |
 
+These states are about the watcher process only. Whether the user switched delegation off is separate: `sub/agy-delegation-state.ps1` prints `ON`, `API_ONLY` or `OFF`. On `OFF`, do not submit; do the work yourself.
+
 Anything else (empty output, error) means the check failed. Do not read that as "running". Ask the user to run the installer (`install.ps1`) again.
 
 ## Start (hidden, no console window)
@@ -40,4 +42,4 @@ Do not start it with `start-agy.ps1` (opens a console window) unless the user wa
 
 ## Dashboard (optional)
 
-`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$USERPROFILE/.samjil/viewer/ensure-viewer-running.ps1"` starts a local page at `http://127.0.0.1:8787` showing every delegated task, answers and token use. Stop it with `-Stop`.
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$USERPROFILE/.samjil/viewer/ensure-viewer-running.ps1"` starts a local page at `http://127.0.0.1:44080` showing every delegated task, answers and token use. Stop it with `-Stop`.

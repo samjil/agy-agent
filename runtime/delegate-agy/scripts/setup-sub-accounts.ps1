@@ -10,6 +10,9 @@
 # 사용법:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File setup-sub-accounts.ps1 -Slots sub1,sub2
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File setup-sub-accounts.ps1 -DryRun
+#
+# 부계정은 위임 전용이라 시작 · 잠금 해제 화면의 계정 목록에서 숨긴다(Winlogon SpecialAccounts\UserList).
+# 예약 작업과 runas 는 계정 이름으로 직접 로그온하므로 영향이 없다. 목록에 보이게 두려면 -ShowOnLogonScreen.
 
 param(
     [string[]]$Slots = @("sub1", "sub2"),
@@ -26,6 +29,7 @@ param(
     [switch]$SkipTaskRegistration,
     [switch]$SkipAcl,
     [switch]$SkipJunctions,
+    [switch]$ShowOnLogonScreen,
     [string]$PasswordPlainText = ""
 )
 
@@ -459,6 +463,23 @@ function Ensure-SubLocalGroupMembership {
     }
 }
 
+$script:SubLogonUserListKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList"
+
+function Set-SubAccountLogonScreenHidden {
+    <# 부계정을 로그인 화면 계정 목록에서 숨기거나(-Hidden $true: 값 0) 다시 보이게 한다(값 삭제). 계정 자체와 로그온은 그대로다. #>
+    param(
+        [Parameter(Mandatory = $true)][string]$WindowsUser,
+        [bool]$Hidden = $true,
+        [string]$KeyPath = $script:SubLogonUserListKey
+    )
+    if ($Hidden) {
+        if (-not (Test-Path -LiteralPath $KeyPath)) { New-Item -Path $KeyPath -Force | Out-Null }
+        New-ItemProperty -LiteralPath $KeyPath -Name $WindowsUser -PropertyType DWord -Value 0 -Force | Out-Null
+    } elseif (Test-Path -LiteralPath $KeyPath) {
+        Remove-ItemProperty -LiteralPath $KeyPath -Name $WindowsUser -ErrorAction SilentlyContinue
+    }
+}
+
 function Grant-SubBatchLogonRight {
     <# LSA LsaAddAccountRights 로 LogonType=Password 작업에 필요한 SeBatchLogonRight(배치 작업으로 로그온)를 부여한다. #>
     param([Parameter(Mandatory = $true)][string]$AccountName)
@@ -702,6 +723,12 @@ try {
                 Write-Host "[i] 기존 Windows 부계정 확인 및 비밀번호/만료 설정 갱신: $winUser" -ForegroundColor Gray
             }
             Ensure-SubLocalGroupMembership -WindowsUser $winUser
+            Set-SubAccountLogonScreenHidden -WindowsUser $winUser -Hidden (-not $ShowOnLogonScreen)
+            if ($ShowOnLogonScreen) {
+                Write-Host "[i] 로그인 화면 계정 목록에 보이게 둠: $winUser" -ForegroundColor Gray
+            } else {
+                Write-Host "[+] 로그인 화면 계정 목록에서 숨김: $winUser (보이게 하려면 -ShowOnLogonScreen)" -ForegroundColor Green
+            }
         }
 
         # 5. 브리지 슬롯(Users 상속 제거 + 자기 슬롯만 M) + 공용 스크립트 + 스킬 정션(상위 Traverse 포함) + agy CLI ACL

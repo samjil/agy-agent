@@ -24,7 +24,11 @@ param(
     [string]$Model = "",
     [int]$ChunkChars = 5000,
     [int]$TimeoutSeconds = 170,
-    [string]$Since = ""
+    [string]$Since = "",
+    [string]$TranscriptPath = "",
+    # 0 이상이면 그 단계 하나만 번역한다(뷰어의 생각 하나 번역 · 다시 번역). OnlyField 를 주면 그 칸만.
+    [int]$OnlyStep = -1,
+    [string]$OnlyField = ""
 )
 
 $script:ExplicitModel = [bool]($PSBoundParameters.ContainsKey('Model') -and -not [string]::IsNullOrWhiteSpace($Model))
@@ -42,7 +46,7 @@ if (Test-Path -LiteralPath $geminiUsageScript -PathType Leaf) {
 
 # 모델을 주지 않으면 설정(config\models.json)의 translate 단계(기본 quick)의 주 모델을 쓴다.
 if (-not $Model) {
-    $Model = "gemini-4-hydrogen-low"
+    $Model = "gemini-helium-low"
     try {
         . (Join-Path $PSScriptRoot "agy-models.ps1")
         $trCfg = Get-AgyModelConfig
@@ -147,6 +151,18 @@ function Get-TranslationTodo($Steps, $Items) {
         if ($any) { [void]$todo.Add($item) }
     }
     return @($todo.ToArray())
+}
+
+# OnlyStep 을 주었으면 할 일에서 그 단계(OnlyField 를 주었으면 그 칸)만 남긴다.
+function Select-OnlyStepTodo($Todo) {
+    if ($OnlyStep -lt 0) { return @($Todo) }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($it in @($Todo | Where-Object { $null -ne $_ -and [int]$_.i -eq $OnlyStep })) {
+        if (-not $OnlyField) { [void]$out.Add($it); continue }
+        if (-not $it.Contains($OnlyField)) { continue }
+        [void]$out.Add([ordered]@{ i = $it.i; $OnlyField = $it[$OnlyField] })
+    }
+    return @($out.ToArray())
 }
 
 # 한 번에 보내는 양을 MaxChars 글자 안쪽으로 나눈다. 한 항목이 혼자 MaxChars 를 넘어도 그 항목은 따로 한 덩어리로 보낸다.
@@ -406,6 +422,7 @@ function Invoke-GeminiTranslate {
         [int]$TimeoutSeconds = 170,
         [string]$DataDir = "",
         [int]$RetryDelaySeconds = 20,
+        [string]$ThinkingLevel = "minimal",
         [scriptblock]$HttpSender = $null
     )
     if ([string]::IsNullOrWhiteSpace($ApiKey)) {
@@ -415,6 +432,15 @@ function Invoke-GeminiTranslate {
     $bodyObj = [ordered]@{
         model = $Model
         input = $Prompt
+    }
+    $normThink = if ([string]::IsNullOrWhiteSpace($ThinkingLevel)) { "" } else { $ThinkingLevel.Trim().ToLowerInvariant() }
+    if ($normThink -in @("minimal", "low", "medium", "high", "xhigh")) {
+        if ($normThink -eq "minimal" -and ($Model -notmatch '^(?i)gemini-(?:helium|3\.5-flash-lite)$')) {
+            $normThink = "low"
+        }
+        $bodyObj["generation_config"] = [ordered]@{
+            thinking_level = $normThink
+        }
     }
     $bodyJson = ConvertTo-Json -InputObject $bodyObj -Compress -Depth 4
 
@@ -443,7 +469,7 @@ function Invoke-GeminiTranslate {
             } catch {
                 try {
                     if (Get-Command Add-GeminiApiUsage -ErrorAction SilentlyContinue) {
-                        [void](Add-GeminiApiUsage -Model $Model -Tokens 0 -DataDir $DataDir)
+                        [void](Add-GeminiApiUsage -Model $Model -Tokens 0 -DataDir $DataDir -Failed 1)
                     }
                 } catch {}
                 throw "Gemini API 응답을 JSON 으로 해석하지 못했습니다"
@@ -462,7 +488,7 @@ function Invoke-GeminiTranslate {
         if ($statusCode -gt 0) {
             try {
                 if (Get-Command Add-GeminiApiUsage -ErrorAction SilentlyContinue) {
-                    [void](Add-GeminiApiUsage -Model $Model -Tokens 0 -DataDir $DataDir)
+                    [void](Add-GeminiApiUsage -Model $Model -Tokens 0 -DataDir $DataDir -Failed 1)
                 }
             } catch {}
         }
@@ -501,6 +527,17 @@ function Invoke-GeminiTranslate {
     throw $lastErrMsg
 }
 
+# 번역에 쓸 대화 기록 경로를 정한다. -TranscriptPath 가 로컬 .jsonl 파일이면 그걸 쓰고, 아니면 주계정 기록을 찾는다.
+function Resolve-ProcessTranslateTranscriptPath([string]$ConversationId, [string]$TranscriptPath = "") {
+    if (-not [string]::IsNullOrWhiteSpace($TranscriptPath)) {
+        $cand = $TranscriptPath.Trim()
+        if (($cand -notmatch '^[\\/]{2}') -and ($cand -match '\.jsonl$') -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            return $cand
+        }
+    }
+    return (Get-AgyTranscriptPath (Get-AgyHomeDir) $ConversationId)
+}
+
 # ---- 본체: 인자가 있을 때만 실행(dot-source 하면 함수만 정의) ----
 if ($ConversationId -and $OutFile) {
     $runFile = "$OutFile.running"
@@ -510,14 +547,19 @@ if ($ConversationId -and $OutFile) {
     $apiKey = if (Get-Command Get-GeminiApiKey -ErrorAction SilentlyContinue) { Get-GeminiApiKey -DataDir $dataDir } else { $null }
     $useGeminiApi = -not [string]::IsNullOrWhiteSpace($apiKey)
     $effectiveModel = $Model
+    $effectiveThinkingLevel = "minimal"
     if ($useGeminiApi -and -not $script:ExplicitModel) {
-        $effectiveModel = (Get-GeminiApiConfig).TranslateModel
+        $trApiCfg = Get-GeminiApiConfig
+        $effectiveModel = $trApiCfg.TranslateModel
+        if ($trApiCfg.Contains('TranslateThinkingLevel') -and $trApiCfg.TranslateThinkingLevel) {
+            $effectiveThinkingLevel = [string]$trApiCfg.TranslateThinkingLevel
+        }
     }
     try {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutFile) | Out-Null
         [System.IO.File]::WriteAllText($runFile, ('{{"pid":{0},"started":"{1}"}}' -f $PID, (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")), (New-Object System.Text.UTF8Encoding($false)))
 
-        $tp = Get-AgyTranscriptPath (Get-AgyHomeDir) $ConversationId
+        $tp = Resolve-ProcessTranslateTranscriptPath $ConversationId $TranscriptPath
         if (-not $tp -or -not (Test-Path -LiteralPath $tp -PathType Leaf)) {
             Write-TranslationCache $OutFile "unavailable" "Agy 대화 기록이 남아 있지 않아 번역할 수 없습니다" 0 @{} $effectiveModel
             return
@@ -526,7 +568,7 @@ if ($ConversationId -and $OutFile) {
         if ($Since) {
             try { $sinceDt = [datetime]::Parse($Since, [System.Globalization.CultureInfo]::InvariantCulture) } catch {}
         }
-        $steps = @((Read-AgyProcessSteps $tp 0 1500 500 300 $sinceDt).Steps)
+        $steps = @((Read-AgyProcessSteps $tp 0 1500 4000 300 $sinceDt).Steps)
         $cache = Read-TranslationCache $OutFile
         $items = $cache.Items
         $covered = $cache.StepsCovered
@@ -535,7 +577,7 @@ if ($ConversationId -and $OutFile) {
         # 모델이 일부 칸을 원문 그대로 돌려주면 그 칸은 저장하지 않는다. 남은 칸만 모아 한 번 더 시도한다.
         for ($pass = 1; $pass -le 2; $pass++) {
         if ($err) { break }
-        $passTodo = @(Get-TranslationTodo $steps $items)
+        $passTodo = @(Select-OnlyStepTodo @(Get-TranslationTodo $steps $items))
         if ($passTodo.Count -eq 0) { break }
         foreach ($chunk in @(Split-TranslationChunks $passTodo $ChunkChars)) {
             # 번역 대신 계획서를 만들거나 빈 답을 돌려주면 한 번 더 불러 본다(시간 초과와 Gemini HTTP 오류는 다시 하지 않는다).
@@ -545,7 +587,7 @@ if ($ConversationId -and $OutFile) {
                 try {
                     $promptText = New-TranslationPrompt $chunk
                     $rawReply = if ($useGeminiApi) {
-                        Invoke-GeminiTranslate -Prompt $promptText -Model $effectiveModel -ApiKey $apiKey -TimeoutSeconds $TimeoutSeconds -DataDir $dataDir
+                        Invoke-GeminiTranslate -Prompt $promptText -Model $effectiveModel -ApiKey $apiKey -TimeoutSeconds $TimeoutSeconds -DataDir $dataDir -ThinkingLevel $effectiveThinkingLevel
                     } else {
                         Invoke-AgyTranslate $promptText $effectiveModel $TimeoutSeconds
                     }
@@ -563,10 +605,11 @@ if ($ConversationId -and $OutFile) {
         }
         }
         if (-not $err) {
-            $left = @(Get-TranslationTodo $steps $items).Count
+            $left = @(Select-OnlyStepTodo @(Get-TranslationTodo $steps $items)).Count
             if ($left -gt 0) { $err = "$left 단계가 한글로 번역되지 않고 원문 그대로 돌아왔습니다. 다시 시도해 주세요" }
         }
         if ($err) { Write-TranslationCache $OutFile "error" $err $covered $items $effectiveModel }
+        elseif ($OnlyStep -ge 0) { Write-TranslationCache $OutFile "done" "" $covered $items $effectiveModel }
         else { Write-TranslationCache $OutFile "done" "" $steps.Count $items $effectiveModel }
     } catch {
         try { Write-TranslationCache $OutFile "error" $_.Exception.Message $covered $items $effectiveModel } catch {}

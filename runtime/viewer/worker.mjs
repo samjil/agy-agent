@@ -1246,7 +1246,7 @@ function getAgyFailureCategory(record2) {
     judgeText
   )) {
     category = "transient_backend";
-  } else if (/끝내지 못하고 사라졌습니다|작업자가 시작한 뒤 결과 없이|작업자 오류|작업자를 띄우지 못했|워처가 (?:꺼|멈)|agy 실행 중 오류/i.test(
+  } else if (/끝내지 못하고 사라졌습니다|작업자가 시작한 뒤 결과 없이|작업자 오류|작업자를 띄우지 못했|워처가 (?:꺼|멈)|agy 실행 중 오류|Agy 응답을 JSON으로 해석할 수 없음|Agy 실행 오류/i.test(
     judgeText
   )) {
     category = "watcher_problem";
@@ -1670,10 +1670,44 @@ function getClaudeSubagentTranscriptPath(mainTranscriptPath, agentId) {
   const subDir = path4.win32.join(mainTranscriptPath.replace(/\.jsonl$/i, ""), "subagents");
   return path4.win32.join(subDir, `agent-${safe}.jsonl`);
 }
-function readTranscriptLines(filePath) {
-  const raw = fs4.readFileSync(filePath, "utf8");
-  const clean = raw.charCodeAt(0) === 65279 ? raw.slice(1) : raw;
-  return clean.split(/\r?\n/);
+var TRANSCRIPT_CHUNK_BYTES = 1024 * 1024;
+function* iterateTranscriptLines(filePath, chunkBytes = TRANSCRIPT_CHUNK_BYTES) {
+  const toLine = (parts, first) => {
+    let line = (parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8");
+    if (first && line.charCodeAt(0) === 65279) line = line.slice(1);
+    return line.endsWith("\r") ? line.slice(0, -1) : line;
+  };
+  const fd = fs4.openSync(filePath, "r");
+  try {
+    let pending = [];
+    let first = true;
+    for (; ; ) {
+      const buf = Buffer.allocUnsafe(chunkBytes);
+      const read = fs4.readSync(fd, buf, 0, chunkBytes, null);
+      if (read <= 0) break;
+      let start = 0;
+      for (; ; ) {
+        const nlAt = buf.indexOf(10, start);
+        if (nlAt < 0 || nlAt >= read) break;
+        pending.push(buf.subarray(start, nlAt));
+        yield toLine(pending, first);
+        first = false;
+        pending = [];
+        start = nlAt + 1;
+      }
+      if (start < read) pending.push(buf.subarray(start, read));
+    }
+    if (pending.length > 0) yield toLine(pending, first);
+  } finally {
+    fs4.closeSync(fd);
+  }
+}
+function* safeTranscriptLines(filePath) {
+  try {
+    if (!fs4.statSync(filePath).isFile()) return;
+    yield* iterateTranscriptLines(filePath);
+  } catch {
+  }
 }
 function getClaudeDelegationUsage(mainTranscriptPath = "", taskId = "", agentId = "") {
   if (!taskId && !agentId) return null;
@@ -1688,150 +1722,141 @@ function getClaudeDelegationUsage(mainTranscriptPath = "", taskId = "", agentId 
   let handbackAfterMsgId = "";
   let syncAfterLaunchMsgId = "";
   if (mainTranscriptPath) {
-    let lines = null;
-    try {
-      if (fs4.statSync(mainTranscriptPath).isFile()) {
-        lines = readTranscriptLines(mainTranscriptPath);
+    const msgUsage = /* @__PURE__ */ new Map();
+    const toolUseToMsgId = /* @__PURE__ */ new Map();
+    const toolUseIsBgAgent = /* @__PURE__ */ new Set();
+    const matchedIds = /* @__PURE__ */ new Set();
+    let awaitReview = false;
+    let seenLaunchResult = false;
+    let awaitAfterLaunch = false;
+    let awaitAfterHandback = false;
+    const needle = agentId || taskId;
+    let lineNo = 0;
+    for (const ln of safeTranscriptLines(mainTranscriptPath)) {
+      lineNo += 1;
+      if (!ln) continue;
+      const isAsstHint = ln.includes('"assistant"');
+      const isUserHint = ln.includes('"user"');
+      if (!isAsstHint && !isUserHint) continue;
+      if (!isAsstHint && needle && !ln.includes(needle)) continue;
+      let obj;
+      try {
+        obj = JSON.parse(ln);
+      } catch {
+        continue;
       }
-    } catch {
-      lines = null;
-    }
-    if (lines) {
-      const msgUsage = /* @__PURE__ */ new Map();
-      const toolUseToMsgId = /* @__PURE__ */ new Map();
-      const toolUseIsBgAgent = /* @__PURE__ */ new Set();
-      const matchedIds = /* @__PURE__ */ new Set();
-      let awaitReview = false;
-      let seenLaunchResult = false;
-      let awaitAfterLaunch = false;
-      let awaitAfterHandback = false;
-      const needle = agentId || taskId;
-      for (let i = 0; i < lines.length; i += 1) {
-        const ln = lines[i];
-        if (!ln) continue;
-        const isAsstHint = ln.includes('"assistant"');
-        const isUserHint = ln.includes('"user"');
-        if (!isAsstHint && !isUserHint) continue;
-        if (!isAsstHint && needle && !ln.includes(needle)) continue;
-        let obj;
-        try {
-          obj = JSON.parse(ln);
-        } catch {
-          continue;
+      if (!isPlainObject2(obj)) continue;
+      const recType = typeof obj.type === "string" ? obj.type : "";
+      if (recType === "assistant") {
+        const u = readUsageObj(obj, lineNo);
+        if (!u) continue;
+        const mid = u.id;
+        mergeUsageAcc(msgUsage, u, false);
+        if (agentId) {
+          if (awaitAfterLaunch) {
+            if (!syncAfterLaunchMsgId) syncAfterLaunchMsgId = mid;
+            awaitAfterLaunch = false;
+          }
+          if (awaitAfterHandback) {
+            if (!handbackAfterMsgId) handbackAfterMsgId = mid;
+            awaitAfterHandback = false;
+          }
+        } else if (awaitReview) {
+          matchedIds.add(mid);
+          awaitReview = false;
+          reviewFound = true;
         }
-        if (!isPlainObject2(obj)) continue;
-        const recType = typeof obj.type === "string" ? obj.type : "";
-        if (recType === "assistant") {
-          const u = readUsageObj(obj, i + 1);
-          if (!u) continue;
-          const mid = u.id;
-          mergeUsageAcc(msgUsage, u, false);
-          if (agentId) {
-            if (awaitAfterLaunch) {
-              if (!syncAfterLaunchMsgId) syncAfterLaunchMsgId = mid;
-              awaitAfterLaunch = false;
-            }
-            if (awaitAfterHandback) {
-              if (!handbackAfterMsgId) handbackAfterMsgId = mid;
-              awaitAfterHandback = false;
-            }
-          } else if (awaitReview) {
-            matchedIds.add(mid);
-            awaitReview = false;
-            reviewFound = true;
-          }
-          if (Array.isArray(u.content)) {
-            for (const blk of u.content) {
-              if (!isPlainObject2(blk) || blk.type !== "tool_use") continue;
-              const tid = blk.id !== void 0 && blk.id !== null ? String(blk.id) : "";
-              if (!tid) continue;
-              toolUseToMsgId.set(tid, mid);
-              const tName = blk.name !== void 0 && blk.name !== null ? String(blk.name) : "";
-              const tInput = blk.input;
-              if (agentId) {
-                if ((tName === "Agent" || tName === "Task") && isPlainObject2(tInput)) {
-                  if (tInput.run_in_background === true) {
-                    toolUseIsBgAgent.add(tid);
-                  }
+        if (Array.isArray(u.content)) {
+          for (const blk of u.content) {
+            if (!isPlainObject2(blk) || blk.type !== "tool_use") continue;
+            const tid = blk.id !== void 0 && blk.id !== null ? String(blk.id) : "";
+            if (!tid) continue;
+            toolUseToMsgId.set(tid, mid);
+            const tName = blk.name !== void 0 && blk.name !== null ? String(blk.name) : "";
+            const tInput = blk.input;
+            if (agentId) {
+              if ((tName === "Agent" || tName === "Task") && isPlainObject2(tInput)) {
+                if (tInput.run_in_background === true) {
+                  toolUseIsBgAgent.add(tid);
                 }
-              } else if (taskId && tInput !== void 0 && tInput !== null) {
-                try {
-                  const inpStr = JSON.stringify(tInput);
-                  if (inpStr && inpStr.includes(taskId)) {
-                    matchedIds.add(mid);
-                  }
-                } catch {
+              }
+            } else if (taskId && tInput !== void 0 && tInput !== null) {
+              try {
+                const inpStr = JSON.stringify(tInput);
+                if (inpStr && inpStr.includes(taskId)) {
+                  matchedIds.add(mid);
                 }
+              } catch {
               }
             }
           }
-        } else if (recType === "user") {
-          const uMsg = obj.message;
-          if (!isPlainObject2(uMsg)) continue;
-          const uContent = uMsg.content;
-          if (agentId) {
-            let foundLaunchInLine = false;
-            let mentionsAgentInLine = false;
-            if (typeof uContent === "string") {
-              if (uContent.includes(agentId)) mentionsAgentInLine = true;
-            } else if (Array.isArray(uContent)) {
-              for (const blk of uContent) {
-                if (isPlainObject2(blk) && blk.type === "tool_result") {
-                  const rt = flattenContent(blk.content);
-                  if (rt && rt.includes(agentId)) {
-                    mentionsAgentInLine = true;
-                    const tuid = blk.tool_use_id !== void 0 && blk.tool_use_id !== null ? String(blk.tool_use_id) : "";
-                    if (!launchMsgId && tuid && toolUseToMsgId.has(tuid) && rt.includes(`agentId: ${agentId}`)) {
-                      launchMsgId = toolUseToMsgId.get(tuid);
-                      seenLaunchResult = true;
-                      foundLaunchInLine = true;
-                      const launchIsAsync = toolUseIsBgAgent.has(tuid) || rt.toLowerCase().includes("async agent launched");
-                      if (!launchIsAsync) {
-                        awaitAfterLaunch = true;
-                      }
-                    }
-                  }
-                } else if (isPlainObject2(blk) && blk.type === "text" && blk.text !== void 0 && blk.text !== null) {
-                  if (String(blk.text).includes(agentId)) {
-                    mentionsAgentInLine = true;
-                  }
-                }
-              }
-            }
-            if (seenLaunchResult && !foundLaunchInLine && mentionsAgentInLine && !handbackAfterMsgId) {
-              awaitAfterHandback = true;
-            }
+        }
+      } else if (recType === "user") {
+        const uMsg = obj.message;
+        if (!isPlainObject2(uMsg)) continue;
+        const uContent = uMsg.content;
+        if (agentId) {
+          let foundLaunchInLine = false;
+          let mentionsAgentInLine = false;
+          if (typeof uContent === "string") {
+            if (uContent.includes(agentId)) mentionsAgentInLine = true;
           } else if (Array.isArray(uContent)) {
             for (const blk of uContent) {
-              if (!isPlainObject2(blk) || blk.type !== "tool_result") continue;
-              const rt = flattenContent(blk.content);
-              if (!rt) continue;
-              const tuid = blk.tool_use_id !== void 0 && blk.tool_use_id !== null ? String(blk.tool_use_id) : "";
-              if (tuid && toolUseToMsgId.has(tuid) && rt.includes(`submitted: ${taskId}`)) {
-                matchedIds.add(toolUseToMsgId.get(tuid));
+              if (isPlainObject2(blk) && blk.type === "tool_result") {
+                const rt = flattenContent(blk.content);
+                if (rt && rt.includes(agentId)) {
+                  mentionsAgentInLine = true;
+                  const tuid = blk.tool_use_id !== void 0 && blk.tool_use_id !== null ? String(blk.tool_use_id) : "";
+                  if (!launchMsgId && tuid && toolUseToMsgId.has(tuid) && rt.includes(`agentId: ${agentId}`)) {
+                    launchMsgId = toolUseToMsgId.get(tuid);
+                    seenLaunchResult = true;
+                    foundLaunchInLine = true;
+                    const launchIsAsync = toolUseIsBgAgent.has(tuid) || rt.toLowerCase().includes("async agent launched");
+                    if (!launchIsAsync) {
+                      awaitAfterLaunch = true;
+                    }
+                  }
+                }
+              } else if (isPlainObject2(blk) && blk.type === "text" && blk.text !== void 0 && blk.text !== null) {
+                if (String(blk.text).includes(agentId)) {
+                  mentionsAgentInLine = true;
+                }
               }
-              if (rt.includes(`===RESULT=== ${taskId}`) || rt.includes(`===CANCELLED=== ${taskId}`) || rt.includes(`===ERROR=== ${taskId}`)) {
-                awaitReview = true;
-              }
+            }
+          }
+          if (seenLaunchResult && !foundLaunchInLine && mentionsAgentInLine && !handbackAfterMsgId) {
+            awaitAfterHandback = true;
+          }
+        } else if (Array.isArray(uContent)) {
+          for (const blk of uContent) {
+            if (!isPlainObject2(blk) || blk.type !== "tool_result") continue;
+            const rt = flattenContent(blk.content);
+            if (!rt) continue;
+            const tuid = blk.tool_use_id !== void 0 && blk.tool_use_id !== null ? String(blk.tool_use_id) : "";
+            if (tuid && toolUseToMsgId.has(tuid) && rt.includes(`submitted: ${taskId}`)) {
+              matchedIds.add(toolUseToMsgId.get(tuid));
+            }
+            if (rt.includes(`===RESULT=== ${taskId}`) || rt.includes(`===CANCELLED=== ${taskId}`) || rt.includes(`===ERROR=== ${taskId}`)) {
+              awaitReview = true;
             }
           }
         }
       }
-      if (agentId) {
-        if (launchMsgId) matchedIds.add(launchMsgId);
-        if (handbackAfterMsgId) matchedIds.add(handbackAfterMsgId);
-        else if (syncAfterLaunchMsgId) matchedIds.add(syncAfterLaunchMsgId);
-      }
-      for (const mid of matchedIds) {
-        const mu = msgUsage.get(mid);
-        if (mu) {
-          mainIn += mu.in;
-          mainCw += mu.cache_write;
-          mainCw1h += mu.cache_write_1h;
-          mainCr += mu.cache_read;
-          mainOut += mu.out;
-          mainCalls += 1;
-        }
+    }
+    if (agentId) {
+      if (launchMsgId) matchedIds.add(launchMsgId);
+      if (handbackAfterMsgId) matchedIds.add(handbackAfterMsgId);
+      else if (syncAfterLaunchMsgId) matchedIds.add(syncAfterLaunchMsgId);
+    }
+    for (const mid of matchedIds) {
+      const mu = msgUsage.get(mid);
+      if (mu) {
+        mainIn += mu.in;
+        mainCw += mu.cache_write;
+        mainCw1h += mu.cache_write_1h;
+        mainCr += mu.cache_read;
+        mainOut += mu.out;
+        mainCalls += 1;
       }
     }
   }
@@ -1839,61 +1864,52 @@ function getClaudeDelegationUsage(mainTranscriptPath = "", taskId = "", agentId 
   if (agentId && mainTranscriptPath) {
     const subPath = getClaudeSubagentTranscriptPath(mainTranscriptPath, agentId);
     if (subPath) {
-      let subLines = null;
-      try {
-        if (fs4.statSync(subPath).isFile()) {
-          subLines = readTranscriptLines(subPath);
+      const subUsage = /* @__PURE__ */ new Map();
+      let subLineNo = 0;
+      for (const ln2 of safeTranscriptLines(subPath)) {
+        subLineNo += 1;
+        if (!ln2 || !ln2.includes('"assistant"') || !ln2.includes('"usage"')) continue;
+        let obj2;
+        try {
+          obj2 = JSON.parse(ln2);
+        } catch {
+          continue;
         }
-      } catch {
-        subLines = null;
+        const u2 = readUsageObj(obj2, subLineNo);
+        if (!u2) continue;
+        mergeUsageAcc(subUsage, u2, true);
       }
-      if (subLines) {
-        const subUsage = /* @__PURE__ */ new Map();
-        for (let i = 0; i < subLines.length; i += 1) {
-          const ln2 = subLines[i];
-          if (!ln2 || !ln2.includes('"assistant"') || !ln2.includes('"usage"')) continue;
-          let obj2;
-          try {
-            obj2 = JSON.parse(ln2);
-          } catch {
-            continue;
+      if (subUsage.size > 0) {
+        let sIn = 0;
+        let sCw = 0;
+        let sCw1h = 0;
+        let sCr = 0;
+        let sOut = 0;
+        let sCtx = 0;
+        let sCtxModel = "";
+        for (const v of subUsage.values()) {
+          sIn += v.in;
+          sCw += v.cache_write;
+          sCw1h += v.cache_write_1h;
+          sCr += v.cache_read;
+          sOut += v.out;
+          const vCtx = v.in + v.cache_write + v.cache_read;
+          if (vCtx > sCtx) {
+            sCtx = vCtx;
+            sCtxModel = v.model ?? "";
           }
-          const u2 = readUsageObj(obj2, i + 1);
-          if (!u2) continue;
-          mergeUsageAcc(subUsage, u2, true);
         }
-        if (subUsage.size > 0) {
-          let sIn = 0;
-          let sCw = 0;
-          let sCw1h = 0;
-          let sCr = 0;
-          let sOut = 0;
-          let sCtx = 0;
-          let sCtxModel = "";
-          for (const v of subUsage.values()) {
-            sIn += v.in;
-            sCw += v.cache_write;
-            sCw1h += v.cache_write_1h;
-            sCr += v.cache_read;
-            sOut += v.out;
-            const vCtx = v.in + v.cache_write + v.cache_read;
-            if (vCtx > sCtx) {
-              sCtx = vCtx;
-              sCtxModel = v.model ?? "";
-            }
-          }
-          subResult = {
-            in: sIn,
-            cache_write: sCw,
-            cache_write_1h: sCw1h,
-            cache_read: sCr,
-            out: sOut,
-            total: sIn + sCw + sCr + sOut,
-            calls: subUsage.size,
-            ctx: sCtx,
-            ctx_model: sCtxModel
-          };
-        }
+        subResult = {
+          in: sIn,
+          cache_write: sCw,
+          cache_write_1h: sCw1h,
+          cache_read: sCr,
+          out: sOut,
+          total: sIn + sCw + sCr + sOut,
+          calls: subUsage.size,
+          ctx: sCtx,
+          ctx_model: sCtxModel
+        };
       }
     }
   }
@@ -3221,3325 +3237,6 @@ function buildCompactDelegationIndexFromDisk(input2) {
   }
 }
 
-// server/src/domain/limits/claude-window.ts
-import crypto from "node:crypto";
-import fs8 from "node:fs";
-import path8 from "node:path";
-
-// server/src/domain/models.ts
-import fs7 from "node:fs";
-import path7 from "node:path";
-import { fileURLToPath } from "node:url";
-
-// server/src/runtime/find-script.ts
-import fs6 from "node:fs";
-import path6 from "node:path";
-var VIEWER_MIGRATED_SCRIPTS = /* @__PURE__ */ new Set([
-  "limits-estimate.ps1",
-  "scan-claude-links.ps1"
-]);
-function isExistingFile(p) {
-  try {
-    return fs6.statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
-function resolveContainedCandidate(rootDir, subRel) {
-  if (!rootDir) return null;
-  const resolvedRoot = path6.win32.resolve(rootDir);
-  const joined = path6.win32.join(rootDir, subRel);
-  const resolvedCandidate = path6.win32.resolve(joined);
-  const rel = path6.win32.relative(resolvedRoot, resolvedCandidate);
-  if (!rel || rel === ".." || rel.startsWith("..\\") || path6.win32.isAbsolute(rel)) {
-    return null;
-  }
-  return joined;
-}
-function normalizeSafeRelPath(relPath) {
-  if (!relPath || relPath.includes("\0")) {
-    return null;
-  }
-  if (/^[\\/]|^[A-Za-z]:/.test(relPath) || path6.win32.isAbsolute(relPath)) {
-    return null;
-  }
-  const normRel = relPath.replace(/\//g, "\\");
-  const segments = normRel.split("\\").filter((seg) => seg.length > 0);
-  if (segments.length === 0) {
-    return null;
-  }
-  for (const seg of segments) {
-    if (seg === ".." || seg === "." || seg.includes(":")) {
-      return null;
-    }
-  }
-  return segments.join("\\");
-}
-function findInDelegateCandidates(subRel, paths) {
-  const roots = [];
-  if (paths.agyDelegateScripts) {
-    roots.push(paths.agyDelegateScripts);
-  }
-  if (paths.parentDir) {
-    roots.push(path6.win32.join(paths.parentDir, "delegate-agy", "scripts"));
-  }
-  if (paths.userProfile) {
-    roots.push(path6.win32.join(paths.userProfile, ".samjil", "delegate-agy", "scripts"));
-  }
-  if (paths.viewerDir) {
-    roots.push(path6.win32.join(paths.viewerDir, "runtime", "delegate-agy", "scripts"));
-  }
-  for (const root of roots) {
-    const candidate = resolveContainedCandidate(root, subRel);
-    if (candidate && isExistingFile(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-function findDelegateScript(relPath, paths) {
-  const normRel = normalizeSafeRelPath(relPath);
-  if (!normRel) {
-    return null;
-  }
-  const baseName = path6.win32.basename(normRel);
-  const lowerBase = baseName.toLowerCase();
-  const lowerNorm = normRel.toLowerCase();
-  if (VIEWER_MIGRATED_SCRIPTS.has(lowerBase) && (lowerNorm === lowerBase || lowerNorm === `sub\\${lowerBase}`)) {
-    const inSub = findInDelegateCandidates(path6.win32.join("sub", baseName), paths);
-    if (inSub) {
-      return inSub;
-    }
-    const viewerRoots = [];
-    if (paths.viewerDir) {
-      viewerRoots.push(paths.viewerDir);
-    }
-    if (paths.samjilInstallRoot) {
-      viewerRoots.push(path6.win32.join(paths.samjilInstallRoot, "viewer"));
-    }
-    if (paths.userProfile) {
-      viewerRoots.push(path6.win32.join(paths.userProfile, ".samjil", "viewer"));
-    }
-    for (const root of viewerRoots) {
-      const candidate = resolveContainedCandidate(root, baseName);
-      if (candidate && isExistingFile(candidate)) {
-        return candidate;
-      }
-    }
-    return null;
-  }
-  return findInDelegateCandidates(normRel, paths);
-}
-
-// server/src/domain/models.ts
-function psString(val) {
-  if (val === null || val === void 0) return "";
-  if (typeof val === "boolean") return val ? "True" : "False";
-  return String(val);
-}
-function isFile3(filePath) {
-  try {
-    return fs7.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-function existsPath(targetPath) {
-  try {
-    fs7.accessSync(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function resolveConfigDirFromScriptDir(scriptDir) {
-  const c1 = path7.win32.join(path7.win32.dirname(path7.win32.dirname(scriptDir)), "config");
-  if (existsPath(path7.win32.join(c1, "models.json"))) return c1;
-  const c2 = path7.win32.join(path7.win32.dirname(scriptDir), "config");
-  if (existsPath(path7.win32.join(c2, "models.json"))) return c2;
-  return c1;
-}
-function resolveDefaultConfigDirFromModule(moduleDir = path7.dirname(fileURLToPath(import.meta.url))) {
-  const here = moduleDir.replace(/[\\/]+$/, "");
-  const leaf = path7.win32.basename(here).toLowerCase();
-  const parent = path7.win32.dirname(here);
-  if (leaf === "viewer") {
-    const candidate = path7.win32.join(parent, "delegate-agy", "config");
-    if (isFile3(path7.win32.join(candidate, "models.json"))) {
-      return candidate;
-    }
-  }
-  let cur = here;
-  for (let i = 0; i < 6; i += 1) {
-    if (path7.win32.basename(cur).toLowerCase() === "viewer-src") {
-      const candidate = path7.win32.join(path7.win32.dirname(cur), "runtime", "delegate-agy", "config");
-      if (isFile3(path7.win32.join(candidate, "models.json"))) {
-        return candidate;
-      }
-      break;
-    }
-    const next = path7.win32.dirname(cur);
-    if (!next || next === cur) break;
-    cur = next;
-  }
-  return "";
-}
-function getAgyModelsConfigDir(opts, env = process.env) {
-  if (env.AGY_MODELS_CONFIG_DIR) {
-    return String(env.AGY_MODELS_CONFIG_DIR);
-  }
-  if (opts?.scriptDir) {
-    return resolveConfigDirFromScriptDir(opts.scriptDir);
-  }
-  if (opts?.paths) {
-    const scriptPath = findDelegateScript("sub\\agy-models.ps1", opts.paths);
-    if (scriptPath) {
-      return resolveConfigDirFromScriptDir(path7.win32.dirname(scriptPath));
-    }
-    if (opts.paths.runtimeDir) {
-      const rtParent = path7.win32.dirname(opts.paths.runtimeDir.replace(/[\\/]+$/, ""));
-      const cfg = path7.win32.join(rtParent, "config");
-      if (isFile3(path7.win32.join(cfg, "models.json"))) {
-        return cfg;
-      }
-    }
-    if (opts.paths.parentDir) {
-      const cfg = path7.win32.join(opts.paths.parentDir, "delegate-agy", "config");
-      if (isFile3(path7.win32.join(cfg, "models.json"))) {
-        return cfg;
-      }
-    }
-  }
-  return resolveDefaultConfigDirFromModule();
-}
-function getAgyModelShortName(model) {
-  const m = psString(model).trim();
-  if (/^(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-09-2026(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
-  let match = m.match(/^gemini-(decision-1|3\.5-flash-lite)$/i);
-  if (match) return `${match[1].toLowerCase()} (API)`;
-  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$/i);
-  if (match) return `4-${match[1].toLowerCase()}-extra`;
-  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-([\p{L}\p{M}\p{N}_]+)$/iu);
-  if (match) return `4-${match[1].toLowerCase()}-${match[2].toLowerCase()}`;
-  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$/i);
-  if (match) return `4-${match[1].toLowerCase()}${match[2] ? " (API)" : ""}`;
-  if (/^gemini-pro-orchestrator-neon$/i.test(m)) return "orchestrator-neon";
-  if (/^gemini-pro-orchestrator$/i.test(m)) return "orchestrator-carbon";
-  if (/^gemini-pro-orchestrator-argon$/i.test(m)) return "orchestrator-argon";
-  if (/^gemini-pro-orchestrator/i.test(m)) return "orchestrator";
-  match = m.match(/^gemini-(\d+(?:\.\d+)?)-(flash|pro|lite)-([\p{L}\p{M}\p{N}_]+)$/iu);
-  if (match) return `${match[1]}-${match[2].toLowerCase()}-${match[3].toLowerCase()}`;
-  return m;
-}
-
-// server/src/domain/limits/claude-window.ts
-var HEAD_FINGERPRINT_BYTES = 4096;
-var claudeWindowDiskCache = /* @__PURE__ */ new Map();
-var claudeQuotaCostConfigCache = {
-  stamp: "",
-  value: null
-};
-registerCacheProbe("claudeWindowDiskCache", () => ({
-  count: claudeWindowDiskCache.size,
-  approxBytes: estimateApproxBytes(claudeWindowDiskCache, 5)
-}));
-function resetClaudeWindowCaches() {
-  claudeWindowDiskCache.clear();
-  claudeQuotaCostConfigCache.stamp = "";
-  claudeQuotaCostConfigCache.value = null;
-}
-function stripBom2(text) {
-  return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
-}
-function isPlainObject4(val) {
-  return typeof val === "object" && val !== null && !Array.isArray(val);
-}
-function isFilePath(filePath) {
-  if (!filePath) return false;
-  try {
-    return fs8.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-function isDirPath(dirPath) {
-  if (!dirPath) return false;
-  try {
-    return fs8.statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-function parseAssumedUtcMs(raw) {
-  if (!raw) return null;
-  const s = raw.trim();
-  if (!s) return null;
-  const bareMatch = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/.exec(s);
-  if (bareMatch) {
-    const ms = Date.parse(`${bareMatch[1]}T${bareMatch[2]}Z`);
-    return Number.isFinite(ms) ? ms : null;
-  }
-  const parsed = Date.parse(s);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-function formatUtcIsoSeconds(epochMs) {
-  const floored = Math.floor(epochMs / 1e3) * 1e3;
-  return new Date(floored).toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-function roundAwayFromZero(value, digits = 0) {
-  if (!Number.isFinite(value)) return value;
-  const factor = digits === 0 ? 1 : 10 ** digits;
-  const scaled = value * factor;
-  if (!Number.isFinite(scaled)) return value;
-  const tr = Math.trunc(scaled);
-  const frac = Math.abs(scaled - tr);
-  let rounded;
-  if (frac >= 0.5) {
-    rounded = scaled >= 0 ? tr + 1 : tr - 1;
-  } else {
-    rounded = tr;
-  }
-  const out = rounded / factor;
-  return out === 0 ? 0 : out;
-}
-function roundToEven(value, digits = 0) {
-  if (!Number.isFinite(value)) return value;
-  const factor = digits === 0 ? 1 : 10 ** digits;
-  const scaled = value * factor;
-  if (!Number.isFinite(scaled)) return value;
-  const tr = Math.trunc(scaled);
-  const diff = Math.abs(scaled - tr);
-  let rounded;
-  if (diff > 0.5) {
-    rounded = scaled >= 0 ? tr + 1 : tr - 1;
-  } else if (diff < 0.5) {
-    rounded = tr;
-  } else {
-    rounded = tr % 2 === 0 ? tr : scaled >= 0 ? tr + 1 : tr - 1;
-  }
-  const out = rounded / factor;
-  return out === 0 ? 0 : out;
-}
-function roundLimitEstimate(value, sigDigits = 3) {
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  const mag = Math.floor(Math.log10(value));
-  const scale = Math.pow(10, mag - (sigDigits - 1));
-  if (!Number.isFinite(scale) || scale <= 0) {
-    return roundToEven(value, 0);
-  }
-  return roundToEven(roundAwayFromZero(value / scale, 0) * scale, 0);
-}
-function getPathHashKey(fullPath) {
-  const hex3 = crypto.createHash("sha256").update(String(fullPath).toLowerCase(), "utf8").digest("hex");
-  return hex3.slice(0, 16);
-}
-function toPositiveFiniteDouble(val) {
-  if (val === null || val === void 0 || typeof val === "boolean") return null;
-  let d;
-  if (typeof val === "number") {
-    d = val;
-  } else {
-    const trimmed = String(val).trim();
-    if (!trimmed) return null;
-    d = Number(trimmed);
-  }
-  if (!Number.isFinite(d) || d <= 0) return null;
-  return d;
-}
-function toLongToken(val) {
-  if (val === null || val === void 0 || typeof val === "boolean" || typeof val === "string") {
-    return 0;
-  }
-  const n = Number(val);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
-}
-function getFileHeadFingerprint(fd, fileLength, maxBytes = HEAD_FINGERPRINT_BYTES) {
-  if (fileLength <= 0 || maxBytes <= 0) {
-    return { hash: "", len: 0, bytesRead: 0 };
-  }
-  const take = Math.min(maxBytes, fileLength);
-  const buf = Buffer.allocUnsafe(take);
-  let readTotal = 0;
-  while (readTotal < take) {
-    const r = fs8.readSync(fd, buf, readTotal, take - readTotal, readTotal);
-    if (r <= 0) break;
-    readTotal += r;
-  }
-  if (readTotal <= 0) {
-    return { hash: "", len: 0, bytesRead: 0 };
-  }
-  const hash2 = crypto.createHash("sha256").update(buf.subarray(0, readTotal)).digest("hex");
-  return { hash: hash2, len: readTotal, bytesRead: readTotal };
-}
-function prepareIncrementalRead(fd, actualLen, prevOffset, prevHead, prevHlen) {
-  let headBytesRead = 0;
-  if (actualLen < prevOffset || prevOffset === 0) {
-    const fp = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
-    headBytesRead += fp.bytesRead;
-    return { canIncremental: false, offset: 0, head: fp.hash, hlen: fp.len, headBytesRead };
-  }
-  if (prevHlen > 0 && actualLen >= prevHlen) {
-    const fpCheck = getFileHeadFingerprint(fd, actualLen, prevHlen);
-    headBytesRead += fpCheck.bytesRead;
-    if (fpCheck.len !== prevHlen || fpCheck.hash !== prevHead) {
-      const fpNew = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
-      headBytesRead += fpNew.bytesRead;
-      return { canIncremental: false, offset: 0, head: fpNew.hash, hlen: fpNew.len, headBytesRead };
-    }
-    if (prevHlen < HEAD_FINGERPRINT_BYTES && actualLen > prevHlen) {
-      const fpGrow = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
-      headBytesRead += fpGrow.bytesRead;
-      return { canIncremental: true, offset: prevOffset, head: fpGrow.hash, hlen: fpGrow.len, headBytesRead };
-    }
-    return { canIncremental: true, offset: prevOffset, head: prevHead, hlen: prevHlen, headBytesRead };
-  }
-  const fpInit = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
-  headBytesRead += fpInit.bytesRead;
-  return { canIncremental: true, offset: prevOffset, head: fpInit.hash, hlen: fpInit.len, headBytesRead };
-}
-function readTailBytes(fd, offset, actualLen) {
-  const rem = actualLen - offset;
-  if (rem <= 0) {
-    return { buf: Buffer.alloc(0), readTotal: 0 };
-  }
-  const buf = Buffer.allocUnsafe(rem);
-  let readTotal = 0;
-  while (readTotal < rem) {
-    const r = fs8.readSync(fd, buf, readTotal, rem - readTotal, offset + readTotal);
-    if (r <= 0) break;
-    readTotal += r;
-  }
-  return { buf, readTotal };
-}
-function writeAtomicJsonFile(targetPath, jsonContent) {
-  if (!targetPath) return;
-  const dir = path8.dirname(targetPath);
-  if (dir) {
-    fs8.mkdirSync(dir, { recursive: true });
-  }
-  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  try {
-    fs8.writeFileSync(tmpPath, jsonContent, "utf8");
-    fs8.renameSync(tmpPath, targetPath);
-  } catch {
-    try {
-      fs8.rmSync(tmpPath, { force: true });
-    } catch {
-    }
-  } finally {
-    try {
-      if (fs8.existsSync(tmpPath)) {
-        fs8.rmSync(tmpPath, { force: true });
-      }
-    } catch {
-    }
-  }
-}
-function resolveModelsConfigDirForLimits(explicitConfigDir, env = process.env) {
-  if (explicitConfigDir) return explicitConfigDir;
-  if (env.AGY_MODELS_CONFIG_DIR) return env.AGY_MODELS_CONFIG_DIR;
-  return getAgyModelsConfigDir(void 0, env);
-}
-function getCostConfigFilesStamp(explicitConfigDir, env = process.env) {
-  const cfgDir = resolveModelsConfigDirForLimits(explicitConfigDir, env);
-  const mainPath = cfgDir ? path8.join(cfgDir, "models.json") : "";
-  const localPath = cfgDir ? path8.join(cfgDir, "models.local.json") : "";
-  const parts = [];
-  for (const p of [mainPath, localPath]) {
-    if (!p) continue;
-    try {
-      const st = fs8.statSync(p, { bigint: true });
-      if (st.isFile()) {
-        parts.push(`${p.toLowerCase()}:${st.size.toString()}:${st.mtimeNs.toString()}`);
-      }
-    } catch {
-    }
-  }
-  return { mainPath, localPath, stamp: parts.join("|") };
-}
-function setBoundedMapEntry(map2, key, value, maxEntries) {
-  if (map2.has(key)) {
-    map2.delete(key);
-  }
-  map2.set(key, value);
-  while (map2.size > maxEntries) {
-    const oldest = map2.keys().next().value;
-    if (oldest === void 0) break;
-    map2.delete(oldest);
-  }
-}
-function readClaudeLimitsFile(limitsFile) {
-  if (!isFilePath(limitsFile)) return null;
-  try {
-    const raw = stripBom2(fs8.readFileSync(limitsFile, "utf8"));
-    if (!raw.trim()) return null;
-    const obj = JSON.parse(raw);
-    if (!isPlainObject4(obj)) return null;
-    const out = {};
-    if (typeof obj.checked_at === "string" && obj.checked_at) {
-      out.checked_at = obj.checked_at;
-    }
-    let hasAny = false;
-    for (const k of ["five_hour", "seven_day"]) {
-      const w = obj[k];
-      if (!isPlainObject4(w)) continue;
-      if (w.used_pct === null || w.used_pct === void 0 || typeof w.used_pct === "boolean") continue;
-      const usedPct = Number(w.used_pct);
-      if (!Number.isFinite(usedPct)) continue;
-      const entry = { used_pct: usedPct };
-      if (typeof w.resets_at === "string" && w.resets_at) {
-        entry.resets_at = w.resets_at;
-      }
-      out[k] = entry;
-      hasAny = true;
-    }
-    return hasAny ? out : null;
-  } catch {
-    return null;
-  }
-}
-function getClaudeQuotaCostConfig(opts, env = process.env) {
-  const { mainPath, localPath, stamp } = getCostConfigFilesStamp(opts?.configDir, env);
-  if (claudeQuotaCostConfigCache.stamp === stamp && claudeQuotaCostConfigCache.value) {
-    return claudeQuotaCostConfigCache.value;
-  }
-  const weights = {
-    opus: 1,
-    sonnet: 0.5,
-    haiku: 0.025,
-    default: 1
-  };
-  let cacheWrite = 1.25;
-  let cacheWrite1h = 2;
-  let cacheRead = 0.05;
-  const cacheReadBy = { haiku: 0.1 };
-  let output2 = 5;
-  for (const p of [mainPath, localPath]) {
-    if (!isFilePath(p)) continue;
-    try {
-      const raw = stripBom2(fs8.readFileSync(p, "utf8"));
-      if (!raw.trim()) continue;
-      const obj = JSON.parse(raw);
-      if (!isPlainObject4(obj) || !isPlainObject4(obj.quota_cost)) continue;
-      const cc = obj.quota_cost.claude;
-      if (!isPlainObject4(cc)) continue;
-      for (const [rawKey, rawVal] of Object.entries(cc)) {
-        const pname = rawKey.trim().toLowerCase();
-        const pv = toPositiveFiniteDouble(rawVal);
-        if (pv === null) continue;
-        if (pname === "cache_write") cacheWrite = pv;
-        else if (pname === "cache_write_1h") cacheWrite1h = pv;
-        else if (pname === "cache_read") cacheRead = pv;
-        else if (pname === "cache_read_opus" || pname === "cache_read_sonnet" || pname === "cache_read_haiku" || pname === "cache_read_default") {
-          cacheReadBy[pname.slice("cache_read_".length)] = pv;
-        } else if (pname === "output") output2 = pv;
-        else if (pname === "opus" || pname === "sonnet" || pname === "haiku" || pname === "default") {
-          weights[pname] = pv;
-        }
-      }
-    } catch {
-    }
-  }
-  const cfg = {
-    weights,
-    cacheWrite,
-    cacheWrite1h,
-    cacheRead,
-    cacheReadBy,
-    output: output2,
-    stamp
-  };
-  claudeQuotaCostConfigCache.stamp = stamp;
-  claudeQuotaCostConfigCache.value = cfg;
-  return cfg;
-}
-function getClaudeModelCostWeight(modelName, costCfg) {
-  const wMap = costCfg.weights;
-  const m = String(modelName || "").trim().toLowerCase();
-  if (m.includes("opus")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "opus") ? wMap.opus : 1;
-  }
-  if (m.includes("sonnet")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "sonnet") ? wMap.sonnet : 0.5;
-  }
-  if (m.includes("haiku")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "haiku") ? wMap.haiku : 0.025;
-  }
-  return Object.prototype.hasOwnProperty.call(wMap, "default") ? wMap.default : 1;
-}
-function getClaudeMessageCostUnits(modelName, inTok, ccTok, crTok, outTok, costCfg, cc1hTok = 0) {
-  const w = getClaudeModelCostWeight(modelName, costCfg);
-  const c1 = Math.min(Math.max(cc1hTok, 0), ccTok);
-  const c5 = ccTok - c1;
-  const cw5 = costCfg.cacheWrite;
-  const cw1 = costCfg.cacheWrite1h !== void 0 && costCfg.cacheWrite1h !== null ? costCfg.cacheWrite1h : cw5;
-  const m = String(modelName || "").trim().toLowerCase();
-  const fam = m.includes("opus") ? "opus" : m.includes("sonnet") ? "sonnet" : m.includes("haiku") ? "haiku" : "default";
-  let crW = costCfg.cacheRead;
-  if (costCfg.cacheReadBy && Object.prototype.hasOwnProperty.call(costCfg.cacheReadBy, fam)) {
-    const famVal = costCfg.cacheReadBy[fam];
-    if (typeof famVal === "number" && Number.isFinite(famVal)) {
-      crW = famVal;
-    }
-  }
-  return w * (inTok + cw5 * c5 + cw1 * c1 + crW * crTok + costCfg.output * outTok);
-}
-function collectJsonlFilesRecursive(rootDir, out) {
-  let entries;
-  try {
-    entries = fs8.readdirSync(rootDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = path8.join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      collectJsonlFilesRecursive(full, out);
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
-      out.push(full);
-    }
-  }
-}
-function loadClaudeWindowDiskCache(cacheFile, pruneCutoffEpoch) {
-  const cacheFiles = {};
-  let dirty = false;
-  if (!cacheFile || !isFilePath(cacheFile)) {
-    return { cacheFiles, dirty };
-  }
-  const diskKey = path8.resolve(cacheFile).toLowerCase();
-  try {
-    const stC = fs8.statSync(cacheFile, { bigint: true });
-    const cSize = Number(stC.size);
-    const cMtime = stC.mtimeNs.toString();
-    const memC = claudeWindowDiskCache.get(diskKey);
-    if (memC && memC.size === cSize && memC.mtime === cMtime) {
-      return { cacheFiles: memC.files, dirty: false };
-    }
-  } catch {
-  }
-  try {
-    const raw = stripBom2(fs8.readFileSync(cacheFile, "utf8"));
-    if (!raw.trim()) return { cacheFiles, dirty };
-    const parsed = JSON.parse(raw);
-    if (isPlainObject4(parsed) && Number(parsed.version) === 3 && isPlainObject4(parsed.files)) {
-      for (const [fk, fe] of Object.entries(parsed.files)) {
-        if (!isPlainObject4(fe)) continue;
-        const msgsMap = {};
-        if (isPlainObject4(fe.msgs)) {
-          for (const [mk, mv] of Object.entries(fe.msgs)) {
-            if (!isPlainObject4(mv)) continue;
-            const tsE = Number(mv.ts);
-            if (!Number.isFinite(tsE) || tsE < pruneCutoffEpoch) continue;
-            msgsMap[mk] = {
-              ts: Math.trunc(tsE),
-              m: typeof mv.m === "string" ? mv.m : String(mv.m ?? ""),
-              i: Math.trunc(Number(mv.i) || 0),
-              cc: Math.trunc(Number(mv.cc) || 0),
-              c1: Math.trunc(Number(mv.c1) || 0),
-              cr: Math.trunc(Number(mv.cr) || 0),
-              o: Math.trunc(Number(mv.o) || 0)
-            };
-          }
-        }
-        cacheFiles[fk] = {
-          offset: Math.trunc(Number(fe.offset) || 0),
-          size: Math.trunc(Number(fe.size) || 0),
-          mtime: typeof fe.mtime === "string" ? fe.mtime : String(fe.mtime ?? "0"),
-          head: typeof fe.head === "string" ? fe.head : "",
-          hlen: Math.trunc(Number(fe.hlen) || 0),
-          msgs: msgsMap
-        };
-      }
-    } else {
-      dirty = true;
-    }
-  } catch {
-    return { cacheFiles: {}, dirty: false };
-  }
-  return { cacheFiles, dirty };
-}
-function getClaudeTranscriptMessages(projectsDir, cacheFile = "", oldestUtc, nowUtc, stats) {
-  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
-  if (!projectsDir || !isDirPath(projectsDir)) return [];
-  const oldestMs = oldestUtc ? oldestUtc.getTime() : now.getTime() - 15 * 864e5;
-  let pruneMs = now.getTime() - 62 * 864e5;
-  const oldestMinus1d = oldestMs - 864e5;
-  if (oldestMinus1d < pruneMs) pruneMs = oldestMinus1d;
-  const pruneCutoffEpoch = Math.floor(pruneMs / 1e3);
-  const loaded = loadClaudeWindowDiskCache(cacheFile, pruneCutoffEpoch);
-  const cacheFiles = loaded.cacheFiles;
-  let dirty = loaded.dirty;
-  const seenKeys = /* @__PURE__ */ new Set();
-  const jsonlFiles = [];
-  collectJsonlFilesRecursive(projectsDir, jsonlFiles);
-  for (const fullPath of jsonlFiles) {
-    let st;
-    try {
-      st = fs8.statSync(fullPath, { bigint: true });
-      if (!st.isFile()) continue;
-    } catch {
-      continue;
-    }
-    const mtimeMs = Number(st.mtimeNs / 1000000n);
-    if (mtimeMs < oldestMs) continue;
-    const key = getPathHashKey(fullPath);
-    seenKeys.add(key);
-    const fSize = Number(st.size);
-    const fMtime = st.mtimeNs.toString();
-    let entry = cacheFiles[key];
-    if (entry && entry.size === fSize && entry.mtime === fMtime) {
-      if (stats) stats.claudeSkipped += 1;
-      continue;
-    }
-    if (!entry || fSize < entry.offset) {
-      entry = { offset: 0, size: fSize, mtime: fMtime, head: "", hlen: 0, msgs: {} };
-      cacheFiles[key] = entry;
-    }
-    let fd;
-    try {
-      fd = fs8.openSync(fullPath, "r");
-      const actualLen = fs8.fstatSync(fd).size;
-      const prep = prepareIncrementalRead(fd, actualLen, entry.offset, entry.head, entry.hlen);
-      if (stats) stats.claudeHeadBytesRead += prep.headBytesRead;
-      if (!prep.canIncremental) {
-        entry.offset = 0;
-        entry.msgs = {};
-        if (stats) stats.claudeFull += 1;
-      } else {
-        if (stats) stats.claudeIncremental += 1;
-      }
-      entry.head = prep.head;
-      entry.hlen = prep.hlen;
-      const { buf, readTotal } = readTailBytes(fd, entry.offset, actualLen);
-      if (stats) stats.claudeTailBytesRead += readTotal;
-      if (readTotal > 0) {
-        let lastNl = -1;
-        for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
-          if (buf[bi] === 10) {
-            lastNl = bi;
-            break;
-          }
-        }
-        if (lastNl >= 0) {
-          let chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
-          if (entry.offset === 0) chunkText = stripBom2(chunkText);
-          const newOffset = entry.offset + lastNl + 1;
-          for (const ln of chunkText.split(/\r?\n/)) {
-            if (!ln || !ln.includes('"assistant"') || !ln.includes('"usage"')) continue;
-            let obj;
-            try {
-              obj = JSON.parse(ln);
-            } catch {
-              continue;
-            }
-            if (!isPlainObject4(obj) || obj.type !== "assistant" || obj.isApiErrorMessage === true) continue;
-            const msg = obj.message;
-            if (!isPlainObject4(msg)) continue;
-            const model = typeof msg.model === "string" ? msg.model : "";
-            if (!model || model === "<synthetic>") continue;
-            const usage = msg.usage;
-            if (!isPlainObject4(usage)) continue;
-            const tsStr = typeof obj.timestamp === "string" ? obj.timestamp : "";
-            if (!tsStr) continue;
-            const tsMs = parseAssumedUtcMs(tsStr);
-            if (tsMs === null) continue;
-            const tsEpoch = Math.floor(tsMs / 1e3);
-            if (tsEpoch < pruneCutoffEpoch) continue;
-            const inT = toLongToken(usage.input_tokens);
-            let ccT = toLongToken(usage.cache_creation_input_tokens);
-            let c1T = 0;
-            if (isPlainObject4(usage.cache_creation)) {
-              c1T = toLongToken(usage.cache_creation.ephemeral_1h_input_tokens);
-              if (ccT === 0) {
-                ccT = toLongToken(usage.cache_creation.ephemeral_5m_input_tokens) + c1T;
-              }
-            }
-            const crT = toLongToken(usage.cache_read_input_tokens);
-            const outT = toLongToken(usage.output_tokens);
-            const mid = typeof msg.id === "string" && msg.id ? msg.id : typeof obj.uuid === "string" && obj.uuid ? obj.uuid : "";
-            if (!mid) continue;
-            const prev = entry.msgs[mid];
-            if (prev) {
-              if (inT > prev.i) prev.i = inT;
-              if (ccT > prev.cc) prev.cc = ccT;
-              if (c1T > prev.c1) prev.c1 = c1T;
-              if (crT > prev.cr) prev.cr = crT;
-              if (outT > prev.o) prev.o = outT;
-              if (tsEpoch > prev.ts) prev.ts = tsEpoch;
-              if (model && !prev.m) prev.m = model;
-            } else {
-              entry.msgs[mid] = { ts: tsEpoch, m: model, i: inT, cc: ccT, c1: c1T, cr: crT, o: outT };
-            }
-          }
-          entry.offset = newOffset;
-        }
-      }
-      entry.size = actualLen;
-      entry.mtime = fMtime;
-      dirty = true;
-    } catch {
-    } finally {
-      if (fd !== void 0) {
-        try {
-          fs8.closeSync(fd);
-        } catch {
-        }
-      }
-    }
-  }
-  for (const fk of Object.keys(cacheFiles)) {
-    const msgs = cacheFiles[fk].msgs;
-    for (const mk of Object.keys(msgs)) {
-      if (msgs[mk].ts < pruneCutoffEpoch) {
-        delete msgs[mk];
-        dirty = true;
-      }
-    }
-    if (Object.keys(msgs).length === 0 && !seenKeys.has(fk)) {
-      delete cacheFiles[fk];
-      dirty = true;
-    }
-  }
-  if (dirty && cacheFile) {
-    writeAtomicJsonFile(cacheFile, JSON.stringify({ version: 3, files: cacheFiles }));
-  }
-  if (cacheFile && isFilePath(cacheFile)) {
-    try {
-      const stAfter = fs8.statSync(cacheFile, { bigint: true });
-      const diskKey = path8.resolve(cacheFile).toLowerCase();
-      setBoundedMapEntry(
-        claudeWindowDiskCache,
-        diskKey,
-        { size: Number(stAfter.size), mtime: stAfter.mtimeNs.toString(), files: cacheFiles },
-        4
-      );
-    } catch {
-    }
-  }
-  const globalMsgs = /* @__PURE__ */ new Map();
-  for (const fe of Object.values(cacheFiles)) {
-    for (const [mk, mv] of Object.entries(fe.msgs)) {
-      const gm = globalMsgs.get(mk);
-      if (gm) {
-        if (mv.i > gm.i) gm.i = mv.i;
-        if (mv.cc > gm.cc) gm.cc = mv.cc;
-        if (mv.c1 > gm.c1) gm.c1 = mv.c1;
-        if (mv.cr > gm.cr) gm.cr = mv.cr;
-        if (mv.o > gm.o) gm.o = mv.o;
-        if (mv.ts > gm.ts) gm.ts = mv.ts;
-        if (mv.m && !gm.m) gm.m = mv.m;
-      } else {
-        globalMsgs.set(mk, { ...mv });
-      }
-    }
-  }
-  if (globalMsgs.size === 0) return [];
-  return [...globalMsgs.values()].sort((a, b) => a.ts - b.ts);
-}
-
-// server/src/domain/limits/estimate.ts
-import fs10 from "node:fs";
-import path10 from "node:path";
-
-// server/src/domain/limits/agy-window.ts
-import fs9 from "node:fs";
-import os2 from "node:os";
-import path9 from "node:path";
-var agyWindowDiskCache = /* @__PURE__ */ new Map();
-var agyQuotaCostConfigCache = {
-  stamp: "",
-  value: null
-};
-registerCacheProbe("agyWindowDiskCache", () => ({
-  count: agyWindowDiskCache.size,
-  approxBytes: estimateApproxBytes(agyWindowDiskCache, 5)
-}));
-function resetAgyWindowCaches() {
-  agyWindowDiskCache.clear();
-  agyQuotaCostConfigCache.stamp = "";
-  agyQuotaCostConfigCache.value = null;
-}
-function getAgyQuotaCostConfig(opts, env = process.env) {
-  const { mainPath, localPath, stamp } = getCostConfigFilesStamp(opts?.configDir, env);
-  if (agyQuotaCostConfigCache.stamp === stamp && agyQuotaCostConfigCache.value) {
-    return agyQuotaCostConfigCache.value;
-  }
-  const weights = {
-    hydrogen: 0.5,
-    neon: 1,
-    carbon: 4 / 3,
-    argon: 4 / 3,
-    flash: 0.25,
-    "orchestrator-neon": 0.75,
-    orchestrator: 0.85,
-    default: 1
-  };
-  let cache = 0.05;
-  let output2 = 5;
-  for (const p of [mainPath, localPath]) {
-    if (!isFilePath(p)) continue;
-    try {
-      const raw = stripBom2(fs9.readFileSync(p, "utf8"));
-      if (!raw.trim()) continue;
-      const obj = JSON.parse(raw);
-      if (!isPlainObject4(obj) || !isPlainObject4(obj.quota_cost)) continue;
-      const qc = obj.quota_cost;
-      const cv = toPositiveFiniteDouble(qc.cache);
-      if (cv !== null) cache = cv;
-      const ov = toPositiveFiniteDouble(qc.output);
-      if (ov !== null) output2 = ov;
-      if (isPlainObject4(qc.weights)) {
-        for (const [wk, wvRaw] of Object.entries(qc.weights)) {
-          const wv = toPositiveFiniteDouble(wvRaw);
-          if (wv !== null) {
-            weights[wk.trim().toLowerCase()] = wv;
-          }
-        }
-      }
-    } catch {
-    }
-  }
-  const cfg = { weights, cache, output: output2, stamp };
-  agyQuotaCostConfigCache.stamp = stamp;
-  agyQuotaCostConfigCache.value = cfg;
-  return cfg;
-}
-function getAgyModelCostWeight(modelName, costCfg) {
-  const wMap = costCfg.weights;
-  const m = String(modelName || "").trim().toLowerCase();
-  if (m.includes("orchestrator")) {
-    if (m.includes("neon")) {
-      return Object.prototype.hasOwnProperty.call(wMap, "orchestrator-neon") ? wMap["orchestrator-neon"] : 0.75;
-    }
-    return Object.prototype.hasOwnProperty.call(wMap, "orchestrator") ? wMap.orchestrator : 0.85;
-  }
-  if (m.includes("hydrogen")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "hydrogen") ? wMap.hydrogen : 0.5;
-  }
-  if (m.includes("neon")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "neon") ? wMap.neon : 1;
-  }
-  if (m.includes("carbon")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "carbon") ? wMap.carbon : 4 / 3;
-  }
-  if (m.includes("argon")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "argon") ? wMap.argon : 4 / 3;
-  }
-  if (m.includes("flash")) {
-    return Object.prototype.hasOwnProperty.call(wMap, "flash") ? wMap.flash : 0.25;
-  }
-  return Object.prototype.hasOwnProperty.call(wMap, "default") ? wMap.default : 1;
-}
-function getAgyTaskCostUnits(taskInfo, taskModels, costCfg) {
-  let modelCost = 0;
-  let sumIn = 0;
-  let sumOut = 0;
-  const cacheW = costCfg.cache;
-  const outW = costCfg.output;
-  if (taskModels) {
-    for (const tm of taskModels) {
-      if (!tm) continue;
-      const w = getAgyModelCostWeight(tm.model, costCfg);
-      modelCost += w * (tm.input + cacheW * tm.cache + outW * tm.output);
-      sumIn += tm.input;
-      sumOut += tm.output;
-    }
-  }
-  const wFb = getAgyModelCostWeight(taskInfo.model, costCfg);
-  let inRem = 0;
-  let outRem = 0;
-  if (taskInfo.hasInOut) {
-    inRem = Math.max(0, taskInfo.inputTokens - sumIn);
-    outRem = Math.max(0, taskInfo.outputTokens - sumOut);
-  } else {
-    const remTot = Math.max(0, taskInfo.totalTokens - (sumIn + sumOut));
-    if (remTot > 0) {
-      if (sumIn + sumOut > 0) {
-        const outRatio = sumOut / (sumIn + sumOut);
-        outRem = remTot * outRatio;
-        inRem = remTot * (1 - outRatio);
-      } else {
-        inRem = remTot;
-        outRem = 0;
-      }
-    }
-  }
-  return modelCost + wFb * (inRem + outW * outRem);
-}
-function toFiniteNumber(val) {
-  if (val === null || val === void 0 || typeof val === "boolean") return null;
-  if (typeof val === "string" && val.trim() === "") return null;
-  const n = typeof val === "number" ? val : Number(String(val).trim());
-  return Number.isFinite(n) ? n : null;
-}
-function readAgyQuotaCacheFile(quotaFile) {
-  if (!isFilePath(quotaFile)) return null;
-  try {
-    const raw = stripBom2(fs9.readFileSync(quotaFile, "utf8"));
-    if (!raw.trim()) return null;
-    const obj = JSON.parse(raw);
-    if (!isPlainObject4(obj) || typeof obj.checked_at !== "string" || !obj.checked_at) {
-      return null;
-    }
-    const out = { checked_at: obj.checked_at };
-    let hasAny = false;
-    if (isPlainObject4(obj.gemini_5h)) {
-      const rem5 = toFiniteNumber(obj.gemini_5h.pct);
-      if (rem5 !== null) {
-        out.five_used = roundToEven(Math.max(0, Math.min(100, 100 - rem5)), 2);
-        out.five_reset = typeof obj.gemini_5h.reset === "string" ? obj.gemini_5h.reset : "";
-        hasAny = true;
-      }
-    }
-    if (isPlainObject4(obj.gemini_weekly)) {
-      const remW = toFiniteNumber(obj.gemini_weekly.pct);
-      if (remW !== null) {
-        out.week_used = roundToEven(Math.max(0, Math.min(100, 100 - remW)), 2);
-        out.week_reset = typeof obj.gemini_weekly.reset === "string" ? obj.gemini_weekly.reset : "";
-        hasAny = true;
-      }
-    }
-    return hasAny ? out : null;
-  } catch {
-    return null;
-  }
-}
-function resolveAgyBrainDirs(runtimeDir = "", explicitDirs = null, env = process.env, explicitAgyAppDir = "") {
-  const out = [];
-  const seen = /* @__PURE__ */ new Set();
-  const addDir = (p) => {
-    if (!p || !isDirPath(p)) return;
-    const full = path9.resolve(p).replace(/[\\/]+$/, "");
-    const key = full.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(full);
-    }
-  };
-  if (explicitDirs !== null && explicitDirs !== void 0) {
-    for (const d of explicitDirs) addDir(String(d ?? ""));
-    return out;
-  }
-  const envDirs = env.AGY_LIMITS_BRAIN_DIRS;
-  if (envDirs) {
-    if (envDirs.trim().toLowerCase() === "none") return [];
-    for (const d of envDirs.split(";")) addDir(d.trim());
-    return out;
-  }
-  const userProfile = env.USERPROFILE || env.HOME || os2.homedir();
-  const defaultDeskAppDir = path9.win32.join(userProfile, ".gemini", "antigravity");
-  const defaultDeskBrain = path9.win32.join(defaultDeskAppDir, "brain");
-  const defaultCliBrain = env.AGY_HOME ? path9.win32.join(env.AGY_HOME, "brain") : path9.win32.join(userProfile, ".gemini", "antigravity-cli", "brain");
-  const envUsageBrain = env.AGY_USAGE_BRAIN_DIR;
-  if (envUsageBrain) {
-    addDir(envUsageBrain.trim());
-    if (path9.resolve(envUsageBrain.trim()).replace(/[\\/]+$/, "").toLowerCase() === path9.resolve(defaultDeskBrain).replace(/[\\/]+$/, "").toLowerCase()) {
-      addDir(defaultCliBrain);
-    }
-    return out;
-  }
-  const normDeskAppLower = path9.resolve(defaultDeskAppDir).replace(/[\\/]+$/, "").toLowerCase();
-  const tmpRootLower = path9.resolve(os2.tmpdir()).replace(/[\\/]+$/, "").toLowerCase();
-  const rtFullLower = runtimeDir ? path9.resolve(runtimeDir).replace(/[\\/]+$/, "").toLowerCase() : "";
-  const isTempRuntime = Boolean(
-    rtFullLower && (rtFullLower === tmpRootLower || rtFullLower.startsWith(`${tmpRootLower}\\`))
-  );
-  if (explicitAgyAppDir) {
-    const explicitNormLower = path9.resolve(explicitAgyAppDir).replace(/[\\/]+$/, "").toLowerCase();
-    const isDefaultDeskApp = explicitNormLower === normDeskAppLower;
-    if (isTempRuntime && isDefaultDeskApp) {
-      return [];
-    }
-    addDir(path9.join(explicitAgyAppDir, "brain"));
-    if (isDefaultDeskApp) {
-      addDir(defaultCliBrain);
-    }
-    return out;
-  }
-  if (!runtimeDir) return [];
-  if (isTempRuntime) {
-    return [];
-  }
-  addDir(defaultDeskBrain);
-  addDir(defaultCliBrain);
-  return out;
-}
-function loadAgyWindowDiskCache(cacheFile, pruneCutoffEpoch) {
-  const cacheFiles = {};
-  let dirty = false;
-  if (!cacheFile || !isFilePath(cacheFile)) {
-    return { cacheFiles, dirty };
-  }
-  const diskKey = path9.resolve(cacheFile).toLowerCase();
-  try {
-    const stC = fs9.statSync(cacheFile, { bigint: true });
-    const cSize = Number(stC.size);
-    const cMtime = stC.mtimeNs.toString();
-    const memC = agyWindowDiskCache.get(diskKey);
-    if (memC && memC.size === cSize && memC.mtime === cMtime) {
-      return { cacheFiles: memC.files, dirty: false };
-    }
-  } catch {
-  }
-  try {
-    const raw = stripBom2(fs9.readFileSync(cacheFile, "utf8"));
-    if (!raw.trim()) return { cacheFiles, dirty };
-    const parsed = JSON.parse(raw);
-    if (isPlainObject4(parsed) && Number(parsed.version) === 1 && isPlainObject4(parsed.files)) {
-      for (const [fk, fe] of Object.entries(parsed.files)) {
-        if (!isPlainObject4(fe)) continue;
-        const msgsMap = {};
-        if (isPlainObject4(fe.msgs)) {
-          for (const [mk, mv] of Object.entries(fe.msgs)) {
-            if (!isPlainObject4(mv)) continue;
-            const tsE = Number(mv.ts);
-            if (!Number.isFinite(tsE) || tsE < pruneCutoffEpoch) continue;
-            msgsMap[mk] = {
-              ts: Math.trunc(tsE),
-              m: typeof mv.m === "string" ? mv.m : String(mv.m ?? ""),
-              i: Math.trunc(Number(mv.i) || 0),
-              cr: Math.trunc(Number(mv.cr) || 0),
-              o: Math.trunc(Number(mv.o) || 0)
-            };
-          }
-        }
-        cacheFiles[fk] = {
-          offset: Math.trunc(Number(fe.offset) || 0),
-          size: Math.trunc(Number(fe.size) || 0),
-          mtime: typeof fe.mtime === "string" ? fe.mtime : String(fe.mtime ?? "0"),
-          head: typeof fe.head === "string" ? fe.head : "",
-          hlen: Math.trunc(Number(fe.hlen) || 0),
-          msgs: msgsMap
-        };
-      }
-    } else {
-      dirty = true;
-    }
-  } catch {
-    return { cacheFiles: {}, dirty: false };
-  }
-  return { cacheFiles, dirty };
-}
-function getAgyBrainMessages(brainDirs, cacheFile = "", oldestUtc, nowUtc, stats) {
-  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
-  const dirs = brainDirs.filter((d) => Boolean(d) && isDirPath(d));
-  if (dirs.length === 0) return [];
-  const oldestMs = oldestUtc ? oldestUtc.getTime() : now.getTime() - 15 * 864e5;
-  let pruneMs = now.getTime() - 62 * 864e5;
-  const oldestMinus1d = oldestMs - 864e5;
-  if (oldestMinus1d < pruneMs) pruneMs = oldestMinus1d;
-  const pruneCutoffEpoch = Math.floor(pruneMs / 1e3);
-  const loaded = loadAgyWindowDiskCache(cacheFile, pruneCutoffEpoch);
-  const cacheFiles = loaded.cacheFiles;
-  let dirty = loaded.dirty;
-  const seenKeys = /* @__PURE__ */ new Set();
-  for (const bDir of dirs) {
-    let convEntries;
-    try {
-      convEntries = fs9.readdirSync(bDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const convDir of convEntries) {
-      if (!convDir.isDirectory()) continue;
-      const tp = path9.join(bDir, convDir.name, ".system_generated", "logs", "transcript.jsonl");
-      let st;
-      try {
-        st = fs9.statSync(tp, { bigint: true });
-        if (!st.isFile()) continue;
-      } catch {
-        continue;
-      }
-      const mtimeMs = Number(st.mtimeNs / 1000000n);
-      if (mtimeMs < oldestMs) continue;
-      const fullPath = path9.resolve(tp);
-      const key = getPathHashKey(fullPath);
-      seenKeys.add(key);
-      const fSize = Number(st.size);
-      const fMtime = st.mtimeNs.toString();
-      let entry = cacheFiles[key];
-      if (entry && entry.size === fSize && entry.mtime === fMtime) {
-        if (stats) stats.agySkipped += 1;
-        continue;
-      }
-      if (!entry || fSize < entry.offset) {
-        entry = { offset: 0, size: fSize, mtime: fMtime, head: "", hlen: 0, msgs: {} };
-        cacheFiles[key] = entry;
-      }
-      let fd;
-      try {
-        fd = fs9.openSync(fullPath, "r");
-        const actualLen = fs9.fstatSync(fd).size;
-        const prep = prepareIncrementalRead(fd, actualLen, entry.offset, entry.head, entry.hlen);
-        if (stats) stats.agyHeadBytesRead += prep.headBytesRead;
-        if (!prep.canIncremental) {
-          entry.offset = 0;
-          entry.msgs = {};
-          if (stats) stats.agyFull += 1;
-        } else {
-          if (stats) stats.agyIncremental += 1;
-        }
-        entry.head = prep.head;
-        entry.hlen = prep.hlen;
-        const { buf, readTotal } = readTailBytes(fd, entry.offset, actualLen);
-        if (stats) stats.agyTailBytesRead += readTotal;
-        if (readTotal > 0) {
-          let lastNl = -1;
-          for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
-            if (buf[bi] === 10) {
-              lastNl = bi;
-              break;
-            }
-          }
-          if (lastNl >= 0) {
-            let chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
-            if (entry.offset === 0) chunkText = stripBom2(chunkText);
-            const newOffset = entry.offset + lastNl + 1;
-            let lineSeq = 0;
-            for (const ln of chunkText.split(/\r?\n/)) {
-              lineSeq += 1;
-              if (!ln || !ln.includes("PLANNER_RESPONSE")) continue;
-              let obj;
-              try {
-                obj = JSON.parse(ln);
-              } catch {
-                continue;
-              }
-              if (!isPlainObject4(obj) || obj.type !== "PLANNER_RESPONSE") continue;
-              const model = typeof obj.model === "string" ? obj.model : "";
-              if (/claude/i.test(model)) continue;
-              const inT = toLongToken(obj.input_tokens);
-              const crT = toLongToken(obj.cache_read_tokens);
-              const outT = toLongToken(obj.output_tokens);
-              if (inT + crT + outT <= 0) continue;
-              const tsStr = typeof obj.created_at === "string" && obj.created_at ? obj.created_at : typeof obj.timestamp === "string" && obj.timestamp ? obj.timestamp : "";
-              if (!tsStr) continue;
-              const tsMs = parseAssumedUtcMs(tsStr);
-              if (tsMs === null) continue;
-              const tsEpoch = Math.floor(tsMs / 1e3);
-              if (tsEpoch < pruneCutoffEpoch) continue;
-              const stepKey = obj.step_index !== null && obj.step_index !== void 0 ? String(obj.step_index) : `${tsEpoch}_${lineSeq}`;
-              entry.msgs[stepKey] = { ts: tsEpoch, m: model, i: inT, cr: crT, o: outT };
-            }
-            entry.offset = newOffset;
-          }
-        }
-        entry.size = actualLen;
-        entry.mtime = fMtime;
-        dirty = true;
-      } catch {
-      } finally {
-        if (fd !== void 0) {
-          try {
-            fs9.closeSync(fd);
-          } catch {
-          }
-        }
-      }
-    }
-  }
-  for (const fk of Object.keys(cacheFiles)) {
-    const msgs = cacheFiles[fk].msgs;
-    for (const mk of Object.keys(msgs)) {
-      if (msgs[mk].ts < pruneCutoffEpoch) {
-        delete msgs[mk];
-        dirty = true;
-      }
-    }
-    if (Object.keys(msgs).length === 0 && !seenKeys.has(fk)) {
-      delete cacheFiles[fk];
-      dirty = true;
-    }
-  }
-  if (dirty && cacheFile) {
-    writeAtomicJsonFile(cacheFile, JSON.stringify({ version: 1, files: cacheFiles }));
-  }
-  if (cacheFile && isFilePath(cacheFile)) {
-    try {
-      const stAfter = fs9.statSync(cacheFile, { bigint: true });
-      const diskKey = path9.resolve(cacheFile).toLowerCase();
-      setBoundedMapEntry(
-        agyWindowDiskCache,
-        diskKey,
-        { size: Number(stAfter.size), mtime: stAfter.mtimeNs.toString(), files: cacheFiles },
-        4
-      );
-    } catch {
-    }
-  }
-  const all = [];
-  for (const fe of Object.values(cacheFiles)) {
-    for (const mv of Object.values(fe.msgs)) {
-      all.push(mv);
-    }
-  }
-  if (all.length === 0) return [];
-  return all.sort((a, b) => a.ts - b.ts);
-}
-
-// server/src/domain/limits/estimate.ts
-var VALID_HIST_SUB_RE = /^agy-sub:[A-Za-z0-9_-]+$/;
-var usageHistoryIncrementalCache = /* @__PURE__ */ new Map();
-var sessionsRatioIncrementalCache = /* @__PURE__ */ new Map();
-registerCacheProbe("limitsEstimateCaches", () => ({
-  count: usageHistoryIncrementalCache.size + sessionsRatioIncrementalCache.size,
-  approxBytes: estimateApproxBytes(usageHistoryIncrementalCache, 5) + estimateApproxBytes(sessionsRatioIncrementalCache, 5)
-}));
-function resetLimitsEstimateCaches() {
-  usageHistoryIncrementalCache.clear();
-  sessionsRatioIncrementalCache.clear();
-  resetClaudeWindowCaches();
-  resetAgyWindowCaches();
-}
-registerIdleClearHook(resetLimitsEstimateCaches);
-function isValidHistSrc(src) {
-  return src === "claude" || src === "agy" || VALID_HIST_SUB_RE.test(src);
-}
-function parseUsageHistoryPctInt(val) {
-  if (val === null || val === void 0 || typeof val === "boolean") return null;
-  let d;
-  if (typeof val === "number") {
-    d = val;
-  } else {
-    const s = String(val).trim();
-    if (!s) return null;
-    d = Number(s);
-  }
-  if (!Number.isFinite(d) || d < 0 || d > 100) return null;
-  return roundAwayFromZero(d, 0);
-}
-function testUsageHistoryPhantomZero(five, week, atMs, fiveResetMs, weekResetMs) {
-  if (five !== 0 || week !== 0) return false;
-  const fSpan = (fiveResetMs - atMs) / 1e3;
-  const wSpan = (weekResetMs - atMs) / 1e3;
-  return Math.abs(fSpan - 18e3) <= 180 && Math.abs(wSpan - 604800) <= 180;
-}
-function removeUsageHistoryPhantomZeros(sortedItems) {
-  if (sortedItems.length < 2) return [...sortedItems];
-  const isCand = sortedItems.map(
-    (e) => e.fiveVal === 0 && // caller sets fiveVal and weekVal properly via wrapper
-    testUsageHistoryPhantomZero(e.fiveVal, e.weekVal, e.atMs, e.fiveResetMs, e.weekResetMs)
-  );
-  const kept = [];
-  for (let i = 0; i < sortedItems.length; i += 1) {
-    if (!isCand[i]) {
-      kept.push(sortedItems[i]);
-      continue;
-    }
-    const e = sortedItems[i];
-    let prevActive = false;
-    for (let p = i - 1; p >= 0; p -= 1) {
-      if (isCand[p]) continue;
-      if (sortedItems[p].fiveVal > 0 && e.atMs < sortedItems[p].fiveResetMs - 12e4) {
-        prevActive = true;
-      }
-      break;
-    }
-    let nextActive = false;
-    for (let n = i + 1; n < sortedItems.length; n += 1) {
-      if (isCand[n]) continue;
-      if (sortedItems[n].fiveVal > 0 && sortedItems[n].fiveResetMs - 5 * 36e5 < e.atMs - 12e4) {
-        nextActive = true;
-      }
-      break;
-    }
-    if (prevActive || nextActive) continue;
-    kept.push(e);
-  }
-  return kept;
-}
-function getUsageHistoryStamp(runtimeDir) {
-  if (!runtimeDir) return "";
-  const histPath = path10.join(runtimeDir, "usage-history.jsonl");
-  try {
-    const st = fs10.statSync(histPath, { bigint: true });
-    if (!st.isFile()) return "";
-    return `${st.size.toString()}|${st.mtimeNs.toString()}`;
-  } catch {
-    return "";
-  }
-}
-function filterUsageHistoryCleanItems(cleanItems, src = "", untilUtc) {
-  if (cleanItems.length === 0) return [];
-  const hasUntil = untilUtc !== void 0 && untilUtc !== null;
-  const untilMs = hasUntil ? untilUtc.getTime() : Number.POSITIVE_INFINITY;
-  if (!src && !hasUntil) return [...cleanItems];
-  const out = [];
-  for (const item of cleanItems) {
-    if (src && item.src !== src) continue;
-    if (hasUntil) {
-      const dtMs = parseAssumedUtcMs(item.at);
-      if (dtMs === null || dtMs > untilMs) continue;
-    }
-    out.push(item);
-  }
-  return out;
-}
-function buildInMemorySeedUsageHistory(runtimeDir, dbPath) {
-  const rawItems = [];
-  let nextIdx = 0;
-  if (dbPath && isFilePath(dbPath)) {
-    const db = openReadDb(dbPath);
-    try {
-      const rows = db.all(
-        "SELECT measured_at, five_used, five_reset, week_used, week_reset FROM task_quota ORDER BY measured_at ASC"
-      );
-      let lastSig = "";
-      let lastFive = -1;
-      let lastFrMs = 0;
-      for (const r of rows) {
-        const atMs = parseAssumedUtcMs(r.measured_at);
-        const frMs = parseAssumedUtcMs(r.five_reset);
-        const wrMs = parseAssumedUtcMs(r.week_reset);
-        const fiveInt = parseUsageHistoryPctInt(r.five_used);
-        const weekInt = parseUsageHistoryPctInt(r.week_used);
-        if (atMs === null || frMs === null || wrMs === null || fiveInt === null || weekInt === null) {
-          continue;
-        }
-        const frIso = formatUtcIsoSeconds(frMs);
-        const wrIso = formatUtcIsoSeconds(wrMs);
-        const sig = `${fiveInt}|${weekInt}|${frIso}|${wrIso}`;
-        if (sig === lastSig) continue;
-        if (lastFive > 0 && atMs < lastFrMs - 12e4 && testUsageHistoryPhantomZero(fiveInt, weekInt, atMs, frMs, wrMs)) {
-          continue;
-        }
-        lastSig = sig;
-        lastFive = fiveInt;
-        lastFrMs = frMs;
-        rawItems.push({
-          idx: nextIdx++,
-          atMs,
-          fiveResetMs: frMs,
-          weekResetMs: wrMs,
-          item: {
-            src: "agy",
-            at: formatUtcIsoSeconds(atMs),
-            five: fiveInt,
-            five_reset: frIso,
-            week: weekInt,
-            week_reset: wrIso
-          }
-        });
-      }
-    } finally {
-      db.close();
-    }
-  }
-  if (runtimeDir) {
-    const snap = readClaudeLimitsFile(path10.join(runtimeDir, "claude-limits.json"));
-    if (snap && snap.five_hour && snap.seven_day) {
-      const atMs = snap.checked_at ? parseAssumedUtcMs(snap.checked_at) ?? Date.now() : Date.now();
-      const frMs = parseAssumedUtcMs(snap.five_hour.resets_at ?? "");
-      const wrMs = parseAssumedUtcMs(snap.seven_day.resets_at ?? "");
-      const fiveInt = parseUsageHistoryPctInt(snap.five_hour.used_pct);
-      const weekInt = parseUsageHistoryPctInt(snap.seven_day.used_pct);
-      if (frMs !== null && wrMs !== null && fiveInt !== null && weekInt !== null) {
-        rawItems.push({
-          idx: nextIdx++,
-          atMs,
-          fiveResetMs: frMs,
-          weekResetMs: wrMs,
-          item: {
-            src: "claude",
-            at: formatUtcIsoSeconds(atMs),
-            five: fiveInt,
-            five_reset: formatUtcIsoSeconds(frMs),
-            week: weekInt,
-            week_reset: formatUtcIsoSeconds(wrMs)
-          }
-        });
-      }
-    }
-  }
-  return cleanAndSortWrappedHistory(rawItems);
-}
-function cleanAndSortWrappedHistory(rawItems) {
-  const sortedAll = [...rawItems].sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
-  const bySrc = /* @__PURE__ */ new Map();
-  for (const w of sortedAll) {
-    let list = bySrc.get(w.item.src);
-    if (!list) {
-      list = [];
-      bySrc.set(w.item.src, list);
-    }
-    list.push({ ...w, fiveVal: w.item.five, weekVal: w.item.week });
-  }
-  const cleanWrap = [];
-  for (const list of bySrc.values()) {
-    for (const cw of removeUsageHistoryPhantomZeros(list)) {
-      cleanWrap.push(cw);
-    }
-  }
-  cleanWrap.sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
-  return cleanWrap.map((w) => w.item);
-}
-function readUsageHistoryIncremental(runtimeDir, src = "", untilUtc, stats, seedFallbackDbPath = "") {
-  if (!runtimeDir) return [];
-  const histPath = path10.join(runtimeDir, "usage-history.jsonl");
-  if (!isFilePath(histPath)) {
-    if (seedFallbackDbPath || isFilePath(path10.join(runtimeDir, "claude-limits.json"))) {
-      const seeded = buildInMemorySeedUsageHistory(runtimeDir, seedFallbackDbPath);
-      return filterUsageHistoryCleanItems(seeded, src, untilUtc);
-    }
-    return [];
-  }
-  let st;
-  try {
-    st = fs10.statSync(histPath, { bigint: true });
-    if (!st.isFile()) return [];
-  } catch {
-    return [];
-  }
-  const fSize = Number(st.size);
-  const fMtime = st.mtimeNs.toString();
-  const cacheKey = path10.resolve(histPath).toLowerCase();
-  const existing = usageHistoryIncrementalCache.get(cacheKey);
-  if (existing && existing.size === fSize && existing.mtime === fMtime) {
-    if (stats) stats.historyHit += 1;
-    return filterUsageHistoryCleanItems(existing.cleanAll, src, untilUtc);
-  }
-  let fd;
-  try {
-    fd = fs10.openSync(histPath, "r");
-    const actualLen = fs10.fstatSync(fd).size;
-    const prep = existing ? prepareIncrementalRead(fd, actualLen, existing.offset, existing.head, existing.hlen) : prepareIncrementalRead(fd, actualLen, 0, "", 0);
-    if (stats) stats.historyHeadBytesRead += prep.headBytesRead;
-    let rawItems;
-    let offset;
-    let nextIdx;
-    if (prep.canIncremental && existing) {
-      if (stats) stats.historyIncremental += 1;
-      rawItems = [...existing.rawItems];
-      offset = existing.offset;
-      nextIdx = existing.nextIdx;
-    } else {
-      if (stats) stats.historyFull += 1;
-      rawItems = [];
-      offset = 0;
-      nextIdx = 0;
-    }
-    const { buf, readTotal } = readTailBytes(fd, offset, actualLen);
-    if (stats) stats.historyTailBytesRead += readTotal;
-    if (readTotal > 0) {
-      let lastNl = -1;
-      for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
-        if (buf[bi] === 10) {
-          lastNl = bi;
-          break;
-        }
-      }
-      let consumeBytes = readTotal;
-      let chunkText = "";
-      if (buf[readTotal - 1] === 10) {
-        chunkText = buf.subarray(0, readTotal).toString("utf8");
-        consumeBytes = readTotal;
-      } else {
-        const tailStart = lastNl >= 0 ? lastNl + 1 : 0;
-        const tailStr = buf.subarray(tailStart, readTotal).toString("utf8").trim();
-        let tailComplete = true;
-        if (tailStr) {
-          try {
-            JSON.parse(tailStr);
-          } catch {
-            tailComplete = false;
-          }
-        }
-        if (tailComplete) {
-          chunkText = buf.subarray(0, readTotal).toString("utf8");
-          consumeBytes = readTotal;
-        } else if (lastNl >= 0) {
-          chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
-          consumeBytes = lastNl + 1;
-        } else {
-          chunkText = "";
-          consumeBytes = 0;
-        }
-      }
-      if (offset === 0 && chunkText.length > 0 && chunkText.charCodeAt(0) === 65279) {
-        chunkText = chunkText.slice(1);
-      }
-      if (chunkText) {
-        for (const ln of chunkText.split(/\r?\n/)) {
-          if (!ln || !ln.trim()) continue;
-          let o;
-          try {
-            o = JSON.parse(ln);
-          } catch {
-            continue;
-          }
-          if (!isPlainObject4(o)) continue;
-          const srcVal = typeof o.src === "string" ? o.src : "";
-          if (!isValidHistSrc(srcVal)) continue;
-          const atMs = parseAssumedUtcMs(typeof o.at === "string" ? o.at : "");
-          const frMs = parseAssumedUtcMs(typeof o.five_reset === "string" ? o.five_reset : "");
-          const wrMs = parseAssumedUtcMs(typeof o.week_reset === "string" ? o.week_reset : "");
-          const fiveInt = parseUsageHistoryPctInt(o.five);
-          const weekInt = parseUsageHistoryPctInt(o.week);
-          if (atMs === null || frMs === null || wrMs === null || fiveInt === null || weekInt === null) {
-            continue;
-          }
-          rawItems.push({
-            idx: nextIdx,
-            atMs,
-            fiveResetMs: frMs,
-            weekResetMs: wrMs,
-            item: {
-              src: srcVal,
-              at: formatUtcIsoSeconds(atMs),
-              five: fiveInt,
-              five_reset: formatUtcIsoSeconds(frMs),
-              week: weekInt,
-              week_reset: formatUtcIsoSeconds(wrMs)
-            }
-          });
-          nextIdx += 1;
-        }
-        offset += consumeBytes;
-      }
-    }
-    const cleanAll = cleanAndSortWrappedHistory(rawItems);
-    setBoundedMapEntry(
-      usageHistoryIncrementalCache,
-      cacheKey,
-      {
-        size: actualLen,
-        mtime: fMtime,
-        offset,
-        nextIdx,
-        head: prep.head,
-        hlen: prep.hlen,
-        rawItems,
-        cleanAll
-      },
-      8
-    );
-    return filterUsageHistoryCleanItems(cleanAll, src, untilUtc);
-  } finally {
-    if (fd !== void 0) {
-      try {
-        fs10.closeSync(fd);
-      } catch {
-      }
-    }
-  }
-}
-function measureChainFivePoints(chain, startIdx, endIdx) {
-  if (startIdx >= endIdx) return 0;
-  let pts = 0;
-  let runStart = startIdx;
-  let isFirstRun = true;
-  for (let k = startIdx + 1; k <= endIdx; k += 1) {
-    const sameRun = Math.abs((chain[k].fiveResetMs - chain[k - 1].fiveResetMs) / 1e3) <= 120;
-    if (!sameRun) {
-      const runEnd = k - 1;
-      if (isFirstRun) {
-        const d = chain[runEnd].five - chain[runStart].five;
-        if (d > 0) pts += d;
-        isFirstRun = false;
-      } else {
-        if (chain[runEnd].five > 0) pts += chain[runEnd].five;
-      }
-      runStart = k;
-    }
-  }
-  if (isFirstRun) {
-    const d = chain[endIdx].five - chain[runStart].five;
-    if (d > 0) pts += d;
-  } else {
-    if (chain[endIdx].five > 0) pts += chain[endIdx].five;
-  }
-  return pts;
-}
-function getSessionsRatio(samples, untilUtc, nowUtc, minWeekPoints = 3, minFivePoints = 1) {
-  const hasUpper = untilUtc !== void 0 && untilUtc !== null;
-  const endMs = hasUpper ? untilUtc.getTime() : nowUtc ? nowUtc.getTime() : Date.now();
-  const minMs = endMs - 14 * 864e5;
-  const list = [];
-  let idx = 0;
-  let isSorted = true;
-  let prevAtMs = Number.NEGATIVE_INFINITY;
-  for (const s of samples) {
-    if (!s || typeof s !== "object") continue;
-    if ("atMs" in s && typeof s.atMs === "number" && "fiveResetMs" in s && typeof s.fiveResetMs === "number" && "weekResetMs" in s && typeof s.weekResetMs === "number" && "five" in s && typeof s.five === "number" && "week" in s && typeof s.week === "number") {
-      const atMs2 = s.atMs;
-      if (atMs2 < minMs) continue;
-      if (hasUpper && atMs2 > endMs) continue;
-      if (atMs2 < prevAtMs) isSorted = false;
-      prevAtMs = atMs2;
-      list.push(s);
-      idx += 1;
-      continue;
-    }
-    const rec = s;
-    const atMs = parseAssumedUtcMs(typeof rec.at === "string" ? rec.at : "");
-    if (atMs === null || atMs < minMs) continue;
-    if (hasUpper && atMs > endMs) continue;
-    const frMs = parseAssumedUtcMs(typeof rec.five_reset === "string" ? rec.five_reset : "");
-    const wrMs = parseAssumedUtcMs(typeof rec.week_reset === "string" ? rec.week_reset : "");
-    if (frMs === null || wrMs === null) continue;
-    const fiveInt = parseUsageHistoryPctInt(rec.five);
-    const weekInt = parseUsageHistoryPctInt(rec.week);
-    if (fiveInt === null || weekInt === null) continue;
-    if (atMs < prevAtMs) isSorted = false;
-    prevAtMs = atMs;
-    list.push({
-      idx,
-      atMs,
-      five: fiveInt,
-      fiveResetMs: frMs,
-      week: weekInt,
-      weekResetMs: wrMs
-    });
-    idx += 1;
-  }
-  if (list.length < 2) return null;
-  const sorted = isSorted ? list : [...list].sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
-  const windows = [];
-  let curWin = null;
-  let curWinResetMs = 0;
-  for (const item of sorted) {
-    if (!curWin || Math.abs((item.weekResetMs - curWinResetMs) / 1e3) > 120) {
-      curWin = [];
-      windows.push(curWin);
-      curWinResetMs = item.weekResetMs;
-    }
-    curWin.push(item);
-  }
-  let totalWeekPoints = 0;
-  let totalFivePoints = 0;
-  let fromMs = null;
-  let toMs = null;
-  let fbWeekPoints = 0;
-  let fbFivePoints = 0;
-  let fbFromMs = null;
-  let fbToMs = null;
-  for (const win of windows) {
-    if (win.length < 2) continue;
-    const chains = [];
-    let curChain = null;
-    let chainMaxWeek = -1;
-    for (const item of win) {
-      if (item.five >= 100 || item.week >= 100) {
-        curChain = null;
-        chainMaxWeek = -1;
-        continue;
-      }
-      if (!curChain) {
-        curChain = [item];
-        chains.push(curChain);
-        chainMaxWeek = item.week;
-        continue;
-      }
-      const prev = curChain[curChain.length - 1];
-      const weekDecreased = item.week < chainMaxWeek - 1;
-      const frDiff = (item.fiveResetMs - prev.fiveResetMs) / 1e3;
-      const sameFive = Math.abs(frDiff) <= 120;
-      const nextFive = frDiff >= 17880 && frDiff <= 18120;
-      let canBridge = false;
-      if (!weekDecreased && nextFive) {
-        const resetBoundaryMs = item.fiveResetMs - 5 * 36e5;
-        const gapToResetMin = (resetBoundaryMs - prev.atMs) / 6e4;
-        canBridge = gapToResetMin <= 15 && gapToResetMin >= -2;
-      }
-      if (!weekDecreased && (sameFive || canBridge)) {
-        curChain.push(item);
-        if (item.week > chainMaxWeek) chainMaxWeek = item.week;
-      } else {
-        curChain = [item];
-        chains.push(curChain);
-        chainMaxWeek = item.week;
-      }
-    }
-    for (const ch of chains) {
-      if (ch.length >= 2) {
-        const fbW = ch[ch.length - 1].week - ch[0].week;
-        if (fbW > 0) {
-          const fbF = measureChainFivePoints(ch, 0, ch.length - 1);
-          if (fbF > 0) {
-            fbWeekPoints += fbW;
-            fbFivePoints += fbF;
-            if (fbFromMs === null || ch[0].atMs < fbFromMs) fbFromMs = ch[0].atMs;
-            if (fbToMs === null || ch[ch.length - 1].atMs > fbToMs) fbToMs = ch[ch.length - 1].atMs;
-          }
-        }
-      }
-      if (win.length < 3 || ch.length < 3) continue;
-      const cps = [];
-      let highWeek = ch[0].week;
-      for (let i = 1; i < ch.length; i += 1) {
-        if (ch[i].week > highWeek) {
-          cps.push(i);
-          highWeek = ch[i].week;
-        }
-      }
-      if (cps.length < 2) continue;
-      const firstIdx = cps[0];
-      const lastIdx = cps[cps.length - 1];
-      const wPts = ch[lastIdx].week - ch[firstIdx].week;
-      if (wPts <= 0) continue;
-      const fPts = measureChainFivePoints(ch, firstIdx, lastIdx);
-      if (fPts <= 0) continue;
-      totalWeekPoints += wPts;
-      totalFivePoints += fPts;
-      const winFromMs = ch[firstIdx].atMs;
-      const winToMs = ch[lastIdx].atMs;
-      if (fromMs === null || winFromMs < fromMs) fromMs = winFromMs;
-      if (toMs === null || winToMs > toMs) toMs = winToMs;
-    }
-  }
-  if (totalWeekPoints < minWeekPoints || totalFivePoints < minFivePoints || totalFivePoints <= 0) {
-    const fbMinW = Math.max(10, minWeekPoints);
-    const fbMinF = Math.max(20, minFivePoints);
-    if (fbWeekPoints < fbMinW || fbFivePoints < fbMinF || fbFivePoints <= 0) return null;
-    return {
-      ratio: roundAwayFromZero(fbFivePoints / fbWeekPoints, 1),
-      five_points: fbFivePoints,
-      week_points: fbWeekPoints,
-      from: formatUtcIsoSeconds(fbFromMs ?? endMs),
-      to: formatUtcIsoSeconds(fbToMs ?? endMs),
-      basis: "endpoints"
-    };
-  }
-  return {
-    ratio: roundAwayFromZero(totalFivePoints / totalWeekPoints, 1),
-    five_points: totalFivePoints,
-    week_points: totalWeekPoints,
-    from: formatUtcIsoSeconds(fromMs ?? endMs),
-    to: formatUtcIsoSeconds(toMs ?? endMs),
-    basis: "change_points"
-  };
-}
-function evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, maxIdx, cutoffMs, opts) {
-  const winStart14Ms = cutoffMs - 14 * 864e5;
-  const cand5 = [];
-  const l0Samples = [];
-  for (const s of candidateSegs) {
-    if (opts.isAgy) {
-      if (s.endAtMs > cutoffMs) break;
-      if (maxIdx >= 0 && s.endQuotaIdx >= 0 && s.endQuotaIdx > maxIdx) continue;
-    } else {
-      if (maxIdx >= 0 && s.endIdx > maxIdx) break;
-      if (s.endAtMs > cutoffMs) break;
-    }
-    if (s.endAtMs < winStart14Ms || !s.hasFive) continue;
-    cand5.push(s);
-    if (s.delta5 >= 2) {
-      l0Samples.push(100 * s.segC / s.delta5);
-    }
-  }
-  let l0 = 2e6;
-  if (l0Samples.length >= 3) {
-    const sortedL0 = [...l0Samples].sort((a, b) => a - b);
-    const mid = Math.floor(sortedL0.length / 2);
-    l0 = sortedL0.length % 2 === 1 ? sortedL0[mid] : (sortedL0[mid - 1] + sortedL0[mid]) / 2;
-    if (l0 <= 0) l0 = 2e6;
-  } else if (l0Samples.length > 0) {
-    const plausibleL0 = l0Samples.filter((v) => v >= 5e5).sort((a, b) => a - b);
-    if (plausibleL0.length > 0) {
-      const mid = Math.floor(plausibleL0.length / 2);
-      l0 = plausibleL0.length % 2 === 1 ? plausibleL0[mid] : (plausibleL0[mid - 1] + plausibleL0[mid]) / 2;
-    }
-  }
-  const clean5 = [];
-  const rejectedEndIdx = /* @__PURE__ */ new Set();
-  let sumDelta5 = 0;
-  for (const s of cand5) {
-    const expD5 = 100 * s.segC / l0;
-    const isOutlier = s.delta5 - 1 > Math.max(2 * expD5, expD5 + 2) || s.idleMin > 30 && s.delta5 - expD5 > 1.5 || !opts.isAgy && s.delta5 === 0 && (!s.nextSameFiveWin || expD5 > 1.5);
-    if (isOutlier) {
-      if (s.endQuotaIdx >= 0) rejectedEndIdx.add(s.endQuotaIdx);
-      continue;
-    }
-    clean5.push(s);
-    sumDelta5 += s.delta5;
-  }
-  let l5c = 0;
-  let l5raw = 0;
-  let l5rawNc = 0;
-  let fiveInitial = false;
-  const fivePoints = roundAwayFromZero(sumDelta5, 0);
-  if (sumDelta5 >= 10) {
-    let sumWC = 0;
-    let sumWN = 0;
-    let sumWNNc = 0;
-    let sumWD5 = 0;
-    for (const s of clean5) {
-      const ageDays = Math.max(0, (cutoffMs - s.endAtMs) / 864e5);
-      const g = Math.pow(2, -(ageDays / 7));
-      sumWC += g * s.segC;
-      sumWN += g * s.segN;
-      sumWNNc += g * s.segNNc;
-      sumWD5 += g * s.delta5;
-    }
-    if (sumWD5 > 0 && sumWC > 0 && sumWN > 0) {
-      l5c = 100 * sumWC / sumWD5;
-      l5raw = 100 * sumWN / sumWD5;
-      l5rawNc = sumWNNc > 0 ? 100 * sumWNNc / sumWD5 : 0;
-      fiveInitial = sumDelta5 < 20;
-    }
-  }
-  const cutoffDate = new Date(cutoffMs);
-  const sessions = getSessionsRatio(histSamples, cutoffDate, void 0, 5, 20);
-  const unSess = !opts.isAgy && sessions === null ? getSessionsRatio(histSamples, cutoffDate, void 0, 1, 1) : null;
-  let lwc = 0;
-  let lwraw = 0;
-  let lwrawNc = 0;
-  if (l5c > 0 && sessions && sessions.week_points > 0) {
-    const rExact = sessions.five_points / sessions.week_points;
-    if (rExact > 0) {
-      lwc = rExact * l5c;
-      lwraw = rExact * l5raw;
-      lwrawNc = rExact * l5rawNc;
-    }
-  }
-  return {
-    l5c,
-    l5raw,
-    l5rawNc,
-    fivePoints,
-    fiveInitial,
-    lwc,
-    lwraw,
-    lwrawNc,
-    sessions,
-    unSess,
-    rejectedEndIdx
-  };
-}
-function groupTimelineByWeek(rowResults) {
-  const weekGroups = [];
-  let curWg = null;
-  let curWgResetMs = null;
-  for (const rr of rowResults) {
-    const wrMs = rr.weekResetMs;
-    if (wrMs === null) {
-      weekGroups.push([rr]);
-      curWg = null;
-      curWgResetMs = null;
-      continue;
-    }
-    if (curWg === null || curWgResetMs === null || Math.abs((wrMs - curWgResetMs) / 1e3) > 120) {
-      curWg = [];
-      weekGroups.push(curWg);
-      curWgResetMs = wrMs;
-    }
-    curWg.push(rr);
-  }
-  return weekGroups;
-}
-function parseTaskFinishUtcMs(raw) {
-  const s = raw.trim();
-  if (!s) return null;
-  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
-    const ms = Date.parse(s);
-    return Number.isFinite(ms) ? ms : null;
-  }
-  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/.exec(s);
-  if (m) {
-    const frac = m[7] ? Number(m[7].slice(0, 3).padEnd(3, "0")) : 0;
-    const ms = new Date(
-      Number(m[1]),
-      Number(m[2]) - 1,
-      Number(m[3]),
-      Number(m[4]),
-      Number(m[5]),
-      Number(m[6]),
-      frac
-    ).getTime();
-    return Number.isFinite(ms) ? ms : null;
-  }
-  const parsed = Date.parse(s);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-function formatLocalSqlBound(epochMs) {
-  const d = new Date(epochMs);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-function parseFiniteNumber(val) {
-  if (val === null || val === void 0 || typeof val === "boolean") return null;
-  const s = String(val).trim();
-  if (!s) return null;
-  const d = Number(s);
-  return Number.isFinite(d) ? d : null;
-}
-function getAgyTaskEstimatesInternal(dbPath, runtimeDir = "", nowUtc, agyBrainDirs, opts) {
-  const emptyRes = {
-    estimates: {},
-    latest: {},
-    timeline: [],
-    weekGroups: [],
-    basis: { five_points: 0, week_points: 0, sessions_five_points: 0 },
-    stamp: ""
-  };
-  if (!dbPath || !isFilePath(dbPath)) {
-    return emptyRes;
-  }
-  const nowMsVal = nowUtc ? nowUtc.getTime() : null;
-  const env = opts?.env ?? process.env;
-  const costCfg = getAgyQuotaCostConfig({ configDir: opts?.modelsConfigDir }, env);
-  const resolvedBrainDirs = resolveAgyBrainDirs(
-    runtimeDir,
-    agyBrainDirs ?? null,
-    env,
-    opts?.agyAppDir ?? ""
-  );
-  let qRows = [];
-  let taskRows = [];
-  let modelsByTid = /* @__PURE__ */ new Map();
-  const db = openReadDb(dbPath);
-  try {
-    const sRow = db.get("SELECT COUNT(*) AS qn FROM task_quota");
-    const cnt = Number(sRow?.qn ?? 0);
-    if (cnt === 0 && resolvedBrainDirs.length === 0) {
-      return emptyRes;
-    }
-    if (cnt > 0) {
-      qRows = db.all(
-        "SELECT task_id, measured_at, five_used, five_reset, week_used, week_reset, concurrent FROM task_quota ORDER BY measured_at ASC, rowid ASC"
-      );
-    }
-    let earliestMs = null;
-    for (const r of qRows) {
-      const mMs = parseAssumedUtcMs(typeof r.measured_at === "string" ? r.measured_at : "");
-      if (mMs !== null) {
-        const d15 = mMs - 15 * 864e5;
-        if (earliestMs === null || d15 < earliestMs) earliestMs = d15;
-      }
-      for (const [col, hours] of [
-        ["five_reset", 5],
-        ["week_reset", 168]
-      ]) {
-        const rawR = typeof r[col] === "string" ? r[col] : "";
-        if (!rawR) continue;
-        const rMs = parseAssumedUtcMs(rawR);
-        if (rMs === null) continue;
-        const wStart = rMs - hours * 36e5 - 864e5;
-        if (earliestMs === null || wStart < earliestMs) earliestMs = wStart;
-      }
-    }
-    if (earliestMs !== null) {
-      const lowerBoundLocal = formatLocalSqlBound(earliestMs);
-      taskRows = db.all(
-        "SELECT task_id, timestamp, model, input_tokens, output_tokens, total_tokens, elapsed_sec, status, usage_basis, account FROM tasks WHERE timestamp IS NOT NULL AND timestamp <> '' AND timestamp >= ?",
-        lowerBoundLocal
-      );
-    } else {
-      taskRows = db.all(
-        "SELECT task_id, timestamp, model, input_tokens, output_tokens, total_tokens, elapsed_sec, status, usage_basis, account FROM tasks WHERE timestamp IS NOT NULL AND timestamp <> ''"
-      );
-    }
-    modelsByTid = getTaskModelsMap(db);
-  } finally {
-    db.close();
-  }
-  const quotaTaskIds = /* @__PURE__ */ new Set();
-  for (const qr of qRows) {
-    const qTid = typeof qr.task_id === "string" ? qr.task_id : "";
-    if (qTid) quotaTaskIds.add(qTid);
-  }
-  const agyTasks = [];
-  const taskById = /* @__PURE__ */ new Map();
-  for (const tr of taskRows) {
-    const tid = typeof tr.task_id === "string" ? tr.task_id : "";
-    if (!tid) continue;
-    const acct = typeof tr.account === "string" && tr.account.trim() !== "" ? tr.account.trim().toLowerCase() : "primary";
-    if (acct !== "primary") continue;
-    const mdl = typeof tr.model === "string" ? tr.model : "";
-    const status = typeof tr.status === "string" ? tr.status.trim() : "";
-    if (/claude/i.test(mdl)) continue;
-    if (mdl) {
-      if (!/gemini|orchestrator/i.test(mdl)) continue;
-    } else if (status.toUpperCase() === "OK" && !quotaTaskIds.has(tid)) {
-      continue;
-    }
-    const finMs = parseTaskFinishUtcMs(typeof tr.timestamp === "string" ? tr.timestamp : "");
-    if (finMs === null) continue;
-    const elVal = parseFiniteNumber(tr.elapsed_sec);
-    const elapsedSec = elVal !== null && elVal > 0 ? elVal : 0;
-    const startMs = elapsedSec > 0 ? finMs - elapsedSec * 1e3 : finMs;
-    const inVal = parseFiniteNumber(tr.input_tokens);
-    const outVal = parseFiniteNumber(tr.output_tokens);
-    const totVal = parseFiniteNumber(tr.total_tokens);
-    const inTok = inVal !== null && inVal > 0 ? inVal : 0;
-    const outTok = outVal !== null && outVal > 0 ? outVal : 0;
-    const hasInOut = (inVal !== null || outVal !== null) && inTok + outTok > 0;
-    const totTok = totVal !== null && totVal > 0 ? totVal : hasInOut ? inTok + outTok : 0;
-    const basis = typeof tr.usage_basis === "string" ? tr.usage_basis.trim().toLowerCase() : "";
-    const tModels = modelsByTid.get(tid) ?? [];
-    let cacheSum = 0;
-    for (const tm of tModels) {
-      if (tm && Number.isFinite(tm.cache) && tm.cache > 0) cacheSum += tm.cache;
-    }
-    const rawTok = totTok + cacheSum;
-    const costUnits = totTok > 0 ? getAgyTaskCostUnits(
-      {
-        model: mdl,
-        hasInOut,
-        inputTokens: inTok,
-        outputTokens: outTok,
-        totalTokens: totTok
-      },
-      tModels,
-      costCfg
-    ) : 0;
-    const isCleanTask = status.toUpperCase() === "OK" && totTok > 0 && costUnits > 0 && basis !== "cumulative" && basis !== "delta*";
-    const tObj = {
-      taskId: tid,
-      model: mdl,
-      status,
-      basis,
-      finMs,
-      startMs,
-      totalTokens: totTok,
-      rawTokens: rawTok,
-      costUnits,
-      isCleanTask
-    };
-    taskById.set(tid, tObj);
-    agyTasks.push(tObj);
-  }
-  const quotaList = [];
-  for (const r of qRows) {
-    const tid = typeof r.task_id === "string" ? r.task_id : "";
-    if (!tid) continue;
-    const mAtMs = parseAssumedUtcMs(typeof r.measured_at === "string" ? r.measured_at : "");
-    if (mAtMs === null) continue;
-    const fUsed = parseFiniteNumber(r.five_used);
-    const fResetMs = parseAssumedUtcMs(typeof r.five_reset === "string" ? r.five_reset : "");
-    const wUsed = parseFiniteNumber(r.week_used);
-    const wResetMs = parseAssumedUtcMs(typeof r.week_reset === "string" ? r.week_reset : "");
-    const conc = Number(r.concurrent ?? 0) !== 0 ? 1 : 0;
-    const tRec = taskById.get(tid);
-    quotaList.push({
-      idx: quotaList.length,
-      taskId: tid,
-      matIso: formatUtcIsoSeconds(mAtMs),
-      matMs: mAtMs,
-      finMs: tRec ? tRec.finMs : mAtMs,
-      fiveUsed: fUsed,
-      fiveResetMs: fResetMs,
-      weekUsed: wUsed,
-      weekResetMs: wResetMs,
-      concurrent: conc,
-      taskCost: tRec ? tRec.costUnits : 0,
-      taskTokens: tRec ? tRec.totalTokens : 0
-    });
-  }
-  const rawReadList = [];
-  for (const q of quotaList) {
-    if (q.fiveUsed === null && q.weekUsed === null) continue;
-    rawReadList.push({
-      atMs: q.matMs,
-      atIso: q.matIso,
-      fiveUsed: q.fiveUsed,
-      fiveResetMs: q.fiveResetMs,
-      weekUsed: q.weekUsed,
-      weekResetMs: q.weekResetMs,
-      priority: 1
-    });
-  }
-  if (runtimeDir) {
-    for (const h of readUsageHistoryIncremental(runtimeDir, "agy", void 0, opts?.stats, dbPath)) {
-      const hAt = parseAssumedUtcMs(h.at);
-      const hFr = parseAssumedUtcMs(h.five_reset);
-      const hWr = parseAssumedUtcMs(h.week_reset);
-      if (hAt === null || hFr === null || hWr === null) continue;
-      rawReadList.push({
-        atMs: hAt,
-        atIso: formatUtcIsoSeconds(hAt),
-        fiveUsed: h.five,
-        fiveResetMs: hFr,
-        weekUsed: h.week,
-        weekResetMs: hWr,
-        priority: 0
-      });
-    }
-  }
-  const agyQuotaFile = runtimeDir ? path10.join(runtimeDir, "agy-quota.json") : "";
-  const aqSnap = readAgyQuotaCacheFile(agyQuotaFile);
-  if (aqSnap && aqSnap.checked_at) {
-    const aqAt = parseAssumedUtcMs(aqSnap.checked_at);
-    if (aqAt !== null) {
-      const aqF = aqSnap.five_used !== void 0 ? aqSnap.five_used : null;
-      const aqFr = aqSnap.five_reset ? parseAssumedUtcMs(aqSnap.five_reset) : null;
-      const aqW = aqSnap.week_used !== void 0 ? aqSnap.week_used : null;
-      const aqWr = aqSnap.week_reset ? parseAssumedUtcMs(aqSnap.week_reset) : null;
-      if (aqF !== null || aqW !== null) {
-        rawReadList.push({
-          atMs: aqAt,
-          atIso: formatUtcIsoSeconds(aqAt),
-          fiveUsed: aqF,
-          fiveResetMs: aqFr,
-          weekUsed: aqW,
-          weekResetMs: aqWr,
-          priority: 2
-        });
-      }
-    }
-  }
-  if (quotaList.length === 0 && rawReadList.length < 2) {
-    return emptyRes;
-  }
-  rawReadList.sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.priority - b.priority);
-  const dedupReads = [];
-  for (const rd of rawReadList) {
-    let mergedDup = false;
-    if (dedupReads.length > 0) {
-      const prevRd = dedupReads[dedupReads.length - 1];
-      if (Math.abs((rd.atMs - prevRd.atMs) / 1e3) <= 2) {
-        const fSame = rd.fiveUsed === null && prevRd.fiveUsed === null || rd.fiveUsed !== null && prevRd.fiveUsed !== null && roundAwayFromZero(rd.fiveUsed, 0) === roundAwayFromZero(prevRd.fiveUsed, 0);
-        const wSame = rd.weekUsed === null && prevRd.weekUsed === null || rd.weekUsed !== null && prevRd.weekUsed !== null && roundAwayFromZero(rd.weekUsed, 0) === roundAwayFromZero(prevRd.weekUsed, 0);
-        if (fSame && wSame) {
-          if (rd.priority > prevRd.priority) {
-            dedupReads[dedupReads.length - 1] = rd;
-          }
-          mergedDup = true;
-        }
-      }
-    }
-    if (!mergedDup) dedupReads.push(rd);
-  }
-  let allReadings = dedupReads;
-  if (allReadings.length >= 2) {
-    const wrapped = allReadings.map((rd) => {
-      if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
-        return {
-          atMs: rd.atMs,
-          fiveResetMs: 0,
-          weekResetMs: 0,
-          fiveVal: -1,
-          weekVal: -1,
-          raw: rd
-        };
-      }
-      return {
-        atMs: rd.atMs,
-        fiveResetMs: rd.fiveResetMs,
-        weekResetMs: rd.weekResetMs,
-        fiveVal: roundAwayFromZero(rd.fiveUsed, 0),
-        weekVal: roundAwayFromZero(rd.weekUsed, 0),
-        raw: rd
-      };
-    });
-    allReadings = removeUsageHistoryPhantomZeros(wrapped).map((w) => w.raw);
-  }
-  const histSamples = [];
-  let prevSig = "";
-  let mhIdx = 0;
-  for (const rd of allReadings) {
-    if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
-      continue;
-    }
-    const fInt = roundAwayFromZero(rd.fiveUsed, 0);
-    const wInt = roundAwayFromZero(rd.weekUsed, 0);
-    const sig = `${fInt}|${rd.fiveResetMs}|${wInt}|${rd.weekResetMs}`;
-    if (sig === prevSig) continue;
-    prevSig = sig;
-    histSamples.push({
-      idx: mhIdx++,
-      atMs: rd.atMs,
-      five: fInt,
-      fiveResetMs: rd.fiveResetMs,
-      week: wInt,
-      weekResetMs: rd.weekResetMs
-    });
-  }
-  const quiescent = [];
-  for (const q of quotaList) {
-    if (q.concurrent !== 0) continue;
-    const measStart = Math.min(q.finMs, q.matMs);
-    const measEnd = Math.max(q.finMs, q.matMs);
-    let overlaps = false;
-    for (const t of agyTasks) {
-      if (t.taskId === q.taskId) continue;
-      if (t.startMs - 5e3 <= measEnd && t.finMs + 5e3 >= measStart) {
-        overlaps = true;
-        break;
-      }
-    }
-    if (!overlaps) quiescent.push(q);
-  }
-  let candidateSegs = [];
-  const segByEndIdx = /* @__PURE__ */ new Map();
-  for (let qi = 1; qi < quiescent.length; qi += 1) {
-    const a = quiescent[qi - 1];
-    const b = quiescent[qi];
-    const segTasks = [];
-    for (const t of agyTasks) {
-      if (t.taskId === a.taskId) continue;
-      if (t.taskId === b.taskId || t.finMs > a.finMs && t.finMs <= b.finMs) {
-        segTasks.push(t);
-      }
-    }
-    if (segTasks.length === 0) continue;
-    let allClean = true;
-    let segN = 0;
-    let segNNc = 0;
-    let segC = 0;
-    let minStartMs = null;
-    const aStartBoundMs = a.finMs - 5e3;
-    for (const st of segTasks) {
-      if (!st.isCleanTask || st.startMs < aStartBoundMs) {
-        allClean = false;
-        break;
-      }
-      segN += st.rawTokens;
-      segNNc += st.totalTokens;
-      segC += st.costUnits;
-      if (minStartMs === null || st.startMs < minStartMs) minStartMs = st.startMs;
-    }
-    if (!allClean || segN <= 0 || segC <= 0 || minStartMs === null) continue;
-    const idleMin = (minStartMs - a.matMs) / 6e4;
-    const isSingle = segTasks.length === 1;
-    let hasWeek = false;
-    let deltaW = 0;
-    let weekFrom = null;
-    let weekTo = null;
-    if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
-      const dw = b.weekUsed - a.weekUsed;
-      if (dw >= 0) {
-        hasWeek = true;
-        deltaW = dw;
-        weekFrom = a.weekUsed;
-        weekTo = b.weekUsed;
-      }
-    }
-    let hasFive = false;
-    let delta5 = 0;
-    let fiveFrom = null;
-    let fiveTo = null;
-    let isSyn5 = false;
-    if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
-      const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
-      if (Math.abs(frDiff) <= 120) {
-        if (a.fiveUsed < 100) {
-          const d5 = b.fiveUsed - a.fiveUsed;
-          if (d5 >= 0) {
-            hasFive = true;
-            delta5 = d5;
-            fiveFrom = a.fiveUsed;
-            fiveTo = b.fiveUsed;
-          }
-        }
-      } else if (frDiff >= 17880 && frDiff <= 18120 && b.fiveUsed >= 0) {
-        const t0Ms = b.fiveResetMs - 5 * 36e5;
-        if (minStartMs >= t0Ms) {
-          let preWindowTask = false;
-          for (const ot of agyTasks) {
-            if (ot.taskId === a.taskId) continue;
-            if (ot.finMs > a.finMs && ot.startMs <= t0Ms) {
-              preWindowTask = true;
-              break;
-            }
-          }
-          if (!preWindowTask) {
-            const nearReset = (t0Ms - a.matMs) / 6e4 <= 15 && (a.matMs - t0Ms) / 1e3 <= 120;
-            let weekAligned = false;
-            if (!nearReset && hasWeek) {
-              let r0 = 4;
-              const rPre = getSessionsRatio(histSamples, new Date(b.matMs), void 0, 3, 1);
-              if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
-              if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
-            }
-            if (nearReset || weekAligned) {
-              hasFive = true;
-              delta5 = b.fiveUsed;
-              fiveFrom = 0;
-              fiveTo = b.fiveUsed;
-              isSyn5 = true;
-            }
-          }
-        }
-      }
-    }
-    if (!hasFive && !hasWeek) continue;
-    const segObj = {
-      endIdx: candidateSegs.length,
-      endQuotaIdx: b.idx,
-      endTaskId: b.taskId,
-      endAtMs: b.matMs,
-      segN,
-      segNNc,
-      segC,
-      idleMin,
-      isSingleTask: isSingle,
-      hasFive,
-      delta5,
-      fiveFrom,
-      fiveTo,
-      isSyn5,
-      hasWeek,
-      deltaW,
-      weekFrom,
-      weekTo,
-      nextSameFiveWin: false
-    };
-    candidateSegs.push(segObj);
-    segByEndIdx.set(b.idx, segObj);
-  }
-  const brainMsgArr = [];
-  const brainSegs = [];
-  if (resolvedBrainDirs.length > 0 && allReadings.length >= 2) {
-    const effNowMs = nowMsVal ?? Date.now();
-    let oldestBrStartMs = allReadings[0].atMs;
-    for (const rd of allReadings) {
-      if (rd.fiveResetMs !== null) {
-        const wsBrMs = rd.fiveResetMs - 5 * 36e5;
-        if (wsBrMs < oldestBrStartMs) oldestBrStartMs = wsBrMs;
-      }
-    }
-    const minBoundBrMs = effNowMs - 16 * 864e5;
-    if (oldestBrStartMs < minBoundBrMs) oldestBrStartMs = minBoundBrMs;
-    const agyCacheFile = opts?.cacheFile ?? (opts?.v2CacheDir ? path10.join(opts.v2CacheDir, "agy-window-cache.json") : "");
-    const rawBrMsgs = getAgyBrainMessages(
-      resolvedBrainDirs,
-      agyCacheFile,
-      new Date(oldestBrStartMs),
-      new Date(effNowMs),
-      opts?.stats
-    );
-    const brCacheW = costCfg.cache;
-    const brOutW = costCfg.output;
-    for (const gm of rawBrMsgs) {
-      const nVal = gm.i + gm.cr + gm.o;
-      if (nVal <= 0) continue;
-      const wM = getAgyModelCostWeight(gm.m, costCfg);
-      const cVal = wM * (gm.i + brCacheW * gm.cr + brOutW * gm.o);
-      if (cVal <= 0) continue;
-      brainMsgArr.push({ ts: gm.ts, n: nVal, nNc: gm.i + gm.o, c: cVal });
-    }
-  }
-  if (brainMsgArr.length > 0 && allReadings.length >= 2) {
-    const bmCount = brainMsgArr.length;
-    let bmStartHint = 0;
-    for (let ri = 1; ri < allReadings.length; ri += 1) {
-      const a = allReadings[ri - 1];
-      const b = allReadings[ri];
-      if (b.atMs <= a.atMs) continue;
-      const aEpoch = Math.floor(a.atMs / 1e3);
-      const bEpoch = Math.floor(b.atMs / 1e3);
-      while (bmStartHint < bmCount && brainMsgArr[bmStartHint].ts <= aEpoch) bmStartHint += 1;
-      let hasWeek = false;
-      let deltaW = 0;
-      if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
-        const dw = b.weekUsed - a.weekUsed;
-        if (dw >= 0) {
-          hasWeek = true;
-          deltaW = dw;
-        }
-      }
-      let hasFive = false;
-      let delta5 = 0;
-      let segWinStartEpoch = aEpoch;
-      if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
-        const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
-        if (Math.abs(frDiff) <= 120) {
-          if (a.fiveUsed < 100) {
-            const d5 = b.fiveUsed - a.fiveUsed;
-            if (d5 >= 0) {
-              hasFive = true;
-              delta5 = d5;
-            }
-          }
-        } else if (frDiff >= 17880 && b.fiveUsed >= 0) {
-          const t0Ms = b.fiveResetMs - 5 * 36e5;
-          if (t0Ms >= a.atMs - 12e4) {
-            const t0Epoch = Math.floor(t0Ms / 1e3);
-            let hasPreMsg = false;
-            for (let mi = bmStartHint; mi < bmCount; mi += 1) {
-              const mts = brainMsgArr[mi].ts;
-              if (mts > bEpoch || mts > t0Epoch) break;
-              if (mts > aEpoch && mts <= t0Epoch) {
-                hasPreMsg = true;
-                break;
-              }
-            }
-            if (!hasPreMsg) {
-              const nearReset = (t0Ms - a.atMs) / 6e4 <= 15 && (a.atMs - t0Ms) / 1e3 <= 120;
-              let weekAligned = false;
-              if (!nearReset && hasWeek) {
-                let r0 = 4;
-                const rPre = getSessionsRatio(histSamples, new Date(b.atMs), void 0, 3, 1);
-                if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
-                if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
-              }
-              if (nearReset || weekAligned) {
-                hasFive = true;
-                delta5 = b.fiveUsed;
-                if (t0Epoch > segWinStartEpoch) segWinStartEpoch = t0Epoch;
-              }
-            }
-          }
-        }
-      }
-      if (!hasFive && !hasWeek) continue;
-      let segN = 0;
-      let segNNc = 0;
-      let segC = 0;
-      let minMsgEpoch = 0;
-      for (let mi = bmStartHint; mi < bmCount; mi += 1) {
-        const mItem = brainMsgArr[mi];
-        if (mItem.ts > bEpoch) break;
-        if (mItem.ts <= segWinStartEpoch) continue;
-        segN += mItem.n;
-        segNNc += mItem.nNc;
-        segC += mItem.c;
-        if (minMsgEpoch === 0 || mItem.ts < minMsgEpoch) minMsgEpoch = mItem.ts;
-      }
-      if (segN <= 0 || segC <= 0 || minMsgEpoch <= 0) continue;
-      const minMsgMs = minMsgEpoch * 1e3;
-      const idleMin = (minMsgMs - a.atMs) / 6e4;
-      brainSegs.push({
-        endIdx: brainSegs.length,
-        endQuotaIdx: -1,
-        endTaskId: "",
-        endAtMs: b.atMs,
-        segN,
-        segNNc,
-        segC,
-        idleMin,
-        isSingleTask: false,
-        hasFive,
-        delta5,
-        fiveFrom: a.fiveUsed,
-        fiveTo: b.fiveUsed,
-        isSyn5: false,
-        hasWeek,
-        deltaW,
-        weekFrom: a.weekUsed,
-        weekTo: b.weekUsed,
-        nextSameFiveWin: false
-      });
-    }
-  }
-  if (brainSegs.length > 0) {
-    const earliestBrainMs = brainMsgArr[0].ts * 1e3;
-    const combined = [];
-    for (const tsg of candidateSegs) {
-      if (tsg.endAtMs < earliestBrainMs) combined.push(tsg);
-    }
-    for (const bsg of brainSegs) combined.push(bsg);
-    combined.sort((a, b) => a.endAtMs - b.endAtMs);
-    candidateSegs = combined;
-  }
-  const rowResults = [];
-  for (const q of quotaList) {
-    const k = q.idx;
-    const ev = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, k, q.matMs, { isAgy: true });
-    let measured = null;
-    const endSeg = segByEndIdx.get(k);
-    if (endSeg && endSeg.isSingleTask && !ev.rejectedEndIdx.has(k)) {
-      const mMap = {};
-      if (endSeg.hasFive && endSeg.fiveFrom !== null && endSeg.fiveTo !== null) {
-        mMap.five_delta = roundAwayFromZero(endSeg.delta5, 0);
-        mMap.five_from = roundAwayFromZero(endSeg.fiveFrom, 0);
-        mMap.five_to = roundAwayFromZero(endSeg.fiveTo, 0);
-      }
-      if (endSeg.hasWeek && endSeg.weekFrom !== null && endSeg.weekTo !== null) {
-        mMap.week_delta = roundAwayFromZero(endSeg.deltaW, 0);
-        mMap.week_from = roundAwayFromZero(endSeg.weekFrom, 0);
-        mMap.week_to = roundAwayFromZero(endSeg.weekTo, 0);
-      }
-      if (Object.keys(mMap).length > 0) measured = mMap;
-    }
-    rowResults.push({
-      quota: q,
-      atMs: q.matMs,
-      atIso: q.matIso,
-      weekResetMs: q.weekResetMs,
-      l5c: ev.l5c,
-      l5raw: ev.l5raw,
-      l5rawNc: ev.l5rawNc,
-      fivePoints: ev.fivePoints,
-      fiveInitial: ev.fiveInitial,
-      lwc: ev.lwc,
-      lwraw: ev.lwraw,
-      lwrawNc: ev.lwrawNc,
-      sessions: ev.sessions,
-      measured
-    });
-  }
-  if (brainSegs.length > 0 && allReadings.length > 0) {
-    const lastQMatMs = quotaList.length > 0 ? quotaList[quotaList.length - 1].matMs : Number.NEGATIVE_INFINITY;
-    const segEndSet = /* @__PURE__ */ new Set();
-    for (const bs of brainSegs) {
-      if (bs.hasFive || bs.hasWeek) segEndSet.add(bs.endAtMs);
-    }
-    const lastRdAtMs = allReadings[allReadings.length - 1].atMs;
-    for (const rd of allReadings) {
-      if (rd.atMs <= lastQMatMs) continue;
-      if (nowMsVal !== null && rd.atMs > nowMsVal) break;
-      if (!segEndSet.has(rd.atMs) && rd.atMs !== lastRdAtMs) continue;
-      const evRd = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, rd.atMs, { isAgy: true });
-      rowResults.push({
-        quota: null,
-        atMs: rd.atMs,
-        atIso: rd.atIso,
-        weekResetMs: rd.weekResetMs,
-        l5c: evRd.l5c,
-        l5raw: evRd.l5raw,
-        l5rawNc: evRd.l5rawNc,
-        fivePoints: evRd.fivePoints,
-        fiveInitial: evRd.fiveInitial,
-        lwc: evRd.lwc,
-        lwraw: evRd.lwraw,
-        lwrawNc: evRd.lwrawNc,
-        sessions: evRd.sessions,
-        measured: null
-      });
-    }
-  }
-  const weekGroups = groupTimelineByWeek(rowResults);
-  const estimates = {};
-  for (const wg of weekGroups) {
-    let first5 = null;
-    let firstW = null;
-    let firstS = null;
-    for (const rr of wg) {
-      if (first5 === null && rr.l5c > 0) first5 = rr;
-      if (firstW === null && rr.lwc > 0) firstW = rr;
-      if (firstS === null && rr.sessions !== null) firstS = rr;
-    }
-    for (const rr of wg) {
-      const q = rr.quota;
-      if (!q) continue;
-      const cardEnt = {
-        measured_at: q.matIso,
-        cost_units: roundToEven(q.taskCost, 2)
-      };
-      if (rr.l5c > 0) {
-        const fh = {
-          est: roundLimitEstimate(rr.l5raw, 3),
-          est_nocache: roundLimitEstimate(rr.l5rawNc, 3),
-          est_cost: roundAwayFromZero(rr.l5c, 0),
-          five_points: rr.fivePoints
-        };
-        if (q.fiveUsed !== null) fh.used_pct = roundToEven(q.fiveUsed, 1);
-        if (q.taskCost > 0) fh.share_pct = roundToEven(100 * q.taskCost / rr.l5c, 2);
-        if (rr.fiveInitial) fh.initial = true;
-        cardEnt.five_hour = fh;
-      } else if (first5 !== null) {
-        const fh = {
-          est: roundLimitEstimate(first5.l5raw, 3),
-          est_nocache: roundLimitEstimate(first5.l5rawNc, 3),
-          est_cost: roundAwayFromZero(first5.l5c, 0),
-          five_points: first5.fivePoints,
-          stale: true,
-          backfill: true,
-          estimated_at: first5.atIso
-        };
-        if (q.fiveUsed !== null) fh.used_pct = roundToEven(q.fiveUsed, 1);
-        if (q.taskCost > 0) fh.share_pct = roundToEven(100 * q.taskCost / first5.l5c, 2);
-        if (first5.fiveInitial) fh.initial = true;
-        cardEnt.five_hour = fh;
-      }
-      let effSess = null;
-      if (rr.lwc > 0) {
-        const wk = {
-          est: roundLimitEstimate(rr.lwraw, 3),
-          est_nocache: roundLimitEstimate(rr.lwrawNc, 3),
-          est_cost: roundAwayFromZero(rr.lwc, 0)
-        };
-        if (q.weekUsed !== null) wk.used_pct = roundToEven(q.weekUsed, 1);
-        if (q.taskCost > 0) wk.share_pct = roundToEven(100 * q.taskCost / rr.lwc, 2);
-        if (rr.fiveInitial) wk.initial = true;
-        cardEnt.weekly = wk;
-        effSess = rr.sessions;
-      } else if (firstW !== null) {
-        const wk = {
-          est: roundLimitEstimate(firstW.lwraw, 3),
-          est_nocache: roundLimitEstimate(firstW.lwrawNc, 3),
-          est_cost: roundAwayFromZero(firstW.lwc, 0),
-          stale: true,
-          backfill: true,
-          estimated_at: firstW.atIso
-        };
-        if (q.weekUsed !== null) wk.used_pct = roundToEven(q.weekUsed, 1);
-        if (q.taskCost > 0) wk.share_pct = roundToEven(100 * q.taskCost / firstW.lwc, 2);
-        if (firstW.fiveInitial) wk.initial = true;
-        cardEnt.weekly = wk;
-        effSess = firstW.sessions;
-      }
-      if (effSess === null) {
-        if (rr.sessions !== null) effSess = rr.sessions;
-        else if (firstS !== null) effSess = firstS.sessions;
-      }
-      if (effSess !== null) cardEnt.sessions = effSess;
-      if (rr.measured) cardEnt.measured = rr.measured;
-      estimates[q.taskId] = cardEnt;
-    }
-  }
-  const latest = {};
-  const latestBasis = { five_points: 0, week_points: 0, sessions_five_points: 0 };
-  let latestRd = null;
-  for (let ri = allReadings.length - 1; ri >= 0; ri -= 1) {
-    if (nowMsVal === null || allReadings[ri].atMs <= nowMsVal) {
-      latestRd = allReadings[ri];
-      break;
-    }
-  }
-  if (!latestRd && rowResults.length > 0 && rowResults[rowResults.length - 1].quota) {
-    const lq0 = rowResults[rowResults.length - 1].quota;
-    latestRd = {
-      atMs: lq0.matMs,
-      atIso: lq0.matIso,
-      fiveUsed: lq0.fiveUsed,
-      fiveResetMs: lq0.fiveResetMs,
-      weekUsed: lq0.weekUsed,
-      weekResetMs: lq0.weekResetMs,
-      priority: 1
-    };
-  }
-  if (latestRd) {
-    const lastRr = rowResults.length > 0 ? rowResults[rowResults.length - 1] : null;
-    const liveCutoffMs = nowMsVal !== null && nowMsVal >= latestRd.atMs ? nowMsVal : latestRd.atMs;
-    const liveView = nowMsVal !== null || lastRr === null || liveCutoffMs > lastRr.atMs ? evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, liveCutoffMs, { isAgy: true }) : {
-      l5c: lastRr.l5c,
-      l5raw: lastRr.l5raw,
-      l5rawNc: lastRr.l5rawNc,
-      fivePoints: lastRr.fivePoints,
-      fiveInitial: lastRr.fiveInitial,
-      lwc: lastRr.lwc,
-      lwraw: lastRr.lwraw,
-      lwrawNc: lastRr.lwrawNc,
-      sessions: lastRr.sessions,
-      unSess: null,
-      rejectedEndIdx: /* @__PURE__ */ new Set()
-    };
-    latestBasis.five_points = liveView.fivePoints;
-    if (liveView.sessions) {
-      latestBasis.week_points = liveView.sessions.week_points;
-      latestBasis.sessions_five_points = liveView.sessions.five_points;
-    } else {
-      const unSess = getSessionsRatio(histSamples, new Date(liveCutoffMs), void 0, 1, 1);
-      if (unSess) {
-        latestBasis.week_points = unSess.week_points;
-        latestBasis.sessions_five_points = unSess.five_points;
-      }
-    }
-    const fiveNotExpired = nowMsVal === null || latestRd.fiveResetMs !== null && latestRd.fiveResetMs > nowMsVal;
-    const weekNotExpired = nowMsVal === null || latestRd.weekResetMs !== null && latestRd.weekResetMs > nowMsVal;
-    if (liveView.l5c > 0) {
-      const lfh = {
-        est: roundLimitEstimate(liveView.l5raw, 3),
-        est_nocache: roundLimitEstimate(liveView.l5rawNc, 3),
-        est_cost: roundAwayFromZero(liveView.l5c, 0),
-        five_points: liveView.fivePoints
-      };
-      if (latestRd.fiveUsed !== null && fiveNotExpired) {
-        lfh.used_pct = roundToEven(latestRd.fiveUsed, 1);
-        if (latestRd.fiveResetMs !== null) {
-          lfh.resets_at = formatUtcIsoSeconds(latestRd.fiveResetMs);
-        }
-      }
-      if (brainMsgArr.length > 0 && fiveNotExpired && latestRd.fiveResetMs !== null) {
-        const winStartEp = Math.floor((latestRd.fiveResetMs - 5 * 36e5) / 1e3);
-        const winEndEp = Math.floor(liveCutoffMs / 1e3);
-        const readEndEp = Math.min(winEndEp, Math.floor(latestRd.atMs / 1e3));
-        let winCost = 0;
-        let winCostAtRead = 0;
-        for (const bm of brainMsgArr) {
-          if (bm.ts > winEndEp) break;
-          if (bm.ts >= winStartEp) {
-            winCost += bm.c;
-            if (bm.ts <= readEndEp) {
-              winCostAtRead += bm.c;
-            }
-          }
-        }
-        if (winCost > 0) {
-          const trPct = roundToEven(100 * winCost / liveView.l5c, 1);
-          lfh.window_tracked_pct = trPct;
-          if (latestRd.fiveUsed !== null && latestRd.fiveUsed >= 1) {
-            if (winCostAtRead > 0) {
-              const trAtReadPct = roundToEven(100 * winCostAtRead / liveView.l5c, 1);
-              lfh.window_coverage_pct = roundToEven(100 * trAtReadPct / latestRd.fiveUsed, 1);
-            } else {
-              lfh.window_coverage_pct = 0;
-            }
-          }
-        }
-      }
-      if (liveView.fiveInitial) lfh.initial = true;
-      latest.five_hour = lfh;
-    }
-    if (liveView.lwc > 0) {
-      const lwk = {
-        est: roundLimitEstimate(liveView.lwraw, 3),
-        est_nocache: roundLimitEstimate(liveView.lwrawNc, 3),
-        est_cost: roundAwayFromZero(liveView.lwc, 0)
-      };
-      if (latestRd.weekUsed !== null && weekNotExpired) {
-        lwk.used_pct = roundToEven(latestRd.weekUsed, 1);
-        if (latestRd.weekResetMs !== null) {
-          lwk.resets_at = formatUtcIsoSeconds(latestRd.weekResetMs);
-        }
-      }
-      if (liveView.fiveInitial) lwk.initial = true;
-      latest.weekly = lwk;
-    }
-    if (liveView.sessions) latest.sessions = liveView.sessions;
-    const lastNodeAtMs = lastRr ? lastRr.atMs : Number.NEGATIVE_INFINITY;
-    if (liveCutoffMs > lastNodeAtMs && weekNotExpired && (liveView.lwc > 0 || liveView.sessions !== null)) {
-      const liveNode = {
-        quota: lastRr ? lastRr.quota : null,
-        atMs: liveCutoffMs,
-        atIso: formatUtcIsoSeconds(liveCutoffMs),
-        weekResetMs: latestRd.weekResetMs,
-        l5c: liveView.l5c,
-        l5raw: liveView.l5raw,
-        l5rawNc: liveView.l5rawNc,
-        fivePoints: liveView.fivePoints,
-        fiveInitial: liveView.fiveInitial,
-        lwc: liveView.lwc,
-        lwraw: liveView.lwraw,
-        lwrawNc: liveView.lwrawNc,
-        sessions: liveView.sessions,
-        measured: null
-      };
-      rowResults.push(liveNode);
-      if (weekGroups.length > 0) {
-        const lastWg = weekGroups[weekGroups.length - 1];
-        const lastWr = lastWg.length > 0 ? lastWg[0].weekResetMs : null;
-        if (lastWr !== null && liveNode.weekResetMs !== null && Math.abs((liveNode.weekResetMs - lastWr) / 1e3) <= 120) {
-          lastWg.push(liveNode);
-        }
-      }
-    }
-  }
-  return {
-    estimates,
-    latest,
-    timeline: rowResults,
-    weekGroups,
-    basis: latestBasis,
-    stamp: ""
-  };
-}
-function getClaudeLimitsEstimatesInternal(runtimeDir, projectsDir, nowUtc, opts) {
-  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
-  const nowMs = now.getTime();
-  const emptyRes = {
-    timeline: [],
-    weekGroups: [],
-    latest: {},
-    basis: { five_points: 0, week_points: 0, sessions_five_points: 0 },
-    stamp: ""
-  };
-  if (!runtimeDir && !projectsDir) return emptyRes;
-  const env = opts?.env ?? process.env;
-  const costCfg = getClaudeQuotaCostConfig({ configDir: opts?.modelsConfigDir }, env);
-  const rawReadings = [];
-  if (runtimeDir) {
-    for (const h of readUsageHistoryIncremental(
-      runtimeDir,
-      "claude",
-      void 0,
-      opts?.stats,
-      opts?.seedDbPath ?? ""
-    )) {
-      const atMs = parseAssumedUtcMs(h.at);
-      if (atMs === null) continue;
-      rawReadings.push({
-        atMs,
-        atIso: formatUtcIsoSeconds(atMs),
-        fiveUsed: h.five,
-        fiveResetMs: parseAssumedUtcMs(h.five_reset),
-        weekUsed: h.week,
-        weekResetMs: parseAssumedUtcMs(h.week_reset)
-      });
-    }
-  }
-  const cLimitsFile = runtimeDir ? path10.join(runtimeDir, "claude-limits.json") : "";
-  const cSnap = readClaudeLimitsFile(cLimitsFile);
-  if (cSnap && cSnap.checked_at) {
-    const cMs = parseAssumedUtcMs(cSnap.checked_at);
-    if (cMs !== null) {
-      const fU = cSnap.five_hour ? cSnap.five_hour.used_pct : null;
-      const fR = cSnap.five_hour?.resets_at ? parseAssumedUtcMs(cSnap.five_hour.resets_at) : null;
-      const wU = cSnap.seven_day ? cSnap.seven_day.used_pct : null;
-      const wR = cSnap.seven_day?.resets_at ? parseAssumedUtcMs(cSnap.seven_day.resets_at) : null;
-      let dup = false;
-      for (const ex of rawReadings) {
-        if (Math.abs((ex.atMs - cMs) / 1e3) <= 2) {
-          const fMatch = fU === null || ex.fiveUsed !== null && roundAwayFromZero(fU, 0) === roundAwayFromZero(ex.fiveUsed, 0);
-          const wMatch = wU === null || ex.weekUsed !== null && roundAwayFromZero(wU, 0) === roundAwayFromZero(ex.weekUsed, 0);
-          if (fMatch && wMatch) {
-            dup = true;
-            break;
-          }
-        }
-      }
-      if (!dup && (fU !== null || wU !== null)) {
-        rawReadings.push({
-          atMs: cMs,
-          atIso: formatUtcIsoSeconds(cMs),
-          fiveUsed: fU,
-          fiveResetMs: fR,
-          weekUsed: wU,
-          weekResetMs: wR
-        });
-      }
-    }
-  }
-  if (rawReadings.length < 2) {
-    return emptyRes;
-  }
-  let readingList = [...rawReadings].sort((a, b) => a.atMs - b.atMs);
-  if (readingList.length >= 2) {
-    const wrapped = readingList.map(
-      (rd) => rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null ? {
-        atMs: rd.atMs,
-        fiveResetMs: 0,
-        weekResetMs: 0,
-        fiveVal: -1,
-        weekVal: -1,
-        raw: rd
-      } : {
-        atMs: rd.atMs,
-        fiveResetMs: rd.fiveResetMs,
-        weekResetMs: rd.weekResetMs,
-        fiveVal: roundAwayFromZero(rd.fiveUsed, 0),
-        weekVal: roundAwayFromZero(rd.weekUsed, 0),
-        raw: rd
-      }
-    );
-    readingList = removeUsageHistoryPhantomZeros(wrapped).map((w) => w.raw);
-  }
-  if (readingList.length < 2) {
-    return emptyRes;
-  }
-  const histSamples = [];
-  let prevSig = "";
-  let hIdx = 0;
-  for (const rd of readingList) {
-    if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
-      continue;
-    }
-    const frIso = formatUtcIsoSeconds(rd.fiveResetMs);
-    const wrIso = formatUtcIsoSeconds(rd.weekResetMs);
-    const fInt = roundAwayFromZero(rd.fiveUsed, 0);
-    const wInt = roundAwayFromZero(rd.weekUsed, 0);
-    const sig = `${fInt}|${frIso}|${wInt}|${wrIso}`;
-    if (sig === prevSig) continue;
-    prevSig = sig;
-    histSamples.push({
-      idx: hIdx++,
-      atMs: rd.atMs,
-      five: fInt,
-      fiveResetMs: rd.fiveResetMs,
-      week: wInt,
-      weekResetMs: rd.weekResetMs
-    });
-  }
-  let oldestStartMs = readingList[0].atMs;
-  for (const rd of readingList) {
-    if (rd.fiveResetMs !== null) {
-      const ws = rd.fiveResetMs - 5 * 36e5;
-      if (ws < oldestStartMs) oldestStartMs = ws;
-    }
-  }
-  const cCacheFile = opts?.cacheFile ?? (opts?.v2CacheDir ? path10.join(opts.v2CacheDir, "claude-window-cache.json") : "");
-  const rawMsgs = getClaudeTranscriptMessages(
-    projectsDir,
-    cCacheFile,
-    new Date(oldestStartMs),
-    now,
-    opts?.stats
-  );
-  const msgArr = [];
-  for (const gm of rawMsgs) {
-    const nVal = gm.i + gm.cc + gm.cr + gm.o;
-    if (nVal <= 0) continue;
-    const nNcVal = gm.i + gm.cc + gm.o;
-    const cVal = getClaudeMessageCostUnits(gm.m, gm.i, gm.cc, gm.cr, gm.o, costCfg, gm.c1);
-    if (cVal <= 0) continue;
-    msgArr.push({ ts: gm.ts, n: nVal, nNc: nNcVal, c: cVal });
-  }
-  const candidateSegs = [];
-  let mStartHint = 0;
-  const mCount = msgArr.length;
-  for (let ri = 1; ri < readingList.length; ri += 1) {
-    const a = readingList[ri - 1];
-    const b = readingList[ri];
-    if (b.atMs <= a.atMs) continue;
-    const aEpoch = Math.floor(a.atMs / 1e3);
-    const bEpoch = Math.floor(b.atMs / 1e3);
-    while (mStartHint < mCount && msgArr[mStartHint].ts <= aEpoch) mStartHint += 1;
-    let hasWeek = false;
-    let deltaW = 0;
-    if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
-      const dw = b.weekUsed - a.weekUsed;
-      if (dw >= 0) {
-        hasWeek = true;
-        deltaW = dw;
-      }
-    }
-    let hasFive = false;
-    let delta5 = 0;
-    let segWinStartEpoch = aEpoch;
-    if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
-      const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
-      if (Math.abs(frDiff) <= 120) {
-        if (a.fiveUsed < 100) {
-          const d5 = b.fiveUsed - a.fiveUsed;
-          if (d5 >= 0) {
-            hasFive = true;
-            delta5 = d5;
-          }
-        }
-      } else if (frDiff >= 17880 && b.fiveUsed >= 0) {
-        const t0Ms = b.fiveResetMs - 5 * 36e5;
-        if (t0Ms >= a.atMs - 12e4) {
-          const t0Epoch = Math.floor(t0Ms / 1e3);
-          let hasPreWindowMsg = false;
-          for (let mi = mStartHint; mi < mCount; mi += 1) {
-            const mts = msgArr[mi].ts;
-            if (mts > bEpoch || mts > t0Epoch) break;
-            if (mts > aEpoch && mts <= t0Epoch) {
-              hasPreWindowMsg = true;
-              break;
-            }
-          }
-          if (!hasPreWindowMsg) {
-            const nearReset = (t0Ms - a.atMs) / 6e4 <= 15 && (a.atMs - t0Ms) / 1e3 <= 120;
-            let weekAligned = false;
-            if (!nearReset && hasWeek) {
-              let r0 = 7;
-              const rPre = getSessionsRatio(histSamples, new Date(b.atMs), void 0, 3, 1);
-              if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
-              if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
-            }
-            if (nearReset || weekAligned) {
-              hasFive = true;
-              delta5 = b.fiveUsed;
-              if (t0Epoch > segWinStartEpoch) segWinStartEpoch = t0Epoch;
-            }
-          }
-        }
-      }
-    }
-    if (!hasFive && !hasWeek) continue;
-    let segN = 0;
-    let segNNc = 0;
-    let segC = 0;
-    let minMsgEpoch = 0;
-    for (let mi = mStartHint; mi < mCount; mi += 1) {
-      const mItem = msgArr[mi];
-      if (mItem.ts > bEpoch) break;
-      if (mItem.ts <= segWinStartEpoch) continue;
-      segN += mItem.n;
-      segNNc += mItem.nNc;
-      segC += mItem.c;
-      if (minMsgEpoch === 0 || mItem.ts < minMsgEpoch) minMsgEpoch = mItem.ts;
-    }
-    if (segN <= 0 || segC <= 0 || minMsgEpoch <= 0) continue;
-    const minMsgMs = minMsgEpoch * 1e3;
-    const idleMin = (minMsgMs - a.atMs) / 6e4;
-    let nextSameFiveWin = false;
-    if (ri + 1 < readingList.length) {
-      const nxt = readingList[ri + 1];
-      if (b.fiveResetMs !== null && nxt.fiveResetMs !== null && Math.abs((nxt.fiveResetMs - b.fiveResetMs) / 1e3) <= 120) {
-        nextSameFiveWin = true;
-      }
-    }
-    candidateSegs.push({
-      endIdx: ri,
-      endQuotaIdx: -1,
-      endTaskId: "",
-      endAtMs: b.atMs,
-      segN,
-      segNNc,
-      segC,
-      idleMin,
-      isSingleTask: false,
-      hasFive,
-      delta5,
-      fiveFrom: a.fiveUsed,
-      fiveTo: b.fiveUsed,
-      isSyn5: false,
-      hasWeek,
-      deltaW,
-      weekFrom: a.weekUsed,
-      weekTo: b.weekUsed,
-      nextSameFiveWin
-    });
-  }
-  const rowResults = [];
-  for (let ri = 0; ri < readingList.length; ri += 1) {
-    const rd = readingList[ri];
-    const ev = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, ri, rd.atMs, { isAgy: false });
-    rowResults.push({
-      atMs: rd.atMs,
-      atIso: rd.atIso,
-      weekResetMs: rd.weekResetMs,
-      l5c: ev.l5c,
-      l5raw: ev.l5raw,
-      l5rawNc: ev.l5rawNc,
-      fivePoints: ev.fivePoints,
-      fiveInitial: ev.fiveInitial,
-      lwc: ev.lwc,
-      lwraw: ev.lwraw,
-      lwrawNc: ev.lwrawNc,
-      sessions: ev.sessions,
-      unSess: ev.unSess
-    });
-  }
-  const weekGroups = groupTimelineByWeek(rowResults);
-  let lastReading = null;
-  for (let ri = readingList.length - 1; ri >= 0; ri -= 1) {
-    if (readingList[ri].atMs <= nowMs) {
-      lastReading = readingList[ri];
-      break;
-    }
-  }
-  const latest = {};
-  const latestBasis = {
-    five_points: 0,
-    week_points: 0,
-    sessions_five_points: 0
-  };
-  if (lastReading) {
-    const liveCutoffMs = nowMs >= lastReading.atMs ? nowMs : lastReading.atMs;
-    const liveRr = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, liveCutoffMs, {
-      isAgy: false
-    });
-    latestBasis.five_points = liveRr.fivePoints;
-    if (liveRr.sessions) {
-      latestBasis.week_points = liveRr.sessions.week_points;
-      latestBasis.sessions_five_points = liveRr.sessions.five_points;
-    } else if (liveRr.unSess) {
-      latestBasis.week_points = liveRr.unSess.week_points;
-      latestBasis.sessions_five_points = liveRr.unSess.five_points;
-    }
-    if (liveRr.l5c > 0) {
-      const lfh = {
-        est: roundLimitEstimate(liveRr.l5raw, 3),
-        est_nocache: roundLimitEstimate(liveRr.l5rawNc, 3),
-        est_cost: roundAwayFromZero(liveRr.l5c, 0),
-        five_points: liveRr.fivePoints
-      };
-      if (liveRr.fiveInitial) lfh.initial = true;
-      if (lastReading.fiveUsed !== null && lastReading.fiveResetMs !== null && lastReading.fiveResetMs > nowMs) {
-        lfh.used_pct = roundToEven(lastReading.fiveUsed, 1);
-        lfh.resets_at = formatUtcIsoSeconds(lastReading.fiveResetMs);
-      }
-      if (msgArr.length > 0 && lastReading.fiveResetMs !== null && lastReading.fiveResetMs > nowMs) {
-        const winStartEp = Math.floor((lastReading.fiveResetMs - 5 * 36e5) / 1e3);
-        const winEndEp = Math.floor(liveCutoffMs / 1e3);
-        const readEndEp = Math.min(winEndEp, Math.floor(lastReading.atMs / 1e3));
-        let winCost = 0;
-        let winCostAtRead = 0;
-        for (const cm of msgArr) {
-          if (cm.ts > winEndEp) break;
-          if (cm.ts >= winStartEp) {
-            winCost += cm.c;
-            if (cm.ts <= readEndEp) {
-              winCostAtRead += cm.c;
-            }
-          }
-        }
-        if (winCost > 0) {
-          const trPct = roundToEven(100 * winCost / liveRr.l5c, 1);
-          lfh.window_tracked_pct = trPct;
-          if (lastReading.fiveUsed !== null && lastReading.fiveUsed >= 1) {
-            if (winCostAtRead > 0) {
-              const trAtReadPct = roundToEven(100 * winCostAtRead / liveRr.l5c, 1);
-              lfh.window_coverage_pct = roundToEven(100 * trAtReadPct / lastReading.fiveUsed, 1);
-            } else {
-              lfh.window_coverage_pct = 0;
-            }
-          }
-        }
-      }
-      latest.five_hour = lfh;
-    }
-    if (liveRr.lwc > 0) {
-      const lwk = {
-        est: roundLimitEstimate(liveRr.lwraw, 3),
-        est_nocache: roundLimitEstimate(liveRr.lwrawNc, 3),
-        est_cost: roundAwayFromZero(liveRr.lwc, 0)
-      };
-      if (liveRr.fiveInitial) lwk.initial = true;
-      if (lastReading.weekUsed !== null && lastReading.weekResetMs !== null && lastReading.weekResetMs > nowMs) {
-        lwk.used_pct = roundToEven(lastReading.weekUsed, 1);
-        lwk.resets_at = formatUtcIsoSeconds(lastReading.weekResetMs);
-      }
-      latest.seven_day = lwk;
-    }
-    if (liveRr.sessions) latest.sessions = liveRr.sessions;
-  }
-  return {
-    timeline: rowResults,
-    weekGroups,
-    latest,
-    basis: latestBasis,
-    stamp: ""
-  };
-}
-function getLimitsEstimateAtTime(timeline, weekGroups, refUtc) {
-  const res = { five_hour: null, weekly: null, sessions: null };
-  if (!timeline || timeline.length === 0) return res;
-  const refMs = refUtc.getTime();
-  const win14Ms = refMs - 14 * 864e5;
-  let rr = null;
-  for (const item of timeline) {
-    if (item.atMs > refMs) break;
-    if (item.atMs >= win14Ms) rr = item;
-  }
-  let matchWg = null;
-  if (weekGroups) {
-    if (rr && rr.weekResetMs !== null) {
-      for (const wg of weekGroups) {
-        if (wg.length === 0) continue;
-        const wr = wg[0].weekResetMs;
-        if (wr !== null && Math.abs((wr - rr.weekResetMs) / 1e3) <= 120) {
-          matchWg = wg;
-          break;
-        }
-      }
-    }
-    if (!matchWg) {
-      for (const wg of weekGroups) {
-        if (wg.length === 0) continue;
-        const wr = wg[0].weekResetMs;
-        if (wr !== null && refMs >= wr - 7 * 864e5 - 12e4 && refMs <= wr + 12e4) {
-          matchWg = wg;
-          break;
-        }
-      }
-    }
-  }
-  let first5 = null;
-  let firstW = null;
-  let firstS = null;
-  if (matchWg) {
-    for (const x of matchWg) {
-      if (first5 === null && x.l5c > 0) first5 = x;
-      if (firstW === null && x.lwc > 0) firstW = x;
-      if (firstS === null && x.sessions !== null) firstS = x;
-    }
-  }
-  if (rr && rr.l5c > 0) {
-    const fh = {
-      est: roundLimitEstimate(rr.l5raw, 3),
-      est_nocache: roundLimitEstimate(rr.l5rawNc, 3),
-      est_cost: roundAwayFromZero(rr.l5c, 0),
-      five_points: rr.fivePoints
-    };
-    if (rr.fiveInitial) fh.initial = true;
-    res.five_hour = fh;
-  } else if (first5) {
-    const fh = {
-      est: roundLimitEstimate(first5.l5raw, 3),
-      est_nocache: roundLimitEstimate(first5.l5rawNc, 3),
-      est_cost: roundAwayFromZero(first5.l5c, 0),
-      five_points: first5.fivePoints,
-      backfill: true,
-      estimated_at: first5.atIso
-    };
-    if (first5.fiveInitial) fh.initial = true;
-    res.five_hour = fh;
-  }
-  if (rr && rr.lwc > 0) {
-    const wk = {
-      est: roundLimitEstimate(rr.lwraw, 3),
-      est_nocache: roundLimitEstimate(rr.lwrawNc, 3),
-      est_cost: roundAwayFromZero(rr.lwc, 0)
-    };
-    if (rr.fiveInitial) wk.initial = true;
-    res.weekly = wk;
-    res.sessions = rr.sessions;
-  } else if (firstW) {
-    const wk = {
-      est: roundLimitEstimate(firstW.lwraw, 3),
-      est_nocache: roundLimitEstimate(firstW.lwrawNc, 3),
-      est_cost: roundAwayFromZero(firstW.lwc, 0),
-      backfill: true,
-      estimated_at: firstW.atIso
-    };
-    if (firstW.fiveInitial) wk.initial = true;
-    res.weekly = wk;
-    if (firstW.sessions) {
-      res.sessions = { ...firstW.sessions, backfill: true, estimated_at: firstW.atIso };
-    }
-  }
-  if (res.sessions === null) {
-    if (rr && rr.sessions) {
-      res.sessions = rr.sessions;
-    } else if (firstS && firstS.sessions) {
-      res.sessions = { ...firstS.sessions, backfill: true, estimated_at: firstS.atIso };
-    }
-  }
-  return res;
-}
-function toProviderLimits(latest, basis, isClaude) {
-  const sevenDayOrWeekly = isClaude ? latest.seven_day : latest.weekly;
-  const hasAny = Boolean(latest.five_hour) || Boolean(sevenDayOrWeekly) || Boolean(latest.sessions) || basis.five_points > 0 || basis.week_points > 0 || basis.sessions_five_points > 0;
-  if (!hasAny) return null;
-  const out = { basis };
-  if (latest.five_hour) out.five_hour = latest.five_hour;
-  if (isClaude) {
-    if (sevenDayOrWeekly) {
-      out.weekly = sevenDayOrWeekly;
-      out.seven_day = sevenDayOrWeekly;
-    }
-  } else if (sevenDayOrWeekly) {
-    out.weekly = sevenDayOrWeekly;
-  }
-  if (latest.sessions) out.sessions = latest.sessions;
-  return out;
-}
-function buildLimitsPayload(claudeRes, agyRes, updatedAtIso) {
-  const claudeProvider = toProviderLimits(claudeRes.latest, claudeRes.basis, true);
-  const agyProvider = toProviderLimits(agyRes.latest, agyRes.basis, false);
-  const snapshot = {};
-  if (Object.keys(claudeRes.latest).length > 0) snapshot.claude = claudeRes.latest;
-  if (Object.keys(agyRes.latest).length > 0) snapshot.gemini = agyRes.latest;
-  return {
-    limits: {
-      claude: claudeProvider,
-      agy: agyProvider,
-      gemini: agyProvider,
-      updated_at: updatedAtIso
-    },
-    snapshot
-  };
-}
-
-// server/src/compute/limits-task.ts
-function executeLimitsCompute(input2) {
-  const parsedNowMs = input2.nowIso ? parseAssumedUtcMs(input2.nowIso) : null;
-  const nowUtc = new Date(parsedNowMs ?? Date.now());
-  const updatedAtIso = formatUtcIsoSeconds(nowUtc.getTime());
-  const runtimeDir = input2.runtimeDir ?? "";
-  const dbPath = input2.dbPath ?? "";
-  const projectsDir = input2.claudeProjectsDir ?? "";
-  const v2CacheDir = input2.v2CacheDir ?? "";
-  const claudeRes = getClaudeLimitsEstimatesInternal(runtimeDir, projectsDir, nowUtc, {
-    v2CacheDir,
-    modelsConfigDir: input2.modelsConfigDir,
-    seedDbPath: dbPath
-  });
-  const agyRes = getAgyTaskEstimatesInternal(
-    dbPath,
-    runtimeDir,
-    nowUtc,
-    input2.agyBrainDirs ?? null,
-    {
-      v2CacheDir,
-      agyAppDir: input2.agyAppDir,
-      modelsConfigDir: input2.modelsConfigDir
-    }
-  );
-  return buildLimitsPayload(claudeRes, agyRes, updatedAtIso);
-}
-
-// server/src/domain/usage-stats/summary.ts
-import fs11 from "node:fs";
-import path11 from "node:path";
-
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
 __export(external_exports, {
@@ -7165,7 +3862,7 @@ __export(util_exports, {
   hide: () => hide,
   installLazyProp: () => installLazyProp,
   isObject: () => isObject,
-  isPlainObject: () => isPlainObject5,
+  isPlainObject: () => isPlainObject4,
   issue: () => issue,
   joinValues: () => joinValues,
   jsonStringifyReplacer: () => jsonStringifyReplacer,
@@ -7407,7 +4104,7 @@ var allowsEval = /* @__PURE__ */ cached(() => {
     return false;
   }
 });
-function isPlainObject5(o) {
+function isPlainObject4(o) {
   if (isObject(o) === false)
     return false;
   const ctor = o.constructor;
@@ -7424,7 +4121,7 @@ function isPlainObject5(o) {
   return true;
 }
 function shallowClone(o) {
-  if (isPlainObject5(o))
+  if (isPlainObject4(o))
     return { ...o };
   if (Array.isArray(o))
     return [...o];
@@ -7613,7 +4310,7 @@ function omit(schema, mask) {
   return clone(schema, mergeDefs(currDef, { shape: newShape, checks: [] }));
 }
 function extend(schema, shape) {
-  if (!isPlainObject5(shape)) {
+  if (!isPlainObject4(shape)) {
     throw new Error("Invalid input to extend: expected a plain object");
   }
   const checks = schema._zod.def.checks;
@@ -7635,7 +4332,7 @@ function extended(schema, shape) {
   return newShape;
 }
 function safeExtend(schema, shape) {
-  if (!isPlainObject5(shape)) {
+  if (!isPlainObject4(shape)) {
     throw new Error("Invalid input to safeExtend: expected a plain object");
   }
   return clone(schema, mergeDefs(schema._zod.def, { shape: extended(schema, shape) }));
@@ -10515,7 +7212,7 @@ function mergeValues(a, b) {
   if (a instanceof Date && b instanceof Date && +a === +b) {
     return { valid: true, data: a };
   }
-  if (isPlainObject5(a) && isPlainObject5(b)) {
+  if (isPlainObject4(a) && isPlainObject4(b)) {
     const bKeys = Object.keys(b);
     const sharedKeys = Object.keys(a).filter((key) => bKeys.indexOf(key) !== -1);
     const newObj = { ...a, ...b };
@@ -10736,7 +7433,7 @@ var $ZodRecord = /* @__PURE__ */ $constructor("$ZodRecord", (inst, def) => {
   memo2?.attach(inst);
   inst._zod.parse = (payload, ctx) => {
     const input2 = payload.value;
-    if (!isPlainObject5(input2)) {
+    if (!isPlainObject4(input2)) {
       payload.issues.push({
         expected: "record",
         code: "invalid_type",
@@ -20825,7 +17522,7 @@ function generateIntersectionCheck(doc, ctx, schema, accessor) {
 }
 function generateRecordCheck(doc, ctx, schema, accessor) {
   const def = schema._zod.def;
-  const isPlainObjectConst = addConstant(ctx, isPlainObject5);
+  const isPlainObjectConst = addConstant(ctx, isPlainObject4);
   doc.write(`if (!${isPlainObjectConst}(${accessor})) return INVALID;`);
   const outputVar = newVar(ctx);
   const kVar = newVar(ctx);
@@ -25831,7 +22528,7 @@ function convertBaseSchema(schema, ctx) {
           const patterns = patternKeys.map((p) => new RegExp(p));
           const basePatternSchema = zodSchema;
           zodSchema = zodSchema.check((payload) => {
-            if (!isPlainObject5(payload.value))
+            if (!isPlainObject4(payload.value))
               return;
             const unrecognized = [];
             for (const key of Object.keys(payload.value)) {
@@ -26312,6 +23009,13 @@ var ProcessStepRangeSchema = external_exports.object({
   to: external_exports.number().int().optional(),
   total: external_exports.number().int().optional()
 });
+var ProcessStepResultSchema = external_exports.object({
+  n: external_exports.number(),
+  at: external_exports.string().optional(),
+  type: external_exports.string().optional(),
+  status: external_exports.string().optional(),
+  content: external_exports.string()
+});
 var ProcessStepSchema = external_exports.object({
   n: external_exports.number().int(),
   at: external_exports.string(),
@@ -26326,7 +23030,8 @@ var ProcessStepSchema = external_exports.object({
   task_no: external_exports.number().int().optional(),
   state: external_exports.string().optional(),
   path: external_exports.string().optional(),
-  range: ProcessStepRangeSchema.optional()
+  range: ProcessStepRangeSchema.optional(),
+  results: external_exports.array(ProcessStepResultSchema).optional()
 });
 var ProcessSkippedStepSchema = external_exports.object({
   skipped: external_exports.number().int().positive()
@@ -26624,6 +23329,17 @@ var DelegationTextTranslationSchema = external_exports.object({
   model: external_exports.string(),
   text: external_exports.string()
 });
+var LiveTextTranslateKindSchema = external_exports.enum(["think", "say"]);
+var LiveTextTranslateRequestSchema = external_exports.object({
+  text: external_exports.string().min(1).max(2e4),
+  kind: LiveTextTranslateKindSchema
+});
+var LiveTextTranslateResponseSchema = external_exports.object({
+  key: external_exports.string(),
+  state: external_exports.enum(["done", "running", "error", "unavailable"]),
+  text: external_exports.string().optional(),
+  message: external_exports.string().optional()
+});
 
 // shared/api/tree.ts
 var TreeSessionSchema = external_exports.object({
@@ -26893,7 +23609,8 @@ var DoctorStateResponseSchema = external_exports.object({
   config: DoctorConfigSchema,
   gate: DoctorGateStatusSchema,
   activeRun: DoctorActiveRunSchema.nullable(),
-  lastRun: DoctorLastRunSchema.nullable()
+  lastRun: DoctorLastRunSchema.nullable(),
+  history: external_exports.array(DoctorLastRunSchema).default([])
 });
 var DoctorRunRequestSchema = external_exports.object({
   account: DoctorAccountIdSchema,
@@ -26909,6 +23626,12 @@ var DoctorRunResponseSchema = external_exports.object({
 var DoctorCancelResponseSchema = external_exports.object({
   ok: external_exports.boolean(),
   taskId: external_exports.string()
+});
+var OpenPathRequestSchema = external_exports.object({
+  path: external_exports.string()
+});
+var OpenPathResponseSchema = external_exports.object({
+  ok: external_exports.literal(true)
 });
 
 // shared/api/quotas.ts
@@ -26946,6 +23669,8 @@ var ApiQuotaItemSchema = external_exports.object({
   used: external_exports.number().int().nonnegative(),
   limit: external_exports.number().int().nonnegative(),
   tokens: external_exports.number().int().nonnegative(),
+  /** 오늘 실패 건수. */
+  failed: external_exports.number().int().nonnegative().optional(),
   /** 오늘 추정 API 요청 수(작업당 상호작용 1회 + 도구 호출). 옛 기록이면 null. */
   api_requests: external_exports.number().int().nonnegative().nullable().optional(),
   /** 오늘 요청 수가 기록된 작업 수. 옛 기록이면 null. */
@@ -27004,15 +23729,40 @@ var LimitsSchema = external_exports.object({
 });
 
 // shared/api/stats.ts
-var StatsClientFilterSchema = external_exports.enum([
-  "",
-  "claude",
-  "agy",
+var STATS_ATOMIC_MODES = [
   "claude_direct",
   "agy_direct",
-  "agy_delegate"
-]);
-var StatsDaysSchema = external_exports.union([external_exports.literal(7), external_exports.literal(30), external_exports.literal(90)]);
+  "claude_delegate",
+  "agy_delegate",
+  "claude_chat",
+  "agy_chat"
+];
+var STATS_ATOMIC_MODE_SET = new Set(STATS_ATOMIC_MODES);
+function isValidStatsClientFilter(value) {
+  if (value === "" || value === "none" || value === "claude" || value === "agy") return true;
+  const parts = value.split(",");
+  return parts.length > 0 && parts.every((p) => STATS_ATOMIC_MODE_SET.has(p));
+}
+var StatsClientFilterSchema = external_exports.string().refine(isValidStatsClientFilter, { message: "Invalid stats client filter" });
+function expandStatsClientModes(client) {
+  if (!client) return new Set(STATS_ATOMIC_MODES);
+  if (client === "none") return /* @__PURE__ */ new Set();
+  if (client === "claude") {
+    return /* @__PURE__ */ new Set(["claude_direct", "claude_delegate", "claude_chat"]);
+  }
+  if (client === "agy") {
+    return /* @__PURE__ */ new Set(["agy_direct", "agy_delegate", "agy_chat"]);
+  }
+  const out = /* @__PURE__ */ new Set();
+  for (const part of client.split(",")) {
+    const trimmed = part.trim().toLowerCase();
+    if (STATS_ATOMIC_MODE_SET.has(trimmed)) {
+      out.add(trimmed);
+    }
+  }
+  return out.size > 0 ? out : new Set(STATS_ATOMIC_MODES);
+}
+var StatsDaysSchema = external_exports.union([external_exports.literal(1), external_exports.literal(7), external_exports.literal(30), external_exports.literal(90)]);
 var StatsModeSchema = external_exports.enum(["direct", "delegate", "chat"]);
 var StatsModeBreakdownSchema = external_exports.object({
   count: external_exports.number().int(),
@@ -27077,7 +23827,11 @@ var StatsDailyModeCountsSchema = external_exports.object({
   chat: external_exports.number().int()
 });
 var StatsDailyBucketSchema = external_exports.object({
-  date: IsoDateSchema,
+  date: external_exports.union([
+    IsoDateSchema,
+    external_exports.string().regex(/^\d{4}-\d{2}-\d{2} \d{2}:00$/),
+    external_exports.string().regex(/^\d{4}-\d{2}-\d{2}~\d{2}-\d{2}$/)
+  ]),
   direct: external_exports.number().int(),
   delegate: external_exports.number().int(),
   chat: external_exports.number().int(),
@@ -27190,19 +23944,28 @@ var StatsRowsPageSchema = external_exports.object({
   nextCursor: external_exports.string().nullable(),
   collecting: external_exports.boolean()
 });
+var StatsApiSavingsEstimateSchema = external_exports.object({
+  week_pct: external_exports.number().nullable(),
+  five_pct: external_exports.number().nullable(),
+  sample_count: external_exports.number().int(),
+  basis_model: external_exports.string()
+});
+var StatsApiSavingsByModelSchema = external_exports.object({
+  model: external_exports.string(),
+  api_ok: external_exports.number().int(),
+  api_failed: external_exports.number().int(),
+  estimate: StatsApiSavingsEstimateSchema.nullable()
+});
 var StatsApiSavingsSchema = external_exports.object({
   days: StatsDaysSchema,
   /** Gemini API 로 끝난 위임 수 (account = 'api', 상태 OK). */
   api_ok: external_exports.number().int(),
-  /** API 를 시도했지만 실패한 위임 수. */
+  /** API 를 시도했지만 실패한 위임 수(이후 구독 모델로 넘어가 성공한 작업 포함). */
   api_failed: external_exports.number().int(),
   /** 추정 불가이면 null. 주간 · 5시간 값은 API OK 건수 전체에 대한 합(%p). */
-  estimate: external_exports.object({
-    week_pct: external_exports.number().nullable(),
-    five_pct: external_exports.number().nullable(),
-    sample_count: external_exports.number().int(),
-    basis_model: external_exports.string()
-  }).nullable()
+  estimate: StatsApiSavingsEstimateSchema.nullable(),
+  /** 모델별 API 처리 · 실패 · 아낀 한도 추정 (api_ok 내림차순, 같으면 model 이름순). */
+  by_model: external_exports.array(StatsApiSavingsByModelSchema)
 });
 
 // shared/api/files.ts
@@ -27338,7 +24101,9 @@ var ProcessMemoryEntrySchema = external_exports.object({
   pid: external_exports.number().int(),
   name: external_exports.string(),
   privateWs: external_exports.number().nullable(),
-  workingSet: external_exports.number()
+  workingSet: external_exports.number(),
+  scriptPath: external_exports.string().nullable().optional(),
+  commandLine: external_exports.string().nullable().optional()
 });
 var ProcessMemoryGroupSchema = external_exports.object({
   id: external_exports.string(),
@@ -27380,7 +24145,8 @@ var SessionWarmupSlotStateSchema = external_exports.object({
   status: SessionWarmupSlotStatusSchema,
   ranAt: external_exports.string().nullable(),
   delayMinutes: external_exports.number().int().min(0),
-  message: external_exports.string()
+  message: external_exports.string(),
+  retryAt: external_exports.string().nullable().optional()
 });
 var SessionWarmupAccountKindSchema = external_exports.enum(["claude", "primary", "sub"]);
 var SessionWarmupLastStatusSchema = external_exports.enum([
@@ -27499,7 +24265,11 @@ var AuthSlotSchema = external_exports.object({
   state: AuthStateSchema,
   /** 로그인된 계정의 이메일(로컬 뷰어 전용 · 로그에는 남기지 않는다). */
   email: external_exports.string().nullable(),
-  detail: external_exports.string().nullable()
+  detail: external_exports.string().nullable(),
+  /** 이 슬롯의 로그인 · 로그아웃 창이 연 뒤에 끝났으면 true(상태가 그대로여도 추적을 멈추는 신호). 한 슬롯 다시 읽기 응답에만 붙는다. */
+  window_done: external_exports.boolean().optional(),
+  /** 부계정 Windows 비밀번호가 저장돼 있으면 true, 확인 못 하면 null, 부계정이 아니면 없음. */
+  saved_password: external_exports.boolean().nullable().optional()
 });
 var AuthStatusSchema = external_exports.object({
   slots: external_exports.array(AuthSlotSchema)
@@ -27515,20 +24285,24 @@ var DiskUsageEntrySchema = external_exports.object({
   bytes: external_exports.number().int().nonnegative(),
   files: external_exports.number().int().nonnegative()
 });
+var DiskUsagePathEntrySchema = DiskUsageEntrySchema.extend({
+  path: external_exports.string().optional()
+});
 var DiskUsageSchema = external_exports.object({
   measured_at: external_exports.string(),
-  db: DiskUsageEntrySchema,
-  logs: DiskUsageEntrySchema,
-  cache: DiskUsageEntrySchema.extend({
+  db: DiskUsagePathEntrySchema,
+  logs: DiskUsagePathEntrySchema,
+  cache: DiskUsagePathEntrySchema.extend({
     folders: external_exports.array(
       external_exports.object({
         name: external_exports.string(),
         bytes: external_exports.number().int().nonnegative(),
-        files: external_exports.number().int().nonnegative()
+        files: external_exports.number().int().nonnegative(),
+        path: external_exports.string().optional()
       })
     )
   }),
-  running: DiskUsageEntrySchema,
+  running: DiskUsagePathEntrySchema,
   total: DiskUsageEntrySchema,
   old_logs: external_exports.object({
     days: external_exports.number().int(),
@@ -27547,26 +24321,3383 @@ var DiskCleanupLogsResponseSchema = external_exports.object({
   skipped: external_exports.number().int().nonnegative()
 });
 
-// server/src/domain/usage-stats/summary.ts
-var ALLOWED_CLIENTS = /* @__PURE__ */ new Set([
-  "",
-  "claude",
-  "agy",
-  "claude_direct",
-  "agy_direct",
-  "agy_delegate"
+// server/src/domain/limits/claude-window.ts
+import crypto from "node:crypto";
+import fs8 from "node:fs";
+import path8 from "node:path";
+
+// server/src/domain/models.ts
+import fs7 from "node:fs";
+import path7 from "node:path";
+import { fileURLToPath } from "node:url";
+
+// server/src/runtime/find-script.ts
+import fs6 from "node:fs";
+import path6 from "node:path";
+var VIEWER_MIGRATED_SCRIPTS = /* @__PURE__ */ new Set([
+  "limits-estimate.ps1",
+  "scan-claude-links.ps1"
 ]);
+function isExistingFile(p) {
+  try {
+    return fs6.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function resolveContainedCandidate(rootDir, subRel) {
+  if (!rootDir) return null;
+  const resolvedRoot = path6.win32.resolve(rootDir);
+  const joined = path6.win32.join(rootDir, subRel);
+  const resolvedCandidate = path6.win32.resolve(joined);
+  const rel = path6.win32.relative(resolvedRoot, resolvedCandidate);
+  if (!rel || rel === ".." || rel.startsWith("..\\") || path6.win32.isAbsolute(rel)) {
+    return null;
+  }
+  return joined;
+}
+function normalizeSafeRelPath(relPath) {
+  if (!relPath || relPath.includes("\0")) {
+    return null;
+  }
+  if (/^[\\/]|^[A-Za-z]:/.test(relPath) || path6.win32.isAbsolute(relPath)) {
+    return null;
+  }
+  const normRel = relPath.replace(/\//g, "\\");
+  const segments = normRel.split("\\").filter((seg) => seg.length > 0);
+  if (segments.length === 0) {
+    return null;
+  }
+  for (const seg of segments) {
+    if (seg === ".." || seg === "." || seg.includes(":")) {
+      return null;
+    }
+  }
+  return segments.join("\\");
+}
+function findInDelegateCandidates(subRel, paths) {
+  const roots = [];
+  if (paths.agyDelegateScripts) {
+    roots.push(paths.agyDelegateScripts);
+  }
+  if (paths.parentDir) {
+    roots.push(path6.win32.join(paths.parentDir, "delegate-agy", "scripts"));
+  }
+  if (paths.userProfile) {
+    roots.push(path6.win32.join(paths.userProfile, ".samjil", "delegate-agy", "scripts"));
+  }
+  if (paths.viewerDir) {
+    roots.push(path6.win32.join(paths.viewerDir, "runtime", "delegate-agy", "scripts"));
+  }
+  for (const root of roots) {
+    const candidate = resolveContainedCandidate(root, subRel);
+    if (candidate && isExistingFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function findDelegateScript(relPath, paths) {
+  const normRel = normalizeSafeRelPath(relPath);
+  if (!normRel) {
+    return null;
+  }
+  const baseName = path6.win32.basename(normRel);
+  const lowerBase = baseName.toLowerCase();
+  const lowerNorm = normRel.toLowerCase();
+  if (VIEWER_MIGRATED_SCRIPTS.has(lowerBase) && (lowerNorm === lowerBase || lowerNorm === `sub\\${lowerBase}`)) {
+    const inSub = findInDelegateCandidates(path6.win32.join("sub", baseName), paths);
+    if (inSub) {
+      return inSub;
+    }
+    const viewerRoots = [];
+    if (paths.viewerDir) {
+      viewerRoots.push(paths.viewerDir);
+    }
+    if (paths.samjilInstallRoot) {
+      viewerRoots.push(path6.win32.join(paths.samjilInstallRoot, "viewer"));
+    }
+    if (paths.userProfile) {
+      viewerRoots.push(path6.win32.join(paths.userProfile, ".samjil", "viewer"));
+    }
+    for (const root of viewerRoots) {
+      const candidate = resolveContainedCandidate(root, baseName);
+      if (candidate && isExistingFile(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+  return findInDelegateCandidates(normRel, paths);
+}
+
+// server/src/domain/models.ts
+function psString(val) {
+  if (val === null || val === void 0) return "";
+  if (typeof val === "boolean") return val ? "True" : "False";
+  return String(val);
+}
+function isFile3(filePath) {
+  try {
+    return fs7.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function existsPath(targetPath) {
+  try {
+    fs7.accessSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function resolveConfigDirFromScriptDir(scriptDir) {
+  const c1 = path7.win32.join(path7.win32.dirname(path7.win32.dirname(scriptDir)), "config");
+  if (existsPath(path7.win32.join(c1, "models.json"))) return c1;
+  const c2 = path7.win32.join(path7.win32.dirname(scriptDir), "config");
+  if (existsPath(path7.win32.join(c2, "models.json"))) return c2;
+  return c1;
+}
+function resolveDefaultConfigDirFromModule(moduleDir = path7.dirname(fileURLToPath(import.meta.url))) {
+  const here = moduleDir.replace(/[\\/]+$/, "");
+  const leaf = path7.win32.basename(here).toLowerCase();
+  const parent = path7.win32.dirname(here);
+  if (leaf === "viewer") {
+    const candidate = path7.win32.join(parent, "delegate-agy", "config");
+    if (isFile3(path7.win32.join(candidate, "models.json"))) {
+      return candidate;
+    }
+  }
+  let cur = here;
+  for (let i = 0; i < 6; i += 1) {
+    if (path7.win32.basename(cur).toLowerCase() === "viewer-src") {
+      const candidate = path7.win32.join(path7.win32.dirname(cur), "runtime", "delegate-agy", "config");
+      if (isFile3(path7.win32.join(candidate, "models.json"))) {
+        return candidate;
+      }
+      break;
+    }
+    const next = path7.win32.dirname(cur);
+    if (!next || next === cur) break;
+    cur = next;
+  }
+  return "";
+}
+function getAgyModelsConfigDir(opts, env = process.env) {
+  if (env.AGY_MODELS_CONFIG_DIR) {
+    return String(env.AGY_MODELS_CONFIG_DIR);
+  }
+  if (opts?.scriptDir) {
+    return resolveConfigDirFromScriptDir(opts.scriptDir);
+  }
+  if (opts?.paths) {
+    const scriptPath = findDelegateScript("sub\\agy-models.ps1", opts.paths);
+    if (scriptPath) {
+      return resolveConfigDirFromScriptDir(path7.win32.dirname(scriptPath));
+    }
+    if (opts.paths.runtimeDir) {
+      const rtParent = path7.win32.dirname(opts.paths.runtimeDir.replace(/[\\/]+$/, ""));
+      const cfg = path7.win32.join(rtParent, "config");
+      if (isFile3(path7.win32.join(cfg, "models.json"))) {
+        return cfg;
+      }
+    }
+    if (opts.paths.parentDir) {
+      const cfg = path7.win32.join(opts.paths.parentDir, "delegate-agy", "config");
+      if (isFile3(path7.win32.join(cfg, "models.json"))) {
+        return cfg;
+      }
+    }
+  }
+  return resolveDefaultConfigDirFromModule();
+}
+function getAgyModelShortName(model) {
+  const m = psString(model).trim();
+  if (/^gemini-helium\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "helium (Text) (API)";
+  if (/^gemini-helium\s*\(API\)$/i.test(m)) return "helium (API)";
+  if (/^gemini-4-hydrogen\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "4-hydrogen (Text) (API)";
+  if (/^(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-(?:latest|09-2026)(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
+  let match = m.match(/^gemini-(decision-[12]|3\.5-flash-lite)$/i);
+  if (match) return `${match[1].toLowerCase()} (API)`;
+  if (/^gemini-helium(?:-tiered)?-xhigh$/i.test(m)) return "helium-extra";
+  match = m.match(/^gemini-helium(?:-tiered)?-([\p{L}\p{M}\p{N}_]+)$/iu);
+  if (match) return `helium-${match[1].toLowerCase()}`;
+  match = m.match(/^gemini-helium(\s*\(API\))?$/i);
+  if (match) return `helium${match[1] ? " (API)" : ""}`;
+  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$/i);
+  if (match) return `4-${match[1].toLowerCase()}-extra`;
+  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-([\p{L}\p{M}\p{N}_]+)$/iu);
+  if (match) return `4-${match[1].toLowerCase()}-${match[2].toLowerCase()}`;
+  match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$/i);
+  if (match) return `4-${match[1].toLowerCase()}${match[2] ? " (API)" : ""}`;
+  if (/^gemini-pro-orchestrator-neon$/i.test(m)) return "orchestrator-neon";
+  if (/^gemini-pro-orchestrator$/i.test(m)) return "orchestrator-carbon";
+  if (/^gemini-pro-orchestrator-argon$/i.test(m)) return "orchestrator-argon";
+  if (/^gemini-pro-orchestrator/i.test(m)) return "orchestrator";
+  match = m.match(/^gemini-(\d+(?:\.\d+)?)-(flash|pro|lite)-([\p{L}\p{M}\p{N}_]+)$/iu);
+  if (match) return `${match[1]}-${match[2].toLowerCase()}-${match[3].toLowerCase()}`;
+  return m;
+}
+
+// server/src/domain/limits/claude-window.ts
+var HEAD_FINGERPRINT_BYTES = 4096;
+var claudeWindowDiskCache = /* @__PURE__ */ new Map();
+var claudeQuotaCostConfigCache = {
+  stamp: "",
+  value: null
+};
+registerCacheProbe("claudeWindowDiskCache", () => ({
+  count: claudeWindowDiskCache.size,
+  approxBytes: estimateApproxBytes(claudeWindowDiskCache, 5)
+}));
+function resetClaudeWindowCaches() {
+  claudeWindowDiskCache.clear();
+  claudeQuotaCostConfigCache.stamp = "";
+  claudeQuotaCostConfigCache.value = null;
+}
+function stripBom2(text) {
+  return text.charCodeAt(0) === 65279 ? text.slice(1) : text;
+}
+function isPlainObject5(val) {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+function isFilePath(filePath) {
+  if (!filePath) return false;
+  try {
+    return fs8.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function isDirPath(dirPath) {
+  if (!dirPath) return false;
+  try {
+    return fs8.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function parseAssumedUtcMs(raw) {
+  if (!raw) return null;
+  const s = raw.trim();
+  if (!s) return null;
+  const bareMatch = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)$/.exec(s);
+  if (bareMatch) {
+    const ms = Date.parse(`${bareMatch[1]}T${bareMatch[2]}Z`);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function formatUtcIsoSeconds(epochMs) {
+  const floored = Math.floor(epochMs / 1e3) * 1e3;
+  return new Date(floored).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+function roundAwayFromZero(value, digits = 0) {
+  if (!Number.isFinite(value)) return value;
+  const factor = digits === 0 ? 1 : 10 ** digits;
+  const scaled = value * factor;
+  if (!Number.isFinite(scaled)) return value;
+  const tr = Math.trunc(scaled);
+  const frac = Math.abs(scaled - tr);
+  let rounded;
+  if (frac >= 0.5) {
+    rounded = scaled >= 0 ? tr + 1 : tr - 1;
+  } else {
+    rounded = tr;
+  }
+  const out = rounded / factor;
+  return out === 0 ? 0 : out;
+}
+function roundToEven(value, digits = 0) {
+  if (!Number.isFinite(value)) return value;
+  const factor = digits === 0 ? 1 : 10 ** digits;
+  const scaled = value * factor;
+  if (!Number.isFinite(scaled)) return value;
+  const tr = Math.trunc(scaled);
+  const diff = Math.abs(scaled - tr);
+  let rounded;
+  if (diff > 0.5) {
+    rounded = scaled >= 0 ? tr + 1 : tr - 1;
+  } else if (diff < 0.5) {
+    rounded = tr;
+  } else {
+    rounded = tr % 2 === 0 ? tr : scaled >= 0 ? tr + 1 : tr - 1;
+  }
+  const out = rounded / factor;
+  return out === 0 ? 0 : out;
+}
+function roundLimitEstimate(value, sigDigits = 3) {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const mag = Math.floor(Math.log10(value));
+  const scale = Math.pow(10, mag - (sigDigits - 1));
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return roundToEven(value, 0);
+  }
+  return roundToEven(roundAwayFromZero(value / scale, 0) * scale, 0);
+}
+function getPathHashKey(fullPath) {
+  const hex3 = crypto.createHash("sha256").update(String(fullPath).toLowerCase(), "utf8").digest("hex");
+  return hex3.slice(0, 16);
+}
+function toPositiveFiniteDouble(val) {
+  if (val === null || val === void 0 || typeof val === "boolean") return null;
+  let d;
+  if (typeof val === "number") {
+    d = val;
+  } else {
+    const trimmed = String(val).trim();
+    if (!trimmed) return null;
+    d = Number(trimmed);
+  }
+  if (!Number.isFinite(d) || d <= 0) return null;
+  return d;
+}
+function toLongToken(val) {
+  if (val === null || val === void 0 || typeof val === "boolean" || typeof val === "string") {
+    return 0;
+  }
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
+function getFileHeadFingerprint(fd, fileLength, maxBytes = HEAD_FINGERPRINT_BYTES) {
+  if (fileLength <= 0 || maxBytes <= 0) {
+    return { hash: "", len: 0, bytesRead: 0 };
+  }
+  const take = Math.min(maxBytes, fileLength);
+  const buf = Buffer.allocUnsafe(take);
+  let readTotal = 0;
+  while (readTotal < take) {
+    const r = fs8.readSync(fd, buf, readTotal, take - readTotal, readTotal);
+    if (r <= 0) break;
+    readTotal += r;
+  }
+  if (readTotal <= 0) {
+    return { hash: "", len: 0, bytesRead: 0 };
+  }
+  const hash2 = crypto.createHash("sha256").update(buf.subarray(0, readTotal)).digest("hex");
+  return { hash: hash2, len: readTotal, bytesRead: readTotal };
+}
+function prepareIncrementalRead(fd, actualLen, prevOffset, prevHead, prevHlen) {
+  let headBytesRead = 0;
+  if (actualLen < prevOffset || prevOffset === 0) {
+    const fp = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
+    headBytesRead += fp.bytesRead;
+    return { canIncremental: false, offset: 0, head: fp.hash, hlen: fp.len, headBytesRead };
+  }
+  if (prevHlen > 0 && actualLen >= prevHlen) {
+    const fpCheck = getFileHeadFingerprint(fd, actualLen, prevHlen);
+    headBytesRead += fpCheck.bytesRead;
+    if (fpCheck.len !== prevHlen || fpCheck.hash !== prevHead) {
+      const fpNew = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
+      headBytesRead += fpNew.bytesRead;
+      return { canIncremental: false, offset: 0, head: fpNew.hash, hlen: fpNew.len, headBytesRead };
+    }
+    if (prevHlen < HEAD_FINGERPRINT_BYTES && actualLen > prevHlen) {
+      const fpGrow = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
+      headBytesRead += fpGrow.bytesRead;
+      return { canIncremental: true, offset: prevOffset, head: fpGrow.hash, hlen: fpGrow.len, headBytesRead };
+    }
+    return { canIncremental: true, offset: prevOffset, head: prevHead, hlen: prevHlen, headBytesRead };
+  }
+  const fpInit = getFileHeadFingerprint(fd, actualLen, HEAD_FINGERPRINT_BYTES);
+  headBytesRead += fpInit.bytesRead;
+  return { canIncremental: true, offset: prevOffset, head: fpInit.hash, hlen: fpInit.len, headBytesRead };
+}
+function readTailBytes(fd, offset, actualLen) {
+  const rem = actualLen - offset;
+  if (rem <= 0) {
+    return { buf: Buffer.alloc(0), readTotal: 0 };
+  }
+  const buf = Buffer.allocUnsafe(rem);
+  let readTotal = 0;
+  while (readTotal < rem) {
+    const r = fs8.readSync(fd, buf, readTotal, rem - readTotal, offset + readTotal);
+    if (r <= 0) break;
+    readTotal += r;
+  }
+  return { buf, readTotal };
+}
+function writeAtomicJsonFile(targetPath, jsonContent) {
+  if (!targetPath) return;
+  const dir = path8.dirname(targetPath);
+  if (dir) {
+    fs8.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs8.writeFileSync(tmpPath, jsonContent, "utf8");
+    fs8.renameSync(tmpPath, targetPath);
+  } catch {
+    try {
+      fs8.rmSync(tmpPath, { force: true });
+    } catch {
+    }
+  } finally {
+    try {
+      if (fs8.existsSync(tmpPath)) {
+        fs8.rmSync(tmpPath, { force: true });
+      }
+    } catch {
+    }
+  }
+}
+function resolveModelsConfigDirForLimits(explicitConfigDir, env = process.env) {
+  if (explicitConfigDir) return explicitConfigDir;
+  if (env.AGY_MODELS_CONFIG_DIR) return env.AGY_MODELS_CONFIG_DIR;
+  return getAgyModelsConfigDir(void 0, env);
+}
+function getCostConfigFilesStamp(explicitConfigDir, env = process.env) {
+  const cfgDir = resolveModelsConfigDirForLimits(explicitConfigDir, env);
+  const mainPath = cfgDir ? path8.join(cfgDir, "models.json") : "";
+  const localPath = cfgDir ? path8.join(cfgDir, "models.local.json") : "";
+  const parts = [];
+  for (const p of [mainPath, localPath]) {
+    if (!p) continue;
+    try {
+      const st = fs8.statSync(p, { bigint: true });
+      if (st.isFile()) {
+        parts.push(`${p.toLowerCase()}:${st.size.toString()}:${st.mtimeNs.toString()}`);
+      }
+    } catch {
+    }
+  }
+  return { mainPath, localPath, stamp: parts.join("|") };
+}
+function setBoundedMapEntry(map2, key, value, maxEntries) {
+  if (map2.has(key)) {
+    map2.delete(key);
+  }
+  map2.set(key, value);
+  while (map2.size > maxEntries) {
+    const oldest = map2.keys().next().value;
+    if (oldest === void 0) break;
+    map2.delete(oldest);
+  }
+}
+function readClaudeLimitsFile(limitsFile) {
+  if (!isFilePath(limitsFile)) return null;
+  try {
+    const raw = stripBom2(fs8.readFileSync(limitsFile, "utf8"));
+    if (!raw.trim()) return null;
+    const obj = JSON.parse(raw);
+    if (!isPlainObject5(obj)) return null;
+    const out = {};
+    if (typeof obj.checked_at === "string" && obj.checked_at) {
+      out.checked_at = obj.checked_at;
+    }
+    let hasAny = false;
+    for (const k of ["five_hour", "seven_day"]) {
+      const w = obj[k];
+      if (!isPlainObject5(w)) continue;
+      if (w.used_pct === null || w.used_pct === void 0 || typeof w.used_pct === "boolean") continue;
+      const usedPct = Number(w.used_pct);
+      if (!Number.isFinite(usedPct)) continue;
+      const entry = { used_pct: usedPct };
+      if (typeof w.resets_at === "string" && w.resets_at) {
+        entry.resets_at = w.resets_at;
+      }
+      out[k] = entry;
+      hasAny = true;
+    }
+    return hasAny ? out : null;
+  } catch {
+    return null;
+  }
+}
+function getClaudeQuotaCostConfig(opts, env = process.env) {
+  const { mainPath, localPath, stamp } = getCostConfigFilesStamp(opts?.configDir, env);
+  if (claudeQuotaCostConfigCache.stamp === stamp && claudeQuotaCostConfigCache.value) {
+    return claudeQuotaCostConfigCache.value;
+  }
+  const weights = {
+    opus: 1,
+    sonnet: 0.5,
+    haiku: 0.025,
+    default: 1
+  };
+  let cacheWrite = 1.25;
+  let cacheWrite1h = 2;
+  let cacheRead = 0.05;
+  const cacheReadBy = { haiku: 0.1 };
+  let output2 = 5;
+  for (const p of [mainPath, localPath]) {
+    if (!isFilePath(p)) continue;
+    try {
+      const raw = stripBom2(fs8.readFileSync(p, "utf8"));
+      if (!raw.trim()) continue;
+      const obj = JSON.parse(raw);
+      if (!isPlainObject5(obj) || !isPlainObject5(obj.quota_cost)) continue;
+      const cc = obj.quota_cost.claude;
+      if (!isPlainObject5(cc)) continue;
+      for (const [rawKey, rawVal] of Object.entries(cc)) {
+        const pname = rawKey.trim().toLowerCase();
+        const pv = toPositiveFiniteDouble(rawVal);
+        if (pv === null) continue;
+        if (pname === "cache_write") cacheWrite = pv;
+        else if (pname === "cache_write_1h") cacheWrite1h = pv;
+        else if (pname === "cache_read") cacheRead = pv;
+        else if (pname === "cache_read_opus" || pname === "cache_read_sonnet" || pname === "cache_read_haiku" || pname === "cache_read_default") {
+          cacheReadBy[pname.slice("cache_read_".length)] = pv;
+        } else if (pname === "output") output2 = pv;
+        else if (pname === "opus" || pname === "sonnet" || pname === "haiku" || pname === "default") {
+          weights[pname] = pv;
+        }
+      }
+    } catch {
+    }
+  }
+  const cfg = {
+    weights,
+    cacheWrite,
+    cacheWrite1h,
+    cacheRead,
+    cacheReadBy,
+    output: output2,
+    stamp
+  };
+  claudeQuotaCostConfigCache.stamp = stamp;
+  claudeQuotaCostConfigCache.value = cfg;
+  return cfg;
+}
+function getClaudeModelCostWeight(modelName, costCfg) {
+  const wMap = costCfg.weights;
+  const m = String(modelName || "").trim().toLowerCase();
+  if (m.includes("opus")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "opus") ? wMap.opus : 1;
+  }
+  if (m.includes("sonnet")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "sonnet") ? wMap.sonnet : 0.5;
+  }
+  if (m.includes("haiku")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "haiku") ? wMap.haiku : 0.025;
+  }
+  return Object.prototype.hasOwnProperty.call(wMap, "default") ? wMap.default : 1;
+}
+function getClaudeMessageCostUnits(modelName, inTok, ccTok, crTok, outTok, costCfg, cc1hTok = 0) {
+  const w = getClaudeModelCostWeight(modelName, costCfg);
+  const c1 = Math.min(Math.max(cc1hTok, 0), ccTok);
+  const c5 = ccTok - c1;
+  const cw5 = costCfg.cacheWrite;
+  const cw1 = costCfg.cacheWrite1h !== void 0 && costCfg.cacheWrite1h !== null ? costCfg.cacheWrite1h : cw5;
+  const m = String(modelName || "").trim().toLowerCase();
+  const fam = m.includes("opus") ? "opus" : m.includes("sonnet") ? "sonnet" : m.includes("haiku") ? "haiku" : "default";
+  let crW = costCfg.cacheRead;
+  if (costCfg.cacheReadBy && Object.prototype.hasOwnProperty.call(costCfg.cacheReadBy, fam)) {
+    const famVal = costCfg.cacheReadBy[fam];
+    if (typeof famVal === "number" && Number.isFinite(famVal)) {
+      crW = famVal;
+    }
+  }
+  return w * (inTok + cw5 * c5 + cw1 * c1 + crW * crTok + costCfg.output * outTok);
+}
+function collectJsonlFilesRecursive(rootDir, out) {
+  let entries;
+  try {
+    entries = fs8.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = path8.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      collectJsonlFilesRecursive(full, out);
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) {
+      out.push(full);
+    }
+  }
+}
+function loadClaudeWindowDiskCache(cacheFile, pruneCutoffEpoch) {
+  const cacheFiles = {};
+  let dirty = false;
+  if (!cacheFile || !isFilePath(cacheFile)) {
+    return { cacheFiles, dirty };
+  }
+  const diskKey = path8.resolve(cacheFile).toLowerCase();
+  try {
+    const stC = fs8.statSync(cacheFile, { bigint: true });
+    const cSize = Number(stC.size);
+    const cMtime = stC.mtimeNs.toString();
+    const memC = claudeWindowDiskCache.get(diskKey);
+    if (memC && memC.size === cSize && memC.mtime === cMtime) {
+      return { cacheFiles: memC.files, dirty: false };
+    }
+  } catch {
+  }
+  try {
+    const raw = stripBom2(fs8.readFileSync(cacheFile, "utf8"));
+    if (!raw.trim()) return { cacheFiles, dirty };
+    const parsed = JSON.parse(raw);
+    if (isPlainObject5(parsed) && Number(parsed.version) === 3 && isPlainObject5(parsed.files)) {
+      for (const [fk, fe] of Object.entries(parsed.files)) {
+        if (!isPlainObject5(fe)) continue;
+        const msgsMap = {};
+        if (isPlainObject5(fe.msgs)) {
+          for (const [mk, mv] of Object.entries(fe.msgs)) {
+            if (!isPlainObject5(mv)) continue;
+            const tsE = Number(mv.ts);
+            if (!Number.isFinite(tsE) || tsE < pruneCutoffEpoch) continue;
+            msgsMap[mk] = {
+              ts: Math.trunc(tsE),
+              m: typeof mv.m === "string" ? mv.m : String(mv.m ?? ""),
+              i: Math.trunc(Number(mv.i) || 0),
+              cc: Math.trunc(Number(mv.cc) || 0),
+              c1: Math.trunc(Number(mv.c1) || 0),
+              cr: Math.trunc(Number(mv.cr) || 0),
+              o: Math.trunc(Number(mv.o) || 0)
+            };
+          }
+        }
+        cacheFiles[fk] = {
+          offset: Math.trunc(Number(fe.offset) || 0),
+          size: Math.trunc(Number(fe.size) || 0),
+          mtime: typeof fe.mtime === "string" ? fe.mtime : String(fe.mtime ?? "0"),
+          head: typeof fe.head === "string" ? fe.head : "",
+          hlen: Math.trunc(Number(fe.hlen) || 0),
+          msgs: msgsMap
+        };
+      }
+    } else {
+      dirty = true;
+    }
+  } catch {
+    return { cacheFiles: {}, dirty: false };
+  }
+  return { cacheFiles, dirty };
+}
+function getClaudeTranscriptMessages(projectsDir, cacheFile = "", oldestUtc, nowUtc, stats) {
+  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
+  if (!projectsDir || !isDirPath(projectsDir)) return [];
+  const oldestMs = oldestUtc ? oldestUtc.getTime() : now.getTime() - 15 * 864e5;
+  let pruneMs = now.getTime() - 62 * 864e5;
+  const oldestMinus1d = oldestMs - 864e5;
+  if (oldestMinus1d < pruneMs) pruneMs = oldestMinus1d;
+  const pruneCutoffEpoch = Math.floor(pruneMs / 1e3);
+  const loaded = loadClaudeWindowDiskCache(cacheFile, pruneCutoffEpoch);
+  const cacheFiles = loaded.cacheFiles;
+  let dirty = loaded.dirty;
+  const seenKeys = /* @__PURE__ */ new Set();
+  const jsonlFiles = [];
+  collectJsonlFilesRecursive(projectsDir, jsonlFiles);
+  for (const fullPath of jsonlFiles) {
+    let st;
+    try {
+      st = fs8.statSync(fullPath, { bigint: true });
+      if (!st.isFile()) continue;
+    } catch {
+      continue;
+    }
+    const mtimeMs = Number(st.mtimeNs / 1000000n);
+    if (mtimeMs < oldestMs) continue;
+    const key = getPathHashKey(fullPath);
+    seenKeys.add(key);
+    const fSize = Number(st.size);
+    const fMtime = st.mtimeNs.toString();
+    let entry = cacheFiles[key];
+    if (entry && entry.size === fSize && entry.mtime === fMtime) {
+      if (stats) stats.claudeSkipped += 1;
+      continue;
+    }
+    if (!entry || fSize < entry.offset) {
+      entry = { offset: 0, size: fSize, mtime: fMtime, head: "", hlen: 0, msgs: {} };
+      cacheFiles[key] = entry;
+    }
+    let fd;
+    try {
+      fd = fs8.openSync(fullPath, "r");
+      const actualLen = fs8.fstatSync(fd).size;
+      const prep = prepareIncrementalRead(fd, actualLen, entry.offset, entry.head, entry.hlen);
+      if (stats) stats.claudeHeadBytesRead += prep.headBytesRead;
+      if (!prep.canIncremental) {
+        entry.offset = 0;
+        entry.msgs = {};
+        if (stats) stats.claudeFull += 1;
+      } else {
+        if (stats) stats.claudeIncremental += 1;
+      }
+      entry.head = prep.head;
+      entry.hlen = prep.hlen;
+      const { buf, readTotal } = readTailBytes(fd, entry.offset, actualLen);
+      if (stats) stats.claudeTailBytesRead += readTotal;
+      if (readTotal > 0) {
+        let lastNl = -1;
+        for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
+          if (buf[bi] === 10) {
+            lastNl = bi;
+            break;
+          }
+        }
+        if (lastNl >= 0) {
+          let chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
+          if (entry.offset === 0) chunkText = stripBom2(chunkText);
+          const newOffset = entry.offset + lastNl + 1;
+          for (const ln of chunkText.split(/\r?\n/)) {
+            if (!ln || !ln.includes('"assistant"') || !ln.includes('"usage"')) continue;
+            let obj;
+            try {
+              obj = JSON.parse(ln);
+            } catch {
+              continue;
+            }
+            if (!isPlainObject5(obj) || obj.type !== "assistant" || obj.isApiErrorMessage === true) continue;
+            const msg = obj.message;
+            if (!isPlainObject5(msg)) continue;
+            const model = typeof msg.model === "string" ? msg.model : "";
+            if (!model || model === "<synthetic>") continue;
+            const usage = msg.usage;
+            if (!isPlainObject5(usage)) continue;
+            const tsStr = typeof obj.timestamp === "string" ? obj.timestamp : "";
+            if (!tsStr) continue;
+            const tsMs = parseAssumedUtcMs(tsStr);
+            if (tsMs === null) continue;
+            const tsEpoch = Math.floor(tsMs / 1e3);
+            if (tsEpoch < pruneCutoffEpoch) continue;
+            const inT = toLongToken(usage.input_tokens);
+            let ccT = toLongToken(usage.cache_creation_input_tokens);
+            let c1T = 0;
+            if (isPlainObject5(usage.cache_creation)) {
+              c1T = toLongToken(usage.cache_creation.ephemeral_1h_input_tokens);
+              if (ccT === 0) {
+                ccT = toLongToken(usage.cache_creation.ephemeral_5m_input_tokens) + c1T;
+              }
+            }
+            const crT = toLongToken(usage.cache_read_input_tokens);
+            const outT = toLongToken(usage.output_tokens);
+            const mid = typeof msg.id === "string" && msg.id ? msg.id : typeof obj.uuid === "string" && obj.uuid ? obj.uuid : "";
+            if (!mid) continue;
+            const prev = entry.msgs[mid];
+            if (prev) {
+              if (inT > prev.i) prev.i = inT;
+              if (ccT > prev.cc) prev.cc = ccT;
+              if (c1T > prev.c1) prev.c1 = c1T;
+              if (crT > prev.cr) prev.cr = crT;
+              if (outT > prev.o) prev.o = outT;
+              if (tsEpoch > prev.ts) prev.ts = tsEpoch;
+              if (model && !prev.m) prev.m = model;
+            } else {
+              entry.msgs[mid] = { ts: tsEpoch, m: model, i: inT, cc: ccT, c1: c1T, cr: crT, o: outT };
+            }
+          }
+          entry.offset = newOffset;
+        }
+      }
+      entry.size = actualLen;
+      entry.mtime = fMtime;
+      dirty = true;
+    } catch {
+    } finally {
+      if (fd !== void 0) {
+        try {
+          fs8.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+  }
+  for (const fk of Object.keys(cacheFiles)) {
+    const msgs = cacheFiles[fk].msgs;
+    for (const mk of Object.keys(msgs)) {
+      if (msgs[mk].ts < pruneCutoffEpoch) {
+        delete msgs[mk];
+        dirty = true;
+      }
+    }
+    if (Object.keys(msgs).length === 0 && !seenKeys.has(fk)) {
+      delete cacheFiles[fk];
+      dirty = true;
+    }
+  }
+  if (dirty && cacheFile) {
+    writeAtomicJsonFile(cacheFile, JSON.stringify({ version: 3, files: cacheFiles }));
+  }
+  if (cacheFile && isFilePath(cacheFile)) {
+    try {
+      const stAfter = fs8.statSync(cacheFile, { bigint: true });
+      const diskKey = path8.resolve(cacheFile).toLowerCase();
+      setBoundedMapEntry(
+        claudeWindowDiskCache,
+        diskKey,
+        { size: Number(stAfter.size), mtime: stAfter.mtimeNs.toString(), files: cacheFiles },
+        4
+      );
+    } catch {
+    }
+  }
+  const globalMsgs = /* @__PURE__ */ new Map();
+  for (const fe of Object.values(cacheFiles)) {
+    for (const [mk, mv] of Object.entries(fe.msgs)) {
+      const gm = globalMsgs.get(mk);
+      if (gm) {
+        if (mv.i > gm.i) gm.i = mv.i;
+        if (mv.cc > gm.cc) gm.cc = mv.cc;
+        if (mv.c1 > gm.c1) gm.c1 = mv.c1;
+        if (mv.cr > gm.cr) gm.cr = mv.cr;
+        if (mv.o > gm.o) gm.o = mv.o;
+        if (mv.ts > gm.ts) gm.ts = mv.ts;
+        if (mv.m && !gm.m) gm.m = mv.m;
+      } else {
+        globalMsgs.set(mk, { ...mv });
+      }
+    }
+  }
+  if (globalMsgs.size === 0) return [];
+  return [...globalMsgs.values()].sort((a, b) => a.ts - b.ts);
+}
+
+// server/src/domain/limits/estimate.ts
+import fs10 from "node:fs";
+import path10 from "node:path";
+
+// server/src/domain/limits/agy-window.ts
+import fs9 from "node:fs";
+import os2 from "node:os";
+import path9 from "node:path";
+var agyWindowDiskCache = /* @__PURE__ */ new Map();
+var agyQuotaCostConfigCache = {
+  stamp: "",
+  value: null
+};
+registerCacheProbe("agyWindowDiskCache", () => ({
+  count: agyWindowDiskCache.size,
+  approxBytes: estimateApproxBytes(agyWindowDiskCache, 5)
+}));
+function resetAgyWindowCaches() {
+  agyWindowDiskCache.clear();
+  agyQuotaCostConfigCache.stamp = "";
+  agyQuotaCostConfigCache.value = null;
+}
+function getAgyQuotaCostConfig(opts, env = process.env) {
+  const { mainPath, localPath, stamp } = getCostConfigFilesStamp(opts?.configDir, env);
+  if (agyQuotaCostConfigCache.stamp === stamp && agyQuotaCostConfigCache.value) {
+    return agyQuotaCostConfigCache.value;
+  }
+  const weights = {
+    helium: 0.5,
+    hydrogen: 0.5,
+    neon: 1,
+    carbon: 4 / 3,
+    argon: 4 / 3,
+    flash: 0.25,
+    "orchestrator-neon": 0.75,
+    orchestrator: 0.85,
+    default: 1
+  };
+  let cache = 0.05;
+  let output2 = 5;
+  for (const p of [mainPath, localPath]) {
+    if (!isFilePath(p)) continue;
+    try {
+      const raw = stripBom2(fs9.readFileSync(p, "utf8"));
+      if (!raw.trim()) continue;
+      const obj = JSON.parse(raw);
+      if (!isPlainObject5(obj) || !isPlainObject5(obj.quota_cost)) continue;
+      const qc = obj.quota_cost;
+      const cv = toPositiveFiniteDouble(qc.cache);
+      if (cv !== null) cache = cv;
+      const ov = toPositiveFiniteDouble(qc.output);
+      if (ov !== null) output2 = ov;
+      if (isPlainObject5(qc.weights)) {
+        for (const [wk, wvRaw] of Object.entries(qc.weights)) {
+          const wv = toPositiveFiniteDouble(wvRaw);
+          if (wv !== null) {
+            weights[wk.trim().toLowerCase()] = wv;
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  const cfg = { weights, cache, output: output2, stamp };
+  agyQuotaCostConfigCache.stamp = stamp;
+  agyQuotaCostConfigCache.value = cfg;
+  return cfg;
+}
+function getAgyModelCostWeight(modelName, costCfg) {
+  const wMap = costCfg.weights;
+  const m = String(modelName || "").trim().toLowerCase();
+  if (m.includes("orchestrator")) {
+    if (m.includes("neon")) {
+      return Object.prototype.hasOwnProperty.call(wMap, "orchestrator-neon") ? wMap["orchestrator-neon"] : 0.75;
+    }
+    return Object.prototype.hasOwnProperty.call(wMap, "orchestrator") ? wMap.orchestrator : 0.85;
+  }
+  if (m.includes("helium")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "helium") ? wMap.helium : 0.5;
+  }
+  if (m.includes("hydrogen")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "hydrogen") ? wMap.hydrogen : 0.5;
+  }
+  if (m.includes("neon")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "neon") ? wMap.neon : 1;
+  }
+  if (m.includes("carbon")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "carbon") ? wMap.carbon : 4 / 3;
+  }
+  if (m.includes("argon")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "argon") ? wMap.argon : 4 / 3;
+  }
+  if (m.includes("flash")) {
+    return Object.prototype.hasOwnProperty.call(wMap, "flash") ? wMap.flash : 0.25;
+  }
+  return Object.prototype.hasOwnProperty.call(wMap, "default") ? wMap.default : 1;
+}
+function getAgyTaskCostUnits(taskInfo, taskModels, costCfg) {
+  let modelCost = 0;
+  let sumIn = 0;
+  let sumOut = 0;
+  const cacheW = costCfg.cache;
+  const outW = costCfg.output;
+  if (taskModels) {
+    for (const tm of taskModels) {
+      if (!tm) continue;
+      const w = getAgyModelCostWeight(tm.model, costCfg);
+      modelCost += w * (tm.input + cacheW * tm.cache + outW * tm.output);
+      sumIn += tm.input;
+      sumOut += tm.output;
+    }
+  }
+  const wFb = getAgyModelCostWeight(taskInfo.model, costCfg);
+  let inRem = 0;
+  let outRem = 0;
+  if (taskInfo.hasInOut) {
+    inRem = Math.max(0, taskInfo.inputTokens - sumIn);
+    outRem = Math.max(0, taskInfo.outputTokens - sumOut);
+  } else {
+    const remTot = Math.max(0, taskInfo.totalTokens - (sumIn + sumOut));
+    if (remTot > 0) {
+      if (sumIn + sumOut > 0) {
+        const outRatio = sumOut / (sumIn + sumOut);
+        outRem = remTot * outRatio;
+        inRem = remTot * (1 - outRatio);
+      } else {
+        inRem = remTot;
+        outRem = 0;
+      }
+    }
+  }
+  return modelCost + wFb * (inRem + outW * outRem);
+}
+function toFiniteNumber(val) {
+  if (val === null || val === void 0 || typeof val === "boolean") return null;
+  if (typeof val === "string" && val.trim() === "") return null;
+  const n = typeof val === "number" ? val : Number(String(val).trim());
+  return Number.isFinite(n) ? n : null;
+}
+function readAgyQuotaCacheFile(quotaFile) {
+  if (!isFilePath(quotaFile)) return null;
+  try {
+    const raw = stripBom2(fs9.readFileSync(quotaFile, "utf8"));
+    if (!raw.trim()) return null;
+    const obj = JSON.parse(raw);
+    if (!isPlainObject5(obj) || typeof obj.checked_at !== "string" || !obj.checked_at) {
+      return null;
+    }
+    const out = { checked_at: obj.checked_at };
+    let hasAny = false;
+    if (isPlainObject5(obj.gemini_5h)) {
+      const rem5 = toFiniteNumber(obj.gemini_5h.pct);
+      if (rem5 !== null) {
+        out.five_used = roundToEven(Math.max(0, Math.min(100, 100 - rem5)), 2);
+        out.five_reset = typeof obj.gemini_5h.reset === "string" ? obj.gemini_5h.reset : "";
+        hasAny = true;
+      }
+    }
+    if (isPlainObject5(obj.gemini_weekly)) {
+      const remW = toFiniteNumber(obj.gemini_weekly.pct);
+      if (remW !== null) {
+        out.week_used = roundToEven(Math.max(0, Math.min(100, 100 - remW)), 2);
+        out.week_reset = typeof obj.gemini_weekly.reset === "string" ? obj.gemini_weekly.reset : "";
+        hasAny = true;
+      }
+    }
+    return hasAny ? out : null;
+  } catch {
+    return null;
+  }
+}
+function resolveAgyBrainDirs(runtimeDir = "", explicitDirs = null, env = process.env, explicitAgyAppDir = "") {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const addDir = (p) => {
+    if (!p || !isDirPath(p)) return;
+    const full = path9.resolve(p).replace(/[\\/]+$/, "");
+    const key = full.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(full);
+    }
+  };
+  if (explicitDirs !== null && explicitDirs !== void 0) {
+    for (const d of explicitDirs) addDir(String(d ?? ""));
+    return out;
+  }
+  const envDirs = env.AGY_LIMITS_BRAIN_DIRS;
+  if (envDirs) {
+    if (envDirs.trim().toLowerCase() === "none") return [];
+    for (const d of envDirs.split(";")) addDir(d.trim());
+    return out;
+  }
+  const userProfile = env.USERPROFILE || env.HOME || os2.homedir();
+  const defaultDeskAppDir = path9.win32.join(userProfile, ".gemini", "antigravity");
+  const defaultDeskBrain = path9.win32.join(defaultDeskAppDir, "brain");
+  const defaultCliBrain = env.AGY_HOME ? path9.win32.join(env.AGY_HOME, "brain") : path9.win32.join(userProfile, ".gemini", "antigravity-cli", "brain");
+  const envUsageBrain = env.AGY_USAGE_BRAIN_DIR;
+  if (envUsageBrain) {
+    addDir(envUsageBrain.trim());
+    if (path9.resolve(envUsageBrain.trim()).replace(/[\\/]+$/, "").toLowerCase() === path9.resolve(defaultDeskBrain).replace(/[\\/]+$/, "").toLowerCase()) {
+      addDir(defaultCliBrain);
+    }
+    return out;
+  }
+  const normDeskAppLower = path9.resolve(defaultDeskAppDir).replace(/[\\/]+$/, "").toLowerCase();
+  const tmpRootLower = path9.resolve(os2.tmpdir()).replace(/[\\/]+$/, "").toLowerCase();
+  const rtFullLower = runtimeDir ? path9.resolve(runtimeDir).replace(/[\\/]+$/, "").toLowerCase() : "";
+  const isTempRuntime = Boolean(
+    rtFullLower && (rtFullLower === tmpRootLower || rtFullLower.startsWith(`${tmpRootLower}\\`))
+  );
+  if (explicitAgyAppDir) {
+    const explicitNormLower = path9.resolve(explicitAgyAppDir).replace(/[\\/]+$/, "").toLowerCase();
+    const isDefaultDeskApp = explicitNormLower === normDeskAppLower;
+    if (isTempRuntime && isDefaultDeskApp) {
+      return [];
+    }
+    addDir(path9.join(explicitAgyAppDir, "brain"));
+    if (isDefaultDeskApp) {
+      addDir(defaultCliBrain);
+    }
+    return out;
+  }
+  if (!runtimeDir) return [];
+  if (isTempRuntime) {
+    return [];
+  }
+  addDir(defaultDeskBrain);
+  addDir(defaultCliBrain);
+  return out;
+}
+function loadAgyWindowDiskCache(cacheFile, pruneCutoffEpoch) {
+  const cacheFiles = {};
+  let dirty = false;
+  if (!cacheFile || !isFilePath(cacheFile)) {
+    return { cacheFiles, dirty };
+  }
+  const diskKey = path9.resolve(cacheFile).toLowerCase();
+  try {
+    const stC = fs9.statSync(cacheFile, { bigint: true });
+    const cSize = Number(stC.size);
+    const cMtime = stC.mtimeNs.toString();
+    const memC = agyWindowDiskCache.get(diskKey);
+    if (memC && memC.size === cSize && memC.mtime === cMtime) {
+      return { cacheFiles: memC.files, dirty: false };
+    }
+  } catch {
+  }
+  try {
+    const raw = stripBom2(fs9.readFileSync(cacheFile, "utf8"));
+    if (!raw.trim()) return { cacheFiles, dirty };
+    const parsed = JSON.parse(raw);
+    if (isPlainObject5(parsed) && Number(parsed.version) === 1 && isPlainObject5(parsed.files)) {
+      for (const [fk, fe] of Object.entries(parsed.files)) {
+        if (!isPlainObject5(fe)) continue;
+        const msgsMap = {};
+        if (isPlainObject5(fe.msgs)) {
+          for (const [mk, mv] of Object.entries(fe.msgs)) {
+            if (!isPlainObject5(mv)) continue;
+            const tsE = Number(mv.ts);
+            if (!Number.isFinite(tsE) || tsE < pruneCutoffEpoch) continue;
+            msgsMap[mk] = {
+              ts: Math.trunc(tsE),
+              m: typeof mv.m === "string" ? mv.m : String(mv.m ?? ""),
+              i: Math.trunc(Number(mv.i) || 0),
+              cr: Math.trunc(Number(mv.cr) || 0),
+              o: Math.trunc(Number(mv.o) || 0)
+            };
+          }
+        }
+        cacheFiles[fk] = {
+          offset: Math.trunc(Number(fe.offset) || 0),
+          size: Math.trunc(Number(fe.size) || 0),
+          mtime: typeof fe.mtime === "string" ? fe.mtime : String(fe.mtime ?? "0"),
+          head: typeof fe.head === "string" ? fe.head : "",
+          hlen: Math.trunc(Number(fe.hlen) || 0),
+          msgs: msgsMap
+        };
+      }
+    } else {
+      dirty = true;
+    }
+  } catch {
+    return { cacheFiles: {}, dirty: false };
+  }
+  return { cacheFiles, dirty };
+}
+function getAgyBrainMessages(brainDirs, cacheFile = "", oldestUtc, nowUtc, stats) {
+  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
+  const dirs = brainDirs.filter((d) => Boolean(d) && isDirPath(d));
+  if (dirs.length === 0) return [];
+  const oldestMs = oldestUtc ? oldestUtc.getTime() : now.getTime() - 15 * 864e5;
+  let pruneMs = now.getTime() - 62 * 864e5;
+  const oldestMinus1d = oldestMs - 864e5;
+  if (oldestMinus1d < pruneMs) pruneMs = oldestMinus1d;
+  const pruneCutoffEpoch = Math.floor(pruneMs / 1e3);
+  const loaded = loadAgyWindowDiskCache(cacheFile, pruneCutoffEpoch);
+  const cacheFiles = loaded.cacheFiles;
+  let dirty = loaded.dirty;
+  const seenKeys = /* @__PURE__ */ new Set();
+  for (const bDir of dirs) {
+    let convEntries;
+    try {
+      convEntries = fs9.readdirSync(bDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const convDir of convEntries) {
+      if (!convDir.isDirectory()) continue;
+      const tp = path9.join(bDir, convDir.name, ".system_generated", "logs", "transcript.jsonl");
+      let st;
+      try {
+        st = fs9.statSync(tp, { bigint: true });
+        if (!st.isFile()) continue;
+      } catch {
+        continue;
+      }
+      const mtimeMs = Number(st.mtimeNs / 1000000n);
+      if (mtimeMs < oldestMs) continue;
+      const fullPath = path9.resolve(tp);
+      const key = getPathHashKey(fullPath);
+      seenKeys.add(key);
+      const fSize = Number(st.size);
+      const fMtime = st.mtimeNs.toString();
+      let entry = cacheFiles[key];
+      if (entry && entry.size === fSize && entry.mtime === fMtime) {
+        if (stats) stats.agySkipped += 1;
+        continue;
+      }
+      if (!entry || fSize < entry.offset) {
+        entry = { offset: 0, size: fSize, mtime: fMtime, head: "", hlen: 0, msgs: {} };
+        cacheFiles[key] = entry;
+      }
+      let fd;
+      try {
+        fd = fs9.openSync(fullPath, "r");
+        const actualLen = fs9.fstatSync(fd).size;
+        const prep = prepareIncrementalRead(fd, actualLen, entry.offset, entry.head, entry.hlen);
+        if (stats) stats.agyHeadBytesRead += prep.headBytesRead;
+        if (!prep.canIncremental) {
+          entry.offset = 0;
+          entry.msgs = {};
+          if (stats) stats.agyFull += 1;
+        } else {
+          if (stats) stats.agyIncremental += 1;
+        }
+        entry.head = prep.head;
+        entry.hlen = prep.hlen;
+        const { buf, readTotal } = readTailBytes(fd, entry.offset, actualLen);
+        if (stats) stats.agyTailBytesRead += readTotal;
+        if (readTotal > 0) {
+          let lastNl = -1;
+          for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
+            if (buf[bi] === 10) {
+              lastNl = bi;
+              break;
+            }
+          }
+          if (lastNl >= 0) {
+            let chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
+            if (entry.offset === 0) chunkText = stripBom2(chunkText);
+            const newOffset = entry.offset + lastNl + 1;
+            let lineSeq = 0;
+            for (const ln of chunkText.split(/\r?\n/)) {
+              lineSeq += 1;
+              if (!ln || !ln.includes("PLANNER_RESPONSE")) continue;
+              let obj;
+              try {
+                obj = JSON.parse(ln);
+              } catch {
+                continue;
+              }
+              if (!isPlainObject5(obj) || obj.type !== "PLANNER_RESPONSE") continue;
+              const model = typeof obj.model === "string" ? obj.model : "";
+              if (/claude/i.test(model)) continue;
+              const inT = toLongToken(obj.input_tokens);
+              const crT = toLongToken(obj.cache_read_tokens);
+              const outT = toLongToken(obj.output_tokens);
+              if (inT + crT + outT <= 0) continue;
+              const tsStr = typeof obj.created_at === "string" && obj.created_at ? obj.created_at : typeof obj.timestamp === "string" && obj.timestamp ? obj.timestamp : "";
+              if (!tsStr) continue;
+              const tsMs = parseAssumedUtcMs(tsStr);
+              if (tsMs === null) continue;
+              const tsEpoch = Math.floor(tsMs / 1e3);
+              if (tsEpoch < pruneCutoffEpoch) continue;
+              const stepKey = obj.step_index !== null && obj.step_index !== void 0 ? String(obj.step_index) : `${tsEpoch}_${lineSeq}`;
+              entry.msgs[stepKey] = { ts: tsEpoch, m: model, i: inT, cr: crT, o: outT };
+            }
+            entry.offset = newOffset;
+          }
+        }
+        entry.size = actualLen;
+        entry.mtime = fMtime;
+        dirty = true;
+      } catch {
+      } finally {
+        if (fd !== void 0) {
+          try {
+            fs9.closeSync(fd);
+          } catch {
+          }
+        }
+      }
+    }
+  }
+  for (const fk of Object.keys(cacheFiles)) {
+    const msgs = cacheFiles[fk].msgs;
+    for (const mk of Object.keys(msgs)) {
+      if (msgs[mk].ts < pruneCutoffEpoch) {
+        delete msgs[mk];
+        dirty = true;
+      }
+    }
+    if (Object.keys(msgs).length === 0 && !seenKeys.has(fk)) {
+      delete cacheFiles[fk];
+      dirty = true;
+    }
+  }
+  if (dirty && cacheFile) {
+    writeAtomicJsonFile(cacheFile, JSON.stringify({ version: 1, files: cacheFiles }));
+  }
+  if (cacheFile && isFilePath(cacheFile)) {
+    try {
+      const stAfter = fs9.statSync(cacheFile, { bigint: true });
+      const diskKey = path9.resolve(cacheFile).toLowerCase();
+      setBoundedMapEntry(
+        agyWindowDiskCache,
+        diskKey,
+        { size: Number(stAfter.size), mtime: stAfter.mtimeNs.toString(), files: cacheFiles },
+        4
+      );
+    } catch {
+    }
+  }
+  const all = [];
+  for (const fe of Object.values(cacheFiles)) {
+    for (const mv of Object.values(fe.msgs)) {
+      all.push(mv);
+    }
+  }
+  if (all.length === 0) return [];
+  return all.sort((a, b) => a.ts - b.ts);
+}
+
+// server/src/domain/limits/estimate.ts
+var VALID_HIST_SUB_RE = /^agy-sub:[A-Za-z0-9_-]+$/;
+var usageHistoryIncrementalCache = /* @__PURE__ */ new Map();
+var sessionsRatioIncrementalCache = /* @__PURE__ */ new Map();
+registerCacheProbe("limitsEstimateCaches", () => ({
+  count: usageHistoryIncrementalCache.size + sessionsRatioIncrementalCache.size,
+  approxBytes: estimateApproxBytes(usageHistoryIncrementalCache, 5) + estimateApproxBytes(sessionsRatioIncrementalCache, 5)
+}));
+function resetLimitsEstimateCaches() {
+  usageHistoryIncrementalCache.clear();
+  sessionsRatioIncrementalCache.clear();
+  resetClaudeWindowCaches();
+  resetAgyWindowCaches();
+}
+registerIdleClearHook(resetLimitsEstimateCaches);
+function isValidHistSrc(src) {
+  return src === "claude" || src === "agy" || VALID_HIST_SUB_RE.test(src);
+}
+function parseUsageHistoryPctInt(val) {
+  if (val === null || val === void 0 || typeof val === "boolean") return null;
+  let d;
+  if (typeof val === "number") {
+    d = val;
+  } else {
+    const s = String(val).trim();
+    if (!s) return null;
+    d = Number(s);
+  }
+  if (!Number.isFinite(d) || d < 0 || d > 100) return null;
+  return roundAwayFromZero(d, 0);
+}
+function testUsageHistoryPhantomZero(five, week, atMs, fiveResetMs, weekResetMs) {
+  if (five !== 0 || week !== 0) return false;
+  const fSpan = (fiveResetMs - atMs) / 1e3;
+  const wSpan = (weekResetMs - atMs) / 1e3;
+  return Math.abs(fSpan - 18e3) <= 180 && Math.abs(wSpan - 604800) <= 180;
+}
+function removeUsageHistoryPhantomZeros(sortedItems) {
+  if (sortedItems.length < 2) return [...sortedItems];
+  const isCand = sortedItems.map(
+    (e) => e.fiveVal === 0 && // caller sets fiveVal and weekVal properly via wrapper
+    testUsageHistoryPhantomZero(e.fiveVal, e.weekVal, e.atMs, e.fiveResetMs, e.weekResetMs)
+  );
+  const kept = [];
+  for (let i = 0; i < sortedItems.length; i += 1) {
+    if (!isCand[i]) {
+      kept.push(sortedItems[i]);
+      continue;
+    }
+    const e = sortedItems[i];
+    let prevActive = false;
+    for (let p = i - 1; p >= 0; p -= 1) {
+      if (isCand[p]) continue;
+      if (sortedItems[p].fiveVal > 0 && e.atMs < sortedItems[p].fiveResetMs - 12e4) {
+        prevActive = true;
+      }
+      break;
+    }
+    let nextActive = false;
+    for (let n = i + 1; n < sortedItems.length; n += 1) {
+      if (isCand[n]) continue;
+      if (sortedItems[n].fiveVal > 0 && sortedItems[n].fiveResetMs - 5 * 36e5 < e.atMs - 12e4) {
+        nextActive = true;
+      }
+      break;
+    }
+    if (prevActive || nextActive) continue;
+    kept.push(e);
+  }
+  return kept;
+}
+function getUsageHistoryStamp(runtimeDir) {
+  if (!runtimeDir) return "";
+  const histPath = path10.join(runtimeDir, "usage-history.jsonl");
+  try {
+    const st = fs10.statSync(histPath, { bigint: true });
+    if (!st.isFile()) return "";
+    return `${st.size.toString()}|${st.mtimeNs.toString()}`;
+  } catch {
+    return "";
+  }
+}
+function filterUsageHistoryCleanItems(cleanItems, src = "", untilUtc) {
+  if (cleanItems.length === 0) return [];
+  const hasUntil = untilUtc !== void 0 && untilUtc !== null;
+  const untilMs = hasUntil ? untilUtc.getTime() : Number.POSITIVE_INFINITY;
+  if (!src && !hasUntil) return [...cleanItems];
+  const out = [];
+  for (const item of cleanItems) {
+    if (src && item.src !== src) continue;
+    if (hasUntil) {
+      const dtMs = parseAssumedUtcMs(item.at);
+      if (dtMs === null || dtMs > untilMs) continue;
+    }
+    out.push(item);
+  }
+  return out;
+}
+function buildInMemorySeedUsageHistory(runtimeDir, dbPath) {
+  const rawItems = [];
+  let nextIdx = 0;
+  if (dbPath && isFilePath(dbPath)) {
+    const db = openReadDb(dbPath);
+    try {
+      const rows = db.all(
+        "SELECT measured_at, five_used, five_reset, week_used, week_reset FROM task_quota ORDER BY measured_at ASC"
+      );
+      let lastSig = "";
+      let lastFive = -1;
+      let lastFrMs = 0;
+      for (const r of rows) {
+        const atMs = parseAssumedUtcMs(r.measured_at);
+        const frMs = parseAssumedUtcMs(r.five_reset);
+        const wrMs = parseAssumedUtcMs(r.week_reset);
+        const fiveInt = parseUsageHistoryPctInt(r.five_used);
+        const weekInt = parseUsageHistoryPctInt(r.week_used);
+        if (atMs === null || frMs === null || wrMs === null || fiveInt === null || weekInt === null) {
+          continue;
+        }
+        const frIso = formatUtcIsoSeconds(frMs);
+        const wrIso = formatUtcIsoSeconds(wrMs);
+        const sig = `${fiveInt}|${weekInt}|${frIso}|${wrIso}`;
+        if (sig === lastSig) continue;
+        if (lastFive > 0 && atMs < lastFrMs - 12e4 && testUsageHistoryPhantomZero(fiveInt, weekInt, atMs, frMs, wrMs)) {
+          continue;
+        }
+        lastSig = sig;
+        lastFive = fiveInt;
+        lastFrMs = frMs;
+        rawItems.push({
+          idx: nextIdx++,
+          atMs,
+          fiveResetMs: frMs,
+          weekResetMs: wrMs,
+          item: {
+            src: "agy",
+            at: formatUtcIsoSeconds(atMs),
+            five: fiveInt,
+            five_reset: frIso,
+            week: weekInt,
+            week_reset: wrIso
+          }
+        });
+      }
+    } finally {
+      db.close();
+    }
+  }
+  if (runtimeDir) {
+    const snap = readClaudeLimitsFile(path10.join(runtimeDir, "claude-limits.json"));
+    if (snap && snap.five_hour && snap.seven_day) {
+      const atMs = snap.checked_at ? parseAssumedUtcMs(snap.checked_at) ?? Date.now() : Date.now();
+      const frMs = parseAssumedUtcMs(snap.five_hour.resets_at ?? "");
+      const wrMs = parseAssumedUtcMs(snap.seven_day.resets_at ?? "");
+      const fiveInt = parseUsageHistoryPctInt(snap.five_hour.used_pct);
+      const weekInt = parseUsageHistoryPctInt(snap.seven_day.used_pct);
+      if (frMs !== null && wrMs !== null && fiveInt !== null && weekInt !== null) {
+        rawItems.push({
+          idx: nextIdx++,
+          atMs,
+          fiveResetMs: frMs,
+          weekResetMs: wrMs,
+          item: {
+            src: "claude",
+            at: formatUtcIsoSeconds(atMs),
+            five: fiveInt,
+            five_reset: formatUtcIsoSeconds(frMs),
+            week: weekInt,
+            week_reset: formatUtcIsoSeconds(wrMs)
+          }
+        });
+      }
+    }
+  }
+  return cleanAndSortWrappedHistory(rawItems);
+}
+function cleanAndSortWrappedHistory(rawItems) {
+  const sortedAll = [...rawItems].sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
+  const bySrc = /* @__PURE__ */ new Map();
+  for (const w of sortedAll) {
+    let list = bySrc.get(w.item.src);
+    if (!list) {
+      list = [];
+      bySrc.set(w.item.src, list);
+    }
+    list.push({ ...w, fiveVal: w.item.five, weekVal: w.item.week });
+  }
+  const cleanWrap = [];
+  for (const list of bySrc.values()) {
+    for (const cw of removeUsageHistoryPhantomZeros(list)) {
+      cleanWrap.push(cw);
+    }
+  }
+  cleanWrap.sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
+  return cleanWrap.map((w) => w.item);
+}
+function readUsageHistoryIncremental(runtimeDir, src = "", untilUtc, stats, seedFallbackDbPath = "") {
+  if (!runtimeDir) return [];
+  const histPath = path10.join(runtimeDir, "usage-history.jsonl");
+  if (!isFilePath(histPath)) {
+    if (seedFallbackDbPath || isFilePath(path10.join(runtimeDir, "claude-limits.json"))) {
+      const seeded = buildInMemorySeedUsageHistory(runtimeDir, seedFallbackDbPath);
+      return filterUsageHistoryCleanItems(seeded, src, untilUtc);
+    }
+    return [];
+  }
+  let st;
+  try {
+    st = fs10.statSync(histPath, { bigint: true });
+    if (!st.isFile()) return [];
+  } catch {
+    return [];
+  }
+  const fSize = Number(st.size);
+  const fMtime = st.mtimeNs.toString();
+  const cacheKey = path10.resolve(histPath).toLowerCase();
+  const existing = usageHistoryIncrementalCache.get(cacheKey);
+  if (existing && existing.size === fSize && existing.mtime === fMtime) {
+    if (stats) stats.historyHit += 1;
+    return filterUsageHistoryCleanItems(existing.cleanAll, src, untilUtc);
+  }
+  let fd;
+  try {
+    fd = fs10.openSync(histPath, "r");
+    const actualLen = fs10.fstatSync(fd).size;
+    const prep = existing ? prepareIncrementalRead(fd, actualLen, existing.offset, existing.head, existing.hlen) : prepareIncrementalRead(fd, actualLen, 0, "", 0);
+    if (stats) stats.historyHeadBytesRead += prep.headBytesRead;
+    let rawItems;
+    let offset;
+    let nextIdx;
+    if (prep.canIncremental && existing) {
+      if (stats) stats.historyIncremental += 1;
+      rawItems = [...existing.rawItems];
+      offset = existing.offset;
+      nextIdx = existing.nextIdx;
+    } else {
+      if (stats) stats.historyFull += 1;
+      rawItems = [];
+      offset = 0;
+      nextIdx = 0;
+    }
+    const { buf, readTotal } = readTailBytes(fd, offset, actualLen);
+    if (stats) stats.historyTailBytesRead += readTotal;
+    if (readTotal > 0) {
+      let lastNl = -1;
+      for (let bi = readTotal - 1; bi >= 0; bi -= 1) {
+        if (buf[bi] === 10) {
+          lastNl = bi;
+          break;
+        }
+      }
+      let consumeBytes = readTotal;
+      let chunkText = "";
+      if (buf[readTotal - 1] === 10) {
+        chunkText = buf.subarray(0, readTotal).toString("utf8");
+        consumeBytes = readTotal;
+      } else {
+        const tailStart = lastNl >= 0 ? lastNl + 1 : 0;
+        const tailStr = buf.subarray(tailStart, readTotal).toString("utf8").trim();
+        let tailComplete = true;
+        if (tailStr) {
+          try {
+            JSON.parse(tailStr);
+          } catch {
+            tailComplete = false;
+          }
+        }
+        if (tailComplete) {
+          chunkText = buf.subarray(0, readTotal).toString("utf8");
+          consumeBytes = readTotal;
+        } else if (lastNl >= 0) {
+          chunkText = buf.subarray(0, lastNl + 1).toString("utf8");
+          consumeBytes = lastNl + 1;
+        } else {
+          chunkText = "";
+          consumeBytes = 0;
+        }
+      }
+      if (offset === 0 && chunkText.length > 0 && chunkText.charCodeAt(0) === 65279) {
+        chunkText = chunkText.slice(1);
+      }
+      if (chunkText) {
+        for (const ln of chunkText.split(/\r?\n/)) {
+          if (!ln || !ln.trim()) continue;
+          let o;
+          try {
+            o = JSON.parse(ln);
+          } catch {
+            continue;
+          }
+          if (!isPlainObject5(o)) continue;
+          const srcVal = typeof o.src === "string" ? o.src : "";
+          if (!isValidHistSrc(srcVal)) continue;
+          const atMs = parseAssumedUtcMs(typeof o.at === "string" ? o.at : "");
+          const frMs = parseAssumedUtcMs(typeof o.five_reset === "string" ? o.five_reset : "");
+          const wrMs = parseAssumedUtcMs(typeof o.week_reset === "string" ? o.week_reset : "");
+          const fiveInt = parseUsageHistoryPctInt(o.five);
+          const weekInt = parseUsageHistoryPctInt(o.week);
+          if (atMs === null || frMs === null || wrMs === null || fiveInt === null || weekInt === null) {
+            continue;
+          }
+          rawItems.push({
+            idx: nextIdx,
+            atMs,
+            fiveResetMs: frMs,
+            weekResetMs: wrMs,
+            item: {
+              src: srcVal,
+              at: formatUtcIsoSeconds(atMs),
+              five: fiveInt,
+              five_reset: formatUtcIsoSeconds(frMs),
+              week: weekInt,
+              week_reset: formatUtcIsoSeconds(wrMs)
+            }
+          });
+          nextIdx += 1;
+        }
+        offset += consumeBytes;
+      }
+    }
+    const cleanAll = cleanAndSortWrappedHistory(rawItems);
+    setBoundedMapEntry(
+      usageHistoryIncrementalCache,
+      cacheKey,
+      {
+        size: actualLen,
+        mtime: fMtime,
+        offset,
+        nextIdx,
+        head: prep.head,
+        hlen: prep.hlen,
+        rawItems,
+        cleanAll
+      },
+      8
+    );
+    return filterUsageHistoryCleanItems(cleanAll, src, untilUtc);
+  } finally {
+    if (fd !== void 0) {
+      try {
+        fs10.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function measureChainFivePoints(chain, startIdx, endIdx) {
+  if (startIdx >= endIdx) return 0;
+  let pts = 0;
+  let runStart = startIdx;
+  let isFirstRun = true;
+  for (let k = startIdx + 1; k <= endIdx; k += 1) {
+    const sameRun = Math.abs((chain[k].fiveResetMs - chain[k - 1].fiveResetMs) / 1e3) <= 120;
+    if (!sameRun) {
+      const runEnd = k - 1;
+      if (isFirstRun) {
+        const d = chain[runEnd].five - chain[runStart].five;
+        if (d > 0) pts += d;
+        isFirstRun = false;
+      } else {
+        if (chain[runEnd].five > 0) pts += chain[runEnd].five;
+      }
+      runStart = k;
+    }
+  }
+  if (isFirstRun) {
+    const d = chain[endIdx].five - chain[runStart].five;
+    if (d > 0) pts += d;
+  } else {
+    if (chain[endIdx].five > 0) pts += chain[endIdx].five;
+  }
+  return pts;
+}
+function getSessionsRatio(samples, untilUtc, nowUtc, minWeekPoints = 3, minFivePoints = 1, windowDays = 14) {
+  const hasUpper = untilUtc !== void 0 && untilUtc !== null;
+  const endMs = hasUpper ? untilUtc.getTime() : nowUtc ? nowUtc.getTime() : Date.now();
+  const minMs = endMs - windowDays * 864e5;
+  const list = [];
+  let idx = 0;
+  let isSorted = true;
+  let prevAtMs = Number.NEGATIVE_INFINITY;
+  for (const s of samples) {
+    if (!s || typeof s !== "object") continue;
+    if ("atMs" in s && typeof s.atMs === "number" && "fiveResetMs" in s && typeof s.fiveResetMs === "number" && "weekResetMs" in s && typeof s.weekResetMs === "number" && "five" in s && typeof s.five === "number" && "week" in s && typeof s.week === "number") {
+      const atMs2 = s.atMs;
+      if (atMs2 < minMs) continue;
+      if (hasUpper && atMs2 > endMs) continue;
+      if (atMs2 < prevAtMs) isSorted = false;
+      prevAtMs = atMs2;
+      list.push(s);
+      idx += 1;
+      continue;
+    }
+    const rec = s;
+    const atMs = parseAssumedUtcMs(typeof rec.at === "string" ? rec.at : "");
+    if (atMs === null || atMs < minMs) continue;
+    if (hasUpper && atMs > endMs) continue;
+    const frMs = parseAssumedUtcMs(typeof rec.five_reset === "string" ? rec.five_reset : "");
+    const wrMs = parseAssumedUtcMs(typeof rec.week_reset === "string" ? rec.week_reset : "");
+    if (frMs === null || wrMs === null) continue;
+    const fiveInt = parseUsageHistoryPctInt(rec.five);
+    const weekInt = parseUsageHistoryPctInt(rec.week);
+    if (fiveInt === null || weekInt === null) continue;
+    if (atMs < prevAtMs) isSorted = false;
+    prevAtMs = atMs;
+    list.push({
+      idx,
+      atMs,
+      five: fiveInt,
+      fiveResetMs: frMs,
+      week: weekInt,
+      weekResetMs: wrMs
+    });
+    idx += 1;
+  }
+  if (list.length < 2) return null;
+  const sorted = isSorted ? list : [...list].sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.idx - b.idx);
+  const windows = [];
+  let curWin = null;
+  let curWinResetMs = 0;
+  for (const item of sorted) {
+    if (!curWin || Math.abs((item.weekResetMs - curWinResetMs) / 1e3) > 120) {
+      curWin = [];
+      windows.push(curWin);
+      curWinResetMs = item.weekResetMs;
+    }
+    curWin.push(item);
+  }
+  let totalWeekPoints = 0;
+  let totalFivePoints = 0;
+  let fromMs = null;
+  let toMs = null;
+  let fbWeekPoints = 0;
+  let fbFivePoints = 0;
+  let fbFromMs = null;
+  let fbToMs = null;
+  for (const win of windows) {
+    if (win.length < 2) continue;
+    const chains = [];
+    let curChain = null;
+    let chainMaxWeek = -1;
+    for (const item of win) {
+      if (item.five >= 100 || item.week >= 100) {
+        curChain = null;
+        chainMaxWeek = -1;
+        continue;
+      }
+      if (!curChain) {
+        curChain = [item];
+        chains.push(curChain);
+        chainMaxWeek = item.week;
+        continue;
+      }
+      const prev = curChain[curChain.length - 1];
+      const weekDecreased = item.week < chainMaxWeek - 1;
+      const frDiff = (item.fiveResetMs - prev.fiveResetMs) / 1e3;
+      const sameFive = Math.abs(frDiff) <= 120;
+      const nextFive = frDiff >= 17880 && frDiff <= 18120;
+      let canBridge = false;
+      if (!weekDecreased && nextFive) {
+        const resetBoundaryMs = item.fiveResetMs - 5 * 36e5;
+        const gapToResetMin = (resetBoundaryMs - prev.atMs) / 6e4;
+        canBridge = gapToResetMin <= 15 && gapToResetMin >= -2;
+      }
+      if (!weekDecreased && (sameFive || canBridge)) {
+        curChain.push(item);
+        if (item.week > chainMaxWeek) chainMaxWeek = item.week;
+      } else {
+        curChain = [item];
+        chains.push(curChain);
+        chainMaxWeek = item.week;
+      }
+    }
+    for (const ch of chains) {
+      if (ch.length >= 2) {
+        const fbW = ch[ch.length - 1].week - ch[0].week;
+        if (fbW > 0) {
+          const fbF = measureChainFivePoints(ch, 0, ch.length - 1);
+          if (fbF > 0) {
+            fbWeekPoints += fbW;
+            fbFivePoints += fbF;
+            if (fbFromMs === null || ch[0].atMs < fbFromMs) fbFromMs = ch[0].atMs;
+            if (fbToMs === null || ch[ch.length - 1].atMs > fbToMs) fbToMs = ch[ch.length - 1].atMs;
+          }
+        }
+      }
+      if (win.length < 3 || ch.length < 3) continue;
+      const cps = [];
+      let highWeek = ch[0].week;
+      for (let i = 1; i < ch.length; i += 1) {
+        if (ch[i].week > highWeek) {
+          cps.push(i);
+          highWeek = ch[i].week;
+        }
+      }
+      if (cps.length < 2) continue;
+      const firstIdx = cps[0];
+      const lastIdx = cps[cps.length - 1];
+      const wPts = ch[lastIdx].week - ch[firstIdx].week;
+      if (wPts <= 0) continue;
+      const fPts = measureChainFivePoints(ch, firstIdx, lastIdx);
+      if (fPts <= 0) continue;
+      totalWeekPoints += wPts;
+      totalFivePoints += fPts;
+      const winFromMs = ch[firstIdx].atMs;
+      const winToMs = ch[lastIdx].atMs;
+      if (fromMs === null || winFromMs < fromMs) fromMs = winFromMs;
+      if (toMs === null || winToMs > toMs) toMs = winToMs;
+    }
+  }
+  if (totalWeekPoints < minWeekPoints || totalFivePoints < minFivePoints || totalFivePoints <= 0) {
+    const fbMinW = Math.max(10, minWeekPoints);
+    const fbMinF = Math.max(20, minFivePoints);
+    if (fbWeekPoints < fbMinW || fbFivePoints < fbMinF || fbFivePoints <= 0) return null;
+    return {
+      ratio: roundAwayFromZero(fbFivePoints / fbWeekPoints, 1),
+      five_points: fbFivePoints,
+      week_points: fbWeekPoints,
+      from: formatUtcIsoSeconds(fbFromMs ?? endMs),
+      to: formatUtcIsoSeconds(fbToMs ?? endMs),
+      basis: "endpoints"
+    };
+  }
+  return {
+    ratio: roundAwayFromZero(totalFivePoints / totalWeekPoints, 1),
+    five_points: totalFivePoints,
+    week_points: totalWeekPoints,
+    from: formatUtcIsoSeconds(fromMs ?? endMs),
+    to: formatUtcIsoSeconds(toMs ?? endMs),
+    basis: "change_points"
+  };
+}
+function evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, maxIdx, cutoffMs, opts) {
+  const winDays = opts.windowDays ?? 14;
+  const winStartMs = cutoffMs - winDays * 864e5;
+  const cand5 = [];
+  const l0Samples = [];
+  for (const s of candidateSegs) {
+    if (opts.isAgy) {
+      if (s.endAtMs > cutoffMs) break;
+      if (maxIdx >= 0 && s.endQuotaIdx >= 0 && s.endQuotaIdx > maxIdx) continue;
+    } else {
+      if (maxIdx >= 0 && s.endIdx > maxIdx) break;
+      if (s.endAtMs > cutoffMs) break;
+    }
+    if (s.endAtMs < winStartMs || !s.hasFive) continue;
+    cand5.push(s);
+    if (s.delta5 >= 2) {
+      l0Samples.push(100 * s.segC / s.delta5);
+    }
+  }
+  let l0 = 2e6;
+  if (l0Samples.length >= 3) {
+    const sortedL0 = [...l0Samples].sort((a, b) => a - b);
+    const mid = Math.floor(sortedL0.length / 2);
+    l0 = sortedL0.length % 2 === 1 ? sortedL0[mid] : (sortedL0[mid - 1] + sortedL0[mid]) / 2;
+    if (l0 <= 0) l0 = 2e6;
+  } else if (l0Samples.length > 0) {
+    const plausibleL0 = l0Samples.filter((v) => v >= 5e5).sort((a, b) => a - b);
+    if (plausibleL0.length > 0) {
+      const mid = Math.floor(plausibleL0.length / 2);
+      l0 = plausibleL0.length % 2 === 1 ? plausibleL0[mid] : (plausibleL0[mid - 1] + plausibleL0[mid]) / 2;
+    }
+  }
+  const clean5 = [];
+  const rejectedEndIdx = /* @__PURE__ */ new Set();
+  let sumDelta5 = 0;
+  for (const s of cand5) {
+    const expD5 = 100 * s.segC / l0;
+    const isOutlier = s.delta5 - 1 > Math.max(2 * expD5, expD5 + 2) || s.idleMin > 30 && s.delta5 - expD5 > 1.5 || !opts.isAgy && s.delta5 === 0 && (!s.nextSameFiveWin || expD5 > 1.5);
+    if (isOutlier) {
+      if (s.endQuotaIdx >= 0) rejectedEndIdx.add(s.endQuotaIdx);
+      continue;
+    }
+    clean5.push(s);
+    sumDelta5 += s.delta5;
+  }
+  let l5c = 0;
+  let l5raw = 0;
+  let l5rawNc = 0;
+  let fiveInitial = false;
+  const fivePoints = roundAwayFromZero(sumDelta5, 0);
+  if (sumDelta5 >= 10) {
+    let sumWC = 0;
+    let sumWN = 0;
+    let sumWNNc = 0;
+    let sumWD5 = 0;
+    for (const s of clean5) {
+      const ageDays = Math.max(0, (cutoffMs - s.endAtMs) / 864e5);
+      const g = Math.pow(2, -(ageDays / 7));
+      sumWC += g * s.segC;
+      sumWN += g * s.segN;
+      sumWNNc += g * s.segNNc;
+      sumWD5 += g * s.delta5;
+    }
+    if (sumWD5 > 0 && sumWC > 0 && sumWN > 0) {
+      l5c = 100 * sumWC / sumWD5;
+      l5raw = 100 * sumWN / sumWD5;
+      l5rawNc = sumWNNc > 0 ? 100 * sumWNNc / sumWD5 : 0;
+      fiveInitial = sumDelta5 < 20;
+    }
+  }
+  const cutoffDate = new Date(cutoffMs);
+  const sessions = getSessionsRatio(histSamples, cutoffDate, void 0, 5, 20, winDays);
+  const unSess = !opts.isAgy && sessions === null ? getSessionsRatio(histSamples, cutoffDate, void 0, 1, 1, winDays) : null;
+  let lwc = 0;
+  let lwraw = 0;
+  let lwrawNc = 0;
+  if (l5c > 0 && sessions && sessions.week_points > 0) {
+    const rExact = sessions.five_points / sessions.week_points;
+    if (rExact > 0) {
+      lwc = rExact * l5c;
+      lwraw = rExact * l5raw;
+      lwrawNc = rExact * l5rawNc;
+    }
+  }
+  return {
+    l5c,
+    l5raw,
+    l5rawNc,
+    fivePoints,
+    fiveInitial,
+    lwc,
+    lwraw,
+    lwrawNc,
+    sessions,
+    unSess,
+    rejectedEndIdx
+  };
+}
+function groupTimelineByWeek(rowResults) {
+  const weekGroups = [];
+  let curWg = null;
+  let curWgResetMs = null;
+  for (const rr of rowResults) {
+    const wrMs = rr.weekResetMs;
+    if (wrMs === null) {
+      weekGroups.push([rr]);
+      curWg = null;
+      curWgResetMs = null;
+      continue;
+    }
+    if (curWg === null || curWgResetMs === null || Math.abs((wrMs - curWgResetMs) / 1e3) > 120) {
+      curWg = [];
+      weekGroups.push(curWg);
+      curWgResetMs = wrMs;
+    }
+    curWg.push(rr);
+  }
+  return weekGroups;
+}
+function parseTaskFinishUtcMs(raw) {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/.exec(s);
+  if (m) {
+    const frac = m[7] ? Number(m[7].slice(0, 3).padEnd(3, "0")) : 0;
+    const ms = new Date(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6]),
+      frac
+    ).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(s);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+function formatLocalSqlBound(epochMs) {
+  const d = new Date(epochMs);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function parseFiniteNumber(val) {
+  if (val === null || val === void 0 || typeof val === "boolean") return null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const d = Number(s);
+  return Number.isFinite(d) ? d : null;
+}
+function getAgyTaskEstimatesInternal(dbPath, runtimeDir = "", nowUtc, agyBrainDirs, opts) {
+  const winDays = opts?.windowDays;
+  const effWinDays = winDays ?? 14;
+  const emptyRes = {
+    estimates: {},
+    latest: {},
+    timeline: [],
+    weekGroups: [],
+    basis: { five_points: 0, week_points: 0, sessions_five_points: 0 },
+    stamp: ""
+  };
+  if (!dbPath || !isFilePath(dbPath)) {
+    return emptyRes;
+  }
+  const nowMsVal = nowUtc ? nowUtc.getTime() : null;
+  const env = opts?.env ?? process.env;
+  const costCfg = getAgyQuotaCostConfig({ configDir: opts?.modelsConfigDir }, env);
+  const resolvedBrainDirs = resolveAgyBrainDirs(
+    runtimeDir,
+    agyBrainDirs ?? null,
+    env,
+    opts?.agyAppDir ?? ""
+  );
+  let qRows = [];
+  let taskRows = [];
+  let modelsByTid = /* @__PURE__ */ new Map();
+  const db = openReadDb(dbPath);
+  try {
+    const sRow = db.get("SELECT COUNT(*) AS qn FROM task_quota");
+    const cnt = Number(sRow?.qn ?? 0);
+    if (cnt === 0 && resolvedBrainDirs.length === 0) {
+      return emptyRes;
+    }
+    if (cnt > 0) {
+      qRows = db.all(
+        "SELECT task_id, measured_at, five_used, five_reset, week_used, week_reset, concurrent FROM task_quota ORDER BY measured_at ASC, rowid ASC"
+      );
+    }
+    let earliestMs = null;
+    for (const r of qRows) {
+      const mMs = parseAssumedUtcMs(typeof r.measured_at === "string" ? r.measured_at : "");
+      if (mMs !== null) {
+        const d15 = mMs - Math.max(15, effWinDays + 1) * 864e5;
+        if (earliestMs === null || d15 < earliestMs) earliestMs = d15;
+      }
+      for (const [col, hours] of [
+        ["five_reset", 5],
+        ["week_reset", 168]
+      ]) {
+        const rawR = typeof r[col] === "string" ? r[col] : "";
+        if (!rawR) continue;
+        const rMs = parseAssumedUtcMs(rawR);
+        if (rMs === null) continue;
+        const wStart = rMs - hours * 36e5 - 864e5;
+        if (earliestMs === null || wStart < earliestMs) earliestMs = wStart;
+      }
+    }
+    if (earliestMs !== null) {
+      const lowerBoundLocal = formatLocalSqlBound(earliestMs);
+      taskRows = db.all(
+        "SELECT task_id, timestamp, model, input_tokens, output_tokens, total_tokens, elapsed_sec, status, usage_basis, account FROM tasks WHERE timestamp IS NOT NULL AND timestamp <> '' AND timestamp >= ?",
+        lowerBoundLocal
+      );
+    } else {
+      taskRows = db.all(
+        "SELECT task_id, timestamp, model, input_tokens, output_tokens, total_tokens, elapsed_sec, status, usage_basis, account FROM tasks WHERE timestamp IS NOT NULL AND timestamp <> ''"
+      );
+    }
+    modelsByTid = getTaskModelsMap(db);
+  } finally {
+    db.close();
+  }
+  const quotaTaskIds = /* @__PURE__ */ new Set();
+  for (const qr of qRows) {
+    const qTid = typeof qr.task_id === "string" ? qr.task_id : "";
+    if (qTid) quotaTaskIds.add(qTid);
+  }
+  const agyTasks = [];
+  const taskById = /* @__PURE__ */ new Map();
+  for (const tr of taskRows) {
+    const tid = typeof tr.task_id === "string" ? tr.task_id : "";
+    if (!tid) continue;
+    const acct = typeof tr.account === "string" && tr.account.trim() !== "" ? tr.account.trim().toLowerCase() : "primary";
+    if (acct !== "primary") continue;
+    const mdl = typeof tr.model === "string" ? tr.model : "";
+    const status = typeof tr.status === "string" ? tr.status.trim() : "";
+    if (/claude/i.test(mdl)) continue;
+    if (mdl) {
+      if (!/gemini|orchestrator/i.test(mdl)) continue;
+    } else if (status.toUpperCase() === "OK" && !quotaTaskIds.has(tid)) {
+      continue;
+    }
+    const finMs = parseTaskFinishUtcMs(typeof tr.timestamp === "string" ? tr.timestamp : "");
+    if (finMs === null) continue;
+    const elVal = parseFiniteNumber(tr.elapsed_sec);
+    const elapsedSec = elVal !== null && elVal > 0 ? elVal : 0;
+    const startMs = elapsedSec > 0 ? finMs - elapsedSec * 1e3 : finMs;
+    const inVal = parseFiniteNumber(tr.input_tokens);
+    const outVal = parseFiniteNumber(tr.output_tokens);
+    const totVal = parseFiniteNumber(tr.total_tokens);
+    const inTok = inVal !== null && inVal > 0 ? inVal : 0;
+    const outTok = outVal !== null && outVal > 0 ? outVal : 0;
+    const hasInOut = (inVal !== null || outVal !== null) && inTok + outTok > 0;
+    const totTok = totVal !== null && totVal > 0 ? totVal : hasInOut ? inTok + outTok : 0;
+    const basis = typeof tr.usage_basis === "string" ? tr.usage_basis.trim().toLowerCase() : "";
+    const tModels = modelsByTid.get(tid) ?? [];
+    let cacheSum = 0;
+    for (const tm of tModels) {
+      if (tm && Number.isFinite(tm.cache) && tm.cache > 0) cacheSum += tm.cache;
+    }
+    const rawTok = totTok + cacheSum;
+    const costUnits = totTok > 0 ? getAgyTaskCostUnits(
+      {
+        model: mdl,
+        hasInOut,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        totalTokens: totTok
+      },
+      tModels,
+      costCfg
+    ) : 0;
+    const isCleanTask = status.toUpperCase() === "OK" && totTok > 0 && costUnits > 0 && basis !== "cumulative" && basis !== "delta*";
+    const tObj = {
+      taskId: tid,
+      model: mdl,
+      status,
+      basis,
+      finMs,
+      startMs,
+      totalTokens: totTok,
+      rawTokens: rawTok,
+      costUnits,
+      isCleanTask
+    };
+    taskById.set(tid, tObj);
+    agyTasks.push(tObj);
+  }
+  const quotaList = [];
+  for (const r of qRows) {
+    const tid = typeof r.task_id === "string" ? r.task_id : "";
+    if (!tid) continue;
+    const mAtMs = parseAssumedUtcMs(typeof r.measured_at === "string" ? r.measured_at : "");
+    if (mAtMs === null) continue;
+    const fUsed = parseFiniteNumber(r.five_used);
+    const fResetMs = parseAssumedUtcMs(typeof r.five_reset === "string" ? r.five_reset : "");
+    const wUsed = parseFiniteNumber(r.week_used);
+    const wResetMs = parseAssumedUtcMs(typeof r.week_reset === "string" ? r.week_reset : "");
+    const conc = Number(r.concurrent ?? 0) !== 0 ? 1 : 0;
+    const tRec = taskById.get(tid);
+    quotaList.push({
+      idx: quotaList.length,
+      taskId: tid,
+      matIso: formatUtcIsoSeconds(mAtMs),
+      matMs: mAtMs,
+      finMs: tRec ? tRec.finMs : mAtMs,
+      fiveUsed: fUsed,
+      fiveResetMs: fResetMs,
+      weekUsed: wUsed,
+      weekResetMs: wResetMs,
+      concurrent: conc,
+      taskCost: tRec ? tRec.costUnits : 0,
+      taskTokens: tRec ? tRec.totalTokens : 0
+    });
+  }
+  const rawReadList = [];
+  for (const q of quotaList) {
+    if (q.fiveUsed === null && q.weekUsed === null) continue;
+    rawReadList.push({
+      atMs: q.matMs,
+      atIso: q.matIso,
+      fiveUsed: q.fiveUsed,
+      fiveResetMs: q.fiveResetMs,
+      weekUsed: q.weekUsed,
+      weekResetMs: q.weekResetMs,
+      priority: 1
+    });
+  }
+  if (runtimeDir) {
+    for (const h of readUsageHistoryIncremental(runtimeDir, "agy", void 0, opts?.stats, dbPath)) {
+      const hAt = parseAssumedUtcMs(h.at);
+      const hFr = parseAssumedUtcMs(h.five_reset);
+      const hWr = parseAssumedUtcMs(h.week_reset);
+      if (hAt === null || hFr === null || hWr === null) continue;
+      rawReadList.push({
+        atMs: hAt,
+        atIso: formatUtcIsoSeconds(hAt),
+        fiveUsed: h.five,
+        fiveResetMs: hFr,
+        weekUsed: h.week,
+        weekResetMs: hWr,
+        priority: 0
+      });
+    }
+  }
+  const agyQuotaFile = runtimeDir ? path10.join(runtimeDir, "agy-quota.json") : "";
+  const aqSnap = readAgyQuotaCacheFile(agyQuotaFile);
+  if (aqSnap && aqSnap.checked_at) {
+    const aqAt = parseAssumedUtcMs(aqSnap.checked_at);
+    if (aqAt !== null) {
+      const aqF = aqSnap.five_used !== void 0 ? aqSnap.five_used : null;
+      const aqFr = aqSnap.five_reset ? parseAssumedUtcMs(aqSnap.five_reset) : null;
+      const aqW = aqSnap.week_used !== void 0 ? aqSnap.week_used : null;
+      const aqWr = aqSnap.week_reset ? parseAssumedUtcMs(aqSnap.week_reset) : null;
+      if (aqF !== null || aqW !== null) {
+        rawReadList.push({
+          atMs: aqAt,
+          atIso: formatUtcIsoSeconds(aqAt),
+          fiveUsed: aqF,
+          fiveResetMs: aqFr,
+          weekUsed: aqW,
+          weekResetMs: aqWr,
+          priority: 2
+        });
+      }
+    }
+  }
+  if (quotaList.length === 0 && rawReadList.length < 2) {
+    return emptyRes;
+  }
+  rawReadList.sort((a, b) => a.atMs !== b.atMs ? a.atMs - b.atMs : a.priority - b.priority);
+  const dedupReads = [];
+  for (const rd of rawReadList) {
+    let mergedDup = false;
+    if (dedupReads.length > 0) {
+      const prevRd = dedupReads[dedupReads.length - 1];
+      if (Math.abs((rd.atMs - prevRd.atMs) / 1e3) <= 2) {
+        const fSame = rd.fiveUsed === null && prevRd.fiveUsed === null || rd.fiveUsed !== null && prevRd.fiveUsed !== null && roundAwayFromZero(rd.fiveUsed, 0) === roundAwayFromZero(prevRd.fiveUsed, 0);
+        const wSame = rd.weekUsed === null && prevRd.weekUsed === null || rd.weekUsed !== null && prevRd.weekUsed !== null && roundAwayFromZero(rd.weekUsed, 0) === roundAwayFromZero(prevRd.weekUsed, 0);
+        if (fSame && wSame) {
+          if (rd.priority > prevRd.priority) {
+            dedupReads[dedupReads.length - 1] = rd;
+          }
+          mergedDup = true;
+        }
+      }
+    }
+    if (!mergedDup) dedupReads.push(rd);
+  }
+  let allReadings = dedupReads;
+  if (allReadings.length >= 2) {
+    const wrapped = allReadings.map((rd) => {
+      if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
+        return {
+          atMs: rd.atMs,
+          fiveResetMs: 0,
+          weekResetMs: 0,
+          fiveVal: -1,
+          weekVal: -1,
+          raw: rd
+        };
+      }
+      return {
+        atMs: rd.atMs,
+        fiveResetMs: rd.fiveResetMs,
+        weekResetMs: rd.weekResetMs,
+        fiveVal: roundAwayFromZero(rd.fiveUsed, 0),
+        weekVal: roundAwayFromZero(rd.weekUsed, 0),
+        raw: rd
+      };
+    });
+    allReadings = removeUsageHistoryPhantomZeros(wrapped).map((w) => w.raw);
+  }
+  const histSamples = [];
+  let prevSig = "";
+  let mhIdx = 0;
+  for (const rd of allReadings) {
+    if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
+      continue;
+    }
+    const fInt = roundAwayFromZero(rd.fiveUsed, 0);
+    const wInt = roundAwayFromZero(rd.weekUsed, 0);
+    const sig = `${fInt}|${rd.fiveResetMs}|${wInt}|${rd.weekResetMs}`;
+    if (sig === prevSig) continue;
+    prevSig = sig;
+    histSamples.push({
+      idx: mhIdx++,
+      atMs: rd.atMs,
+      five: fInt,
+      fiveResetMs: rd.fiveResetMs,
+      week: wInt,
+      weekResetMs: rd.weekResetMs
+    });
+  }
+  const quiescent = [];
+  for (const q of quotaList) {
+    if (q.concurrent !== 0) continue;
+    const measStart = Math.min(q.finMs, q.matMs);
+    const measEnd = Math.max(q.finMs, q.matMs);
+    let overlaps = false;
+    for (const t of agyTasks) {
+      if (t.taskId === q.taskId) continue;
+      if (t.startMs - 5e3 <= measEnd && t.finMs + 5e3 >= measStart) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (!overlaps) quiescent.push(q);
+  }
+  let candidateSegs = [];
+  const segByEndIdx = /* @__PURE__ */ new Map();
+  for (let qi = 1; qi < quiescent.length; qi += 1) {
+    const a = quiescent[qi - 1];
+    const b = quiescent[qi];
+    const segTasks = [];
+    for (const t of agyTasks) {
+      if (t.taskId === a.taskId) continue;
+      if (t.taskId === b.taskId || t.finMs > a.finMs && t.finMs <= b.finMs) {
+        segTasks.push(t);
+      }
+    }
+    if (segTasks.length === 0) continue;
+    let allClean = true;
+    let segN = 0;
+    let segNNc = 0;
+    let segC = 0;
+    let minStartMs = null;
+    const aStartBoundMs = a.finMs - 5e3;
+    for (const st of segTasks) {
+      if (!st.isCleanTask || st.startMs < aStartBoundMs) {
+        allClean = false;
+        break;
+      }
+      segN += st.rawTokens;
+      segNNc += st.totalTokens;
+      segC += st.costUnits;
+      if (minStartMs === null || st.startMs < minStartMs) minStartMs = st.startMs;
+    }
+    if (!allClean || segN <= 0 || segC <= 0 || minStartMs === null) continue;
+    const idleMin = (minStartMs - a.matMs) / 6e4;
+    const isSingle = segTasks.length === 1;
+    let hasWeek = false;
+    let deltaW = 0;
+    let weekFrom = null;
+    let weekTo = null;
+    if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
+      const dw = b.weekUsed - a.weekUsed;
+      if (dw >= 0) {
+        hasWeek = true;
+        deltaW = dw;
+        weekFrom = a.weekUsed;
+        weekTo = b.weekUsed;
+      }
+    }
+    let hasFive = false;
+    let delta5 = 0;
+    let fiveFrom = null;
+    let fiveTo = null;
+    let isSyn5 = false;
+    if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
+      const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
+      if (Math.abs(frDiff) <= 120) {
+        if (a.fiveUsed < 100) {
+          const d5 = b.fiveUsed - a.fiveUsed;
+          if (d5 >= 0) {
+            hasFive = true;
+            delta5 = d5;
+            fiveFrom = a.fiveUsed;
+            fiveTo = b.fiveUsed;
+          }
+        }
+      } else if (frDiff >= 17880 && frDiff <= 18120 && b.fiveUsed >= 0) {
+        const t0Ms = b.fiveResetMs - 5 * 36e5;
+        if (minStartMs >= t0Ms) {
+          let preWindowTask = false;
+          for (const ot of agyTasks) {
+            if (ot.taskId === a.taskId) continue;
+            if (ot.finMs > a.finMs && ot.startMs <= t0Ms) {
+              preWindowTask = true;
+              break;
+            }
+          }
+          if (!preWindowTask) {
+            const nearReset = (t0Ms - a.matMs) / 6e4 <= 15 && (a.matMs - t0Ms) / 1e3 <= 120;
+            let weekAligned = false;
+            if (!nearReset && hasWeek) {
+              let r0 = 4;
+              const rPre = getSessionsRatio(histSamples, new Date(b.matMs), void 0, 3, 1, effWinDays);
+              if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
+              if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
+            }
+            if (nearReset || weekAligned) {
+              hasFive = true;
+              delta5 = b.fiveUsed;
+              fiveFrom = 0;
+              fiveTo = b.fiveUsed;
+              isSyn5 = true;
+            }
+          }
+        }
+      }
+    }
+    if (!hasFive && !hasWeek) continue;
+    const segObj = {
+      endIdx: candidateSegs.length,
+      endQuotaIdx: b.idx,
+      endTaskId: b.taskId,
+      endAtMs: b.matMs,
+      segN,
+      segNNc,
+      segC,
+      idleMin,
+      isSingleTask: isSingle,
+      hasFive,
+      delta5,
+      fiveFrom,
+      fiveTo,
+      isSyn5,
+      hasWeek,
+      deltaW,
+      weekFrom,
+      weekTo,
+      nextSameFiveWin: false
+    };
+    candidateSegs.push(segObj);
+    segByEndIdx.set(b.idx, segObj);
+  }
+  const brainMsgArr = [];
+  const brainSegs = [];
+  if (resolvedBrainDirs.length > 0 && allReadings.length >= 2) {
+    const effNowMs = nowMsVal ?? Date.now();
+    let oldestBrStartMs = allReadings[0].atMs;
+    for (const rd of allReadings) {
+      if (rd.fiveResetMs !== null) {
+        const wsBrMs = rd.fiveResetMs - 5 * 36e5;
+        if (wsBrMs < oldestBrStartMs) oldestBrStartMs = wsBrMs;
+      }
+    }
+    const minBoundBrMs = effNowMs - Math.max(16, effWinDays + 2) * 864e5;
+    if (oldestBrStartMs < minBoundBrMs) oldestBrStartMs = minBoundBrMs;
+    const agyCacheFile = opts?.cacheFile ?? (opts?.v2CacheDir ? path10.join(opts.v2CacheDir, "agy-window-cache.json") : "");
+    const rawBrMsgs = getAgyBrainMessages(
+      resolvedBrainDirs,
+      agyCacheFile,
+      new Date(oldestBrStartMs),
+      new Date(effNowMs),
+      opts?.stats
+    );
+    const brCacheW = costCfg.cache;
+    const brOutW = costCfg.output;
+    for (const gm of rawBrMsgs) {
+      const nVal = gm.i + gm.cr + gm.o;
+      if (nVal <= 0) continue;
+      const wM = getAgyModelCostWeight(gm.m, costCfg);
+      const cVal = wM * (gm.i + brCacheW * gm.cr + brOutW * gm.o);
+      if (cVal <= 0) continue;
+      brainMsgArr.push({ ts: gm.ts, n: nVal, nNc: gm.i + gm.o, c: cVal });
+    }
+  }
+  if (brainMsgArr.length > 0 && allReadings.length >= 2) {
+    const bmCount = brainMsgArr.length;
+    let bmStartHint = 0;
+    for (let ri = 1; ri < allReadings.length; ri += 1) {
+      const a = allReadings[ri - 1];
+      const b = allReadings[ri];
+      if (b.atMs <= a.atMs) continue;
+      const aEpoch = Math.floor(a.atMs / 1e3);
+      const bEpoch = Math.floor(b.atMs / 1e3);
+      while (bmStartHint < bmCount && brainMsgArr[bmStartHint].ts <= aEpoch) bmStartHint += 1;
+      let hasWeek = false;
+      let deltaW = 0;
+      if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
+        const dw = b.weekUsed - a.weekUsed;
+        if (dw >= 0) {
+          hasWeek = true;
+          deltaW = dw;
+        }
+      }
+      let hasFive = false;
+      let delta5 = 0;
+      let segWinStartEpoch = aEpoch;
+      if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
+        const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
+        if (Math.abs(frDiff) <= 120) {
+          if (a.fiveUsed < 100) {
+            const d5 = b.fiveUsed - a.fiveUsed;
+            if (d5 >= 0) {
+              hasFive = true;
+              delta5 = d5;
+            }
+          }
+        } else if (frDiff >= 17880 && b.fiveUsed >= 0) {
+          const t0Ms = b.fiveResetMs - 5 * 36e5;
+          if (t0Ms >= a.atMs - 12e4) {
+            const t0Epoch = Math.floor(t0Ms / 1e3);
+            let hasPreMsg = false;
+            for (let mi = bmStartHint; mi < bmCount; mi += 1) {
+              const mts = brainMsgArr[mi].ts;
+              if (mts > bEpoch || mts > t0Epoch) break;
+              if (mts > aEpoch && mts <= t0Epoch) {
+                hasPreMsg = true;
+                break;
+              }
+            }
+            if (!hasPreMsg) {
+              const nearReset = (t0Ms - a.atMs) / 6e4 <= 15 && (a.atMs - t0Ms) / 1e3 <= 120;
+              let weekAligned = false;
+              if (!nearReset && hasWeek) {
+                let r0 = 4;
+                const rPre = getSessionsRatio(histSamples, new Date(b.atMs), void 0, 3, 1, effWinDays);
+                if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
+                if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
+              }
+              if (nearReset || weekAligned) {
+                hasFive = true;
+                delta5 = b.fiveUsed;
+                if (t0Epoch > segWinStartEpoch) segWinStartEpoch = t0Epoch;
+              }
+            }
+          }
+        }
+      }
+      if (!hasFive && !hasWeek) continue;
+      let segN = 0;
+      let segNNc = 0;
+      let segC = 0;
+      let minMsgEpoch = 0;
+      for (let mi = bmStartHint; mi < bmCount; mi += 1) {
+        const mItem = brainMsgArr[mi];
+        if (mItem.ts > bEpoch) break;
+        if (mItem.ts <= segWinStartEpoch) continue;
+        segN += mItem.n;
+        segNNc += mItem.nNc;
+        segC += mItem.c;
+        if (minMsgEpoch === 0 || mItem.ts < minMsgEpoch) minMsgEpoch = mItem.ts;
+      }
+      if (segN <= 0 || segC <= 0 || minMsgEpoch <= 0) continue;
+      const minMsgMs = minMsgEpoch * 1e3;
+      const idleMin = (minMsgMs - a.atMs) / 6e4;
+      brainSegs.push({
+        endIdx: brainSegs.length,
+        endQuotaIdx: -1,
+        endTaskId: "",
+        endAtMs: b.atMs,
+        segN,
+        segNNc,
+        segC,
+        idleMin,
+        isSingleTask: false,
+        hasFive,
+        delta5,
+        fiveFrom: a.fiveUsed,
+        fiveTo: b.fiveUsed,
+        isSyn5: false,
+        hasWeek,
+        deltaW,
+        weekFrom: a.weekUsed,
+        weekTo: b.weekUsed,
+        nextSameFiveWin: false
+      });
+    }
+  }
+  if (brainSegs.length > 0) {
+    const earliestBrainMs = brainMsgArr[0].ts * 1e3;
+    const combined = [];
+    for (const tsg of candidateSegs) {
+      if (tsg.endAtMs < earliestBrainMs) combined.push(tsg);
+    }
+    for (const bsg of brainSegs) combined.push(bsg);
+    combined.sort((a, b) => a.endAtMs - b.endAtMs);
+    candidateSegs = combined;
+  }
+  const rowResults = [];
+  for (const q of quotaList) {
+    const k = q.idx;
+    const ev = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, k, q.matMs, {
+      isAgy: true,
+      windowDays: winDays
+    });
+    let measured = null;
+    const endSeg = segByEndIdx.get(k);
+    if (endSeg && endSeg.isSingleTask && !ev.rejectedEndIdx.has(k)) {
+      const mMap = {};
+      if (endSeg.hasFive && endSeg.fiveFrom !== null && endSeg.fiveTo !== null) {
+        mMap.five_delta = roundAwayFromZero(endSeg.delta5, 0);
+        mMap.five_from = roundAwayFromZero(endSeg.fiveFrom, 0);
+        mMap.five_to = roundAwayFromZero(endSeg.fiveTo, 0);
+      }
+      if (endSeg.hasWeek && endSeg.weekFrom !== null && endSeg.weekTo !== null) {
+        mMap.week_delta = roundAwayFromZero(endSeg.deltaW, 0);
+        mMap.week_from = roundAwayFromZero(endSeg.weekFrom, 0);
+        mMap.week_to = roundAwayFromZero(endSeg.weekTo, 0);
+      }
+      if (Object.keys(mMap).length > 0) measured = mMap;
+    }
+    rowResults.push({
+      quota: q,
+      atMs: q.matMs,
+      atIso: q.matIso,
+      weekResetMs: q.weekResetMs,
+      l5c: ev.l5c,
+      l5raw: ev.l5raw,
+      l5rawNc: ev.l5rawNc,
+      fivePoints: ev.fivePoints,
+      fiveInitial: ev.fiveInitial,
+      lwc: ev.lwc,
+      lwraw: ev.lwraw,
+      lwrawNc: ev.lwrawNc,
+      sessions: ev.sessions,
+      measured
+    });
+  }
+  if (brainSegs.length > 0 && allReadings.length > 0) {
+    const lastQMatMs = quotaList.length > 0 ? quotaList[quotaList.length - 1].matMs : Number.NEGATIVE_INFINITY;
+    const segEndSet = /* @__PURE__ */ new Set();
+    for (const bs of brainSegs) {
+      if (bs.hasFive || bs.hasWeek) segEndSet.add(bs.endAtMs);
+    }
+    const lastRdAtMs = allReadings[allReadings.length - 1].atMs;
+    for (const rd of allReadings) {
+      if (rd.atMs <= lastQMatMs) continue;
+      if (nowMsVal !== null && rd.atMs > nowMsVal) break;
+      if (!segEndSet.has(rd.atMs) && rd.atMs !== lastRdAtMs) continue;
+      const evRd = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, rd.atMs, {
+        isAgy: true,
+        windowDays: winDays
+      });
+      rowResults.push({
+        quota: null,
+        atMs: rd.atMs,
+        atIso: rd.atIso,
+        weekResetMs: rd.weekResetMs,
+        l5c: evRd.l5c,
+        l5raw: evRd.l5raw,
+        l5rawNc: evRd.l5rawNc,
+        fivePoints: evRd.fivePoints,
+        fiveInitial: evRd.fiveInitial,
+        lwc: evRd.lwc,
+        lwraw: evRd.lwraw,
+        lwrawNc: evRd.lwrawNc,
+        sessions: evRd.sessions,
+        measured: null
+      });
+    }
+  }
+  const weekGroups = groupTimelineByWeek(rowResults);
+  const estimates = {};
+  for (const wg of weekGroups) {
+    let first5 = null;
+    let firstW = null;
+    let firstS = null;
+    for (const rr of wg) {
+      if (first5 === null && rr.l5c > 0) first5 = rr;
+      if (firstW === null && rr.lwc > 0) firstW = rr;
+      if (firstS === null && rr.sessions !== null) firstS = rr;
+    }
+    for (const rr of wg) {
+      const q = rr.quota;
+      if (!q) continue;
+      const cardEnt = {
+        measured_at: q.matIso,
+        cost_units: roundToEven(q.taskCost, 2)
+      };
+      if (rr.l5c > 0) {
+        const fh = {
+          est: roundLimitEstimate(rr.l5raw, 3),
+          est_nocache: roundLimitEstimate(rr.l5rawNc, 3),
+          est_cost: roundAwayFromZero(rr.l5c, 0),
+          five_points: rr.fivePoints
+        };
+        if (q.fiveUsed !== null) fh.used_pct = roundToEven(q.fiveUsed, 1);
+        if (q.taskCost > 0) fh.share_pct = roundToEven(100 * q.taskCost / rr.l5c, 2);
+        if (rr.fiveInitial) fh.initial = true;
+        cardEnt.five_hour = fh;
+      } else if (first5 !== null) {
+        const fh = {
+          est: roundLimitEstimate(first5.l5raw, 3),
+          est_nocache: roundLimitEstimate(first5.l5rawNc, 3),
+          est_cost: roundAwayFromZero(first5.l5c, 0),
+          five_points: first5.fivePoints,
+          stale: true,
+          backfill: true,
+          estimated_at: first5.atIso
+        };
+        if (q.fiveUsed !== null) fh.used_pct = roundToEven(q.fiveUsed, 1);
+        if (q.taskCost > 0) fh.share_pct = roundToEven(100 * q.taskCost / first5.l5c, 2);
+        if (first5.fiveInitial) fh.initial = true;
+        cardEnt.five_hour = fh;
+      }
+      let effSess = null;
+      if (rr.lwc > 0) {
+        const wk = {
+          est: roundLimitEstimate(rr.lwraw, 3),
+          est_nocache: roundLimitEstimate(rr.lwrawNc, 3),
+          est_cost: roundAwayFromZero(rr.lwc, 0)
+        };
+        if (q.weekUsed !== null) wk.used_pct = roundToEven(q.weekUsed, 1);
+        if (q.taskCost > 0) wk.share_pct = roundToEven(100 * q.taskCost / rr.lwc, 2);
+        if (rr.fiveInitial) wk.initial = true;
+        cardEnt.weekly = wk;
+        effSess = rr.sessions;
+      } else if (firstW !== null) {
+        const wk = {
+          est: roundLimitEstimate(firstW.lwraw, 3),
+          est_nocache: roundLimitEstimate(firstW.lwrawNc, 3),
+          est_cost: roundAwayFromZero(firstW.lwc, 0),
+          stale: true,
+          backfill: true,
+          estimated_at: firstW.atIso
+        };
+        if (q.weekUsed !== null) wk.used_pct = roundToEven(q.weekUsed, 1);
+        if (q.taskCost > 0) wk.share_pct = roundToEven(100 * q.taskCost / firstW.lwc, 2);
+        if (firstW.fiveInitial) wk.initial = true;
+        cardEnt.weekly = wk;
+        effSess = firstW.sessions;
+      }
+      if (effSess === null) {
+        if (rr.sessions !== null) effSess = rr.sessions;
+        else if (firstS !== null) effSess = firstS.sessions;
+      }
+      if (effSess !== null) cardEnt.sessions = effSess;
+      if (rr.measured) cardEnt.measured = rr.measured;
+      estimates[q.taskId] = cardEnt;
+    }
+  }
+  const latest = {};
+  const latestBasis = { five_points: 0, week_points: 0, sessions_five_points: 0 };
+  let latestRd = null;
+  for (let ri = allReadings.length - 1; ri >= 0; ri -= 1) {
+    if (nowMsVal === null || allReadings[ri].atMs <= nowMsVal) {
+      latestRd = allReadings[ri];
+      break;
+    }
+  }
+  if (!latestRd && rowResults.length > 0 && rowResults[rowResults.length - 1].quota) {
+    const lq0 = rowResults[rowResults.length - 1].quota;
+    latestRd = {
+      atMs: lq0.matMs,
+      atIso: lq0.matIso,
+      fiveUsed: lq0.fiveUsed,
+      fiveResetMs: lq0.fiveResetMs,
+      weekUsed: lq0.weekUsed,
+      weekResetMs: lq0.weekResetMs,
+      priority: 1
+    };
+  }
+  if (latestRd) {
+    const lastRr = rowResults.length > 0 ? rowResults[rowResults.length - 1] : null;
+    const liveCutoffMs = nowMsVal !== null && nowMsVal >= latestRd.atMs ? nowMsVal : latestRd.atMs;
+    const liveView = nowMsVal !== null || lastRr === null || liveCutoffMs > lastRr.atMs ? evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, liveCutoffMs, {
+      isAgy: true,
+      windowDays: winDays
+    }) : {
+      l5c: lastRr.l5c,
+      l5raw: lastRr.l5raw,
+      l5rawNc: lastRr.l5rawNc,
+      fivePoints: lastRr.fivePoints,
+      fiveInitial: lastRr.fiveInitial,
+      lwc: lastRr.lwc,
+      lwraw: lastRr.lwraw,
+      lwrawNc: lastRr.lwrawNc,
+      sessions: lastRr.sessions,
+      unSess: null,
+      rejectedEndIdx: /* @__PURE__ */ new Set()
+    };
+    latestBasis.five_points = liveView.fivePoints;
+    if (liveView.sessions) {
+      latestBasis.week_points = liveView.sessions.week_points;
+      latestBasis.sessions_five_points = liveView.sessions.five_points;
+    } else {
+      const unSess = getSessionsRatio(histSamples, new Date(liveCutoffMs), void 0, 1, 1, effWinDays);
+      if (unSess) {
+        latestBasis.week_points = unSess.week_points;
+        latestBasis.sessions_five_points = unSess.five_points;
+      }
+    }
+    const fiveNotExpired = nowMsVal === null || latestRd.fiveResetMs !== null && latestRd.fiveResetMs > nowMsVal;
+    const weekNotExpired = nowMsVal === null || latestRd.weekResetMs !== null && latestRd.weekResetMs > nowMsVal;
+    if (liveView.l5c > 0) {
+      const lfh = {
+        est: roundLimitEstimate(liveView.l5raw, 3),
+        est_nocache: roundLimitEstimate(liveView.l5rawNc, 3),
+        est_cost: roundAwayFromZero(liveView.l5c, 0),
+        five_points: liveView.fivePoints
+      };
+      if (latestRd.fiveUsed !== null && fiveNotExpired) {
+        lfh.used_pct = roundToEven(latestRd.fiveUsed, 1);
+        if (latestRd.fiveResetMs !== null) {
+          lfh.resets_at = formatUtcIsoSeconds(latestRd.fiveResetMs);
+        }
+      }
+      if (brainMsgArr.length > 0 && fiveNotExpired && latestRd.fiveResetMs !== null) {
+        const winStartEp = Math.floor((latestRd.fiveResetMs - 5 * 36e5) / 1e3);
+        const winEndEp = Math.floor(liveCutoffMs / 1e3);
+        const readEndEp = Math.min(winEndEp, Math.floor(latestRd.atMs / 1e3));
+        let winCost = 0;
+        let winCostAtRead = 0;
+        for (const bm of brainMsgArr) {
+          if (bm.ts > winEndEp) break;
+          if (bm.ts >= winStartEp) {
+            winCost += bm.c;
+            if (bm.ts <= readEndEp) {
+              winCostAtRead += bm.c;
+            }
+          }
+        }
+        if (winCost > 0) {
+          const trPct = roundToEven(100 * winCost / liveView.l5c, 1);
+          lfh.window_tracked_pct = trPct;
+          if (latestRd.fiveUsed !== null && latestRd.fiveUsed >= 1) {
+            if (winCostAtRead > 0) {
+              const trAtReadPct = roundToEven(100 * winCostAtRead / liveView.l5c, 1);
+              lfh.window_coverage_pct = roundToEven(100 * trAtReadPct / latestRd.fiveUsed, 1);
+            } else {
+              lfh.window_coverage_pct = 0;
+            }
+          }
+        }
+      }
+      if (liveView.fiveInitial) lfh.initial = true;
+      latest.five_hour = lfh;
+    }
+    if (liveView.lwc > 0) {
+      const lwk = {
+        est: roundLimitEstimate(liveView.lwraw, 3),
+        est_nocache: roundLimitEstimate(liveView.lwrawNc, 3),
+        est_cost: roundAwayFromZero(liveView.lwc, 0)
+      };
+      if (latestRd.weekUsed !== null && weekNotExpired) {
+        lwk.used_pct = roundToEven(latestRd.weekUsed, 1);
+        if (latestRd.weekResetMs !== null) {
+          lwk.resets_at = formatUtcIsoSeconds(latestRd.weekResetMs);
+        }
+      }
+      if (liveView.fiveInitial) lwk.initial = true;
+      latest.weekly = lwk;
+    }
+    if (liveView.sessions) latest.sessions = liveView.sessions;
+    const lastNodeAtMs = lastRr ? lastRr.atMs : Number.NEGATIVE_INFINITY;
+    if (liveCutoffMs > lastNodeAtMs && weekNotExpired && (liveView.lwc > 0 || liveView.sessions !== null)) {
+      const liveNode = {
+        quota: lastRr ? lastRr.quota : null,
+        atMs: liveCutoffMs,
+        atIso: formatUtcIsoSeconds(liveCutoffMs),
+        weekResetMs: latestRd.weekResetMs,
+        l5c: liveView.l5c,
+        l5raw: liveView.l5raw,
+        l5rawNc: liveView.l5rawNc,
+        fivePoints: liveView.fivePoints,
+        fiveInitial: liveView.fiveInitial,
+        lwc: liveView.lwc,
+        lwraw: liveView.lwraw,
+        lwrawNc: liveView.lwrawNc,
+        sessions: liveView.sessions,
+        measured: null
+      };
+      rowResults.push(liveNode);
+      if (weekGroups.length > 0) {
+        const lastWg = weekGroups[weekGroups.length - 1];
+        const lastWr = lastWg.length > 0 ? lastWg[0].weekResetMs : null;
+        if (lastWr !== null && liveNode.weekResetMs !== null && Math.abs((liveNode.weekResetMs - lastWr) / 1e3) <= 120) {
+          lastWg.push(liveNode);
+        }
+      }
+    }
+  }
+  return {
+    estimates,
+    latest,
+    timeline: rowResults,
+    weekGroups,
+    basis: latestBasis,
+    stamp: ""
+  };
+}
+function getClaudeLimitsEstimatesInternal(runtimeDir, projectsDir, nowUtc, opts) {
+  const winDays = opts?.windowDays;
+  const effWinDays = winDays ?? 14;
+  const now = nowUtc ? new Date(nowUtc.getTime()) : /* @__PURE__ */ new Date();
+  const nowMs = now.getTime();
+  const emptyRes = {
+    timeline: [],
+    weekGroups: [],
+    latest: {},
+    basis: { five_points: 0, week_points: 0, sessions_five_points: 0 },
+    stamp: ""
+  };
+  if (!runtimeDir && !projectsDir) return emptyRes;
+  const env = opts?.env ?? process.env;
+  const costCfg = getClaudeQuotaCostConfig({ configDir: opts?.modelsConfigDir }, env);
+  const rawReadings = [];
+  if (runtimeDir) {
+    for (const h of readUsageHistoryIncremental(
+      runtimeDir,
+      "claude",
+      void 0,
+      opts?.stats,
+      opts?.seedDbPath ?? ""
+    )) {
+      const atMs = parseAssumedUtcMs(h.at);
+      if (atMs === null) continue;
+      rawReadings.push({
+        atMs,
+        atIso: formatUtcIsoSeconds(atMs),
+        fiveUsed: h.five,
+        fiveResetMs: parseAssumedUtcMs(h.five_reset),
+        weekUsed: h.week,
+        weekResetMs: parseAssumedUtcMs(h.week_reset)
+      });
+    }
+  }
+  const cLimitsFile = runtimeDir ? path10.join(runtimeDir, "claude-limits.json") : "";
+  const cSnap = readClaudeLimitsFile(cLimitsFile);
+  if (cSnap && cSnap.checked_at) {
+    const cMs = parseAssumedUtcMs(cSnap.checked_at);
+    if (cMs !== null) {
+      const fU = cSnap.five_hour ? cSnap.five_hour.used_pct : null;
+      const fR = cSnap.five_hour?.resets_at ? parseAssumedUtcMs(cSnap.five_hour.resets_at) : null;
+      const wU = cSnap.seven_day ? cSnap.seven_day.used_pct : null;
+      const wR = cSnap.seven_day?.resets_at ? parseAssumedUtcMs(cSnap.seven_day.resets_at) : null;
+      let dup = false;
+      for (const ex of rawReadings) {
+        if (Math.abs((ex.atMs - cMs) / 1e3) <= 2) {
+          const fMatch = fU === null || ex.fiveUsed !== null && roundAwayFromZero(fU, 0) === roundAwayFromZero(ex.fiveUsed, 0);
+          const wMatch = wU === null || ex.weekUsed !== null && roundAwayFromZero(wU, 0) === roundAwayFromZero(ex.weekUsed, 0);
+          if (fMatch && wMatch) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup && (fU !== null || wU !== null)) {
+        rawReadings.push({
+          atMs: cMs,
+          atIso: formatUtcIsoSeconds(cMs),
+          fiveUsed: fU,
+          fiveResetMs: fR,
+          weekUsed: wU,
+          weekResetMs: wR
+        });
+      }
+    }
+  }
+  if (rawReadings.length < 2) {
+    return emptyRes;
+  }
+  let readingList = [...rawReadings].sort((a, b) => a.atMs - b.atMs);
+  if (readingList.length >= 2) {
+    const wrapped = readingList.map(
+      (rd) => rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null ? {
+        atMs: rd.atMs,
+        fiveResetMs: 0,
+        weekResetMs: 0,
+        fiveVal: -1,
+        weekVal: -1,
+        raw: rd
+      } : {
+        atMs: rd.atMs,
+        fiveResetMs: rd.fiveResetMs,
+        weekResetMs: rd.weekResetMs,
+        fiveVal: roundAwayFromZero(rd.fiveUsed, 0),
+        weekVal: roundAwayFromZero(rd.weekUsed, 0),
+        raw: rd
+      }
+    );
+    readingList = removeUsageHistoryPhantomZeros(wrapped).map((w) => w.raw);
+  }
+  if (readingList.length < 2) {
+    return emptyRes;
+  }
+  const histSamples = [];
+  let prevSig = "";
+  let hIdx = 0;
+  for (const rd of readingList) {
+    if (rd.fiveUsed === null || rd.fiveResetMs === null || rd.weekUsed === null || rd.weekResetMs === null) {
+      continue;
+    }
+    const frIso = formatUtcIsoSeconds(rd.fiveResetMs);
+    const wrIso = formatUtcIsoSeconds(rd.weekResetMs);
+    const fInt = roundAwayFromZero(rd.fiveUsed, 0);
+    const wInt = roundAwayFromZero(rd.weekUsed, 0);
+    const sig = `${fInt}|${frIso}|${wInt}|${wrIso}`;
+    if (sig === prevSig) continue;
+    prevSig = sig;
+    histSamples.push({
+      idx: hIdx++,
+      atMs: rd.atMs,
+      five: fInt,
+      fiveResetMs: rd.fiveResetMs,
+      week: wInt,
+      weekResetMs: rd.weekResetMs
+    });
+  }
+  let oldestStartMs = readingList[0].atMs;
+  for (const rd of readingList) {
+    if (rd.fiveResetMs !== null) {
+      const ws = rd.fiveResetMs - 5 * 36e5;
+      if (ws < oldestStartMs) oldestStartMs = ws;
+    }
+  }
+  const cCacheFile = opts?.cacheFile ?? (opts?.v2CacheDir ? path10.join(opts.v2CacheDir, "claude-window-cache.json") : "");
+  const rawMsgs = getClaudeTranscriptMessages(
+    projectsDir,
+    cCacheFile,
+    new Date(oldestStartMs),
+    now,
+    opts?.stats
+  );
+  const msgArr = [];
+  for (const gm of rawMsgs) {
+    const nVal = gm.i + gm.cc + gm.cr + gm.o;
+    if (nVal <= 0) continue;
+    const nNcVal = gm.i + gm.cc + gm.o;
+    const cVal = getClaudeMessageCostUnits(gm.m, gm.i, gm.cc, gm.cr, gm.o, costCfg, gm.c1);
+    if (cVal <= 0) continue;
+    msgArr.push({ ts: gm.ts, n: nVal, nNc: nNcVal, c: cVal });
+  }
+  const candidateSegs = [];
+  let mStartHint = 0;
+  const mCount = msgArr.length;
+  for (let ri = 1; ri < readingList.length; ri += 1) {
+    const a = readingList[ri - 1];
+    const b = readingList[ri];
+    if (b.atMs <= a.atMs) continue;
+    const aEpoch = Math.floor(a.atMs / 1e3);
+    const bEpoch = Math.floor(b.atMs / 1e3);
+    while (mStartHint < mCount && msgArr[mStartHint].ts <= aEpoch) mStartHint += 1;
+    let hasWeek = false;
+    let deltaW = 0;
+    if (a.weekUsed !== null && a.weekResetMs !== null && b.weekUsed !== null && b.weekResetMs !== null && a.weekUsed < 100 && b.weekUsed < 100 && Math.abs((b.weekResetMs - a.weekResetMs) / 1e3) <= 120) {
+      const dw = b.weekUsed - a.weekUsed;
+      if (dw >= 0) {
+        hasWeek = true;
+        deltaW = dw;
+      }
+    }
+    let hasFive = false;
+    let delta5 = 0;
+    let segWinStartEpoch = aEpoch;
+    if (a.fiveUsed !== null && a.fiveResetMs !== null && b.fiveUsed !== null && b.fiveResetMs !== null && b.fiveUsed < 100) {
+      const frDiff = (b.fiveResetMs - a.fiveResetMs) / 1e3;
+      if (Math.abs(frDiff) <= 120) {
+        if (a.fiveUsed < 100) {
+          const d5 = b.fiveUsed - a.fiveUsed;
+          if (d5 >= 0) {
+            hasFive = true;
+            delta5 = d5;
+          }
+        }
+      } else if (frDiff >= 17880 && b.fiveUsed >= 0) {
+        const t0Ms = b.fiveResetMs - 5 * 36e5;
+        if (t0Ms >= a.atMs - 12e4) {
+          const t0Epoch = Math.floor(t0Ms / 1e3);
+          let hasPreWindowMsg = false;
+          for (let mi = mStartHint; mi < mCount; mi += 1) {
+            const mts = msgArr[mi].ts;
+            if (mts > bEpoch || mts > t0Epoch) break;
+            if (mts > aEpoch && mts <= t0Epoch) {
+              hasPreWindowMsg = true;
+              break;
+            }
+          }
+          if (!hasPreWindowMsg) {
+            const nearReset = (t0Ms - a.atMs) / 6e4 <= 15 && (a.atMs - t0Ms) / 1e3 <= 120;
+            let weekAligned = false;
+            if (!nearReset && hasWeek) {
+              let r0 = 7;
+              const rPre = getSessionsRatio(histSamples, new Date(b.atMs), void 0, 3, 1, effWinDays);
+              if (rPre && rPre.ratio > 0) r0 = rPre.ratio;
+              if (Math.abs(deltaW * r0 - b.fiveUsed) <= 1.5) weekAligned = true;
+            }
+            if (nearReset || weekAligned) {
+              hasFive = true;
+              delta5 = b.fiveUsed;
+              if (t0Epoch > segWinStartEpoch) segWinStartEpoch = t0Epoch;
+            }
+          }
+        }
+      }
+    }
+    if (!hasFive && !hasWeek) continue;
+    let segN = 0;
+    let segNNc = 0;
+    let segC = 0;
+    let minMsgEpoch = 0;
+    for (let mi = mStartHint; mi < mCount; mi += 1) {
+      const mItem = msgArr[mi];
+      if (mItem.ts > bEpoch) break;
+      if (mItem.ts <= segWinStartEpoch) continue;
+      segN += mItem.n;
+      segNNc += mItem.nNc;
+      segC += mItem.c;
+      if (minMsgEpoch === 0 || mItem.ts < minMsgEpoch) minMsgEpoch = mItem.ts;
+    }
+    if (segN <= 0 || segC <= 0 || minMsgEpoch <= 0) continue;
+    const minMsgMs = minMsgEpoch * 1e3;
+    const idleMin = (minMsgMs - a.atMs) / 6e4;
+    let nextSameFiveWin = false;
+    if (ri + 1 < readingList.length) {
+      const nxt = readingList[ri + 1];
+      if (b.fiveResetMs !== null && nxt.fiveResetMs !== null && Math.abs((nxt.fiveResetMs - b.fiveResetMs) / 1e3) <= 120) {
+        nextSameFiveWin = true;
+      }
+    }
+    candidateSegs.push({
+      endIdx: ri,
+      endQuotaIdx: -1,
+      endTaskId: "",
+      endAtMs: b.atMs,
+      segN,
+      segNNc,
+      segC,
+      idleMin,
+      isSingleTask: false,
+      hasFive,
+      delta5,
+      fiveFrom: a.fiveUsed,
+      fiveTo: b.fiveUsed,
+      isSyn5: false,
+      hasWeek,
+      deltaW,
+      weekFrom: a.weekUsed,
+      weekTo: b.weekUsed,
+      nextSameFiveWin
+    });
+  }
+  const rowResults = [];
+  for (let ri = 0; ri < readingList.length; ri += 1) {
+    const rd = readingList[ri];
+    const ev = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, ri, rd.atMs, {
+      isAgy: false,
+      windowDays: winDays
+    });
+    rowResults.push({
+      atMs: rd.atMs,
+      atIso: rd.atIso,
+      weekResetMs: rd.weekResetMs,
+      l5c: ev.l5c,
+      l5raw: ev.l5raw,
+      l5rawNc: ev.l5rawNc,
+      fivePoints: ev.fivePoints,
+      fiveInitial: ev.fiveInitial,
+      lwc: ev.lwc,
+      lwraw: ev.lwraw,
+      lwrawNc: ev.lwrawNc,
+      sessions: ev.sessions,
+      unSess: ev.unSess
+    });
+  }
+  const weekGroups = groupTimelineByWeek(rowResults);
+  let lastReading = null;
+  for (let ri = readingList.length - 1; ri >= 0; ri -= 1) {
+    if (readingList[ri].atMs <= nowMs) {
+      lastReading = readingList[ri];
+      break;
+    }
+  }
+  const latest = {};
+  const latestBasis = {
+    five_points: 0,
+    week_points: 0,
+    sessions_five_points: 0
+  };
+  if (lastReading) {
+    const liveCutoffMs = nowMs >= lastReading.atMs ? nowMs : lastReading.atMs;
+    const liveRr = evaluateCleanSegmentsAtCutoff(candidateSegs, histSamples, -1, liveCutoffMs, {
+      isAgy: false,
+      windowDays: winDays
+    });
+    latestBasis.five_points = liveRr.fivePoints;
+    if (liveRr.sessions) {
+      latestBasis.week_points = liveRr.sessions.week_points;
+      latestBasis.sessions_five_points = liveRr.sessions.five_points;
+    } else if (liveRr.unSess) {
+      latestBasis.week_points = liveRr.unSess.week_points;
+      latestBasis.sessions_five_points = liveRr.unSess.five_points;
+    }
+    if (liveRr.l5c > 0) {
+      const lfh = {
+        est: roundLimitEstimate(liveRr.l5raw, 3),
+        est_nocache: roundLimitEstimate(liveRr.l5rawNc, 3),
+        est_cost: roundAwayFromZero(liveRr.l5c, 0),
+        five_points: liveRr.fivePoints
+      };
+      if (liveRr.fiveInitial) lfh.initial = true;
+      if (lastReading.fiveUsed !== null && lastReading.fiveResetMs !== null && lastReading.fiveResetMs > nowMs) {
+        lfh.used_pct = roundToEven(lastReading.fiveUsed, 1);
+        lfh.resets_at = formatUtcIsoSeconds(lastReading.fiveResetMs);
+      }
+      if (msgArr.length > 0 && lastReading.fiveResetMs !== null && lastReading.fiveResetMs > nowMs) {
+        const winStartEp = Math.floor((lastReading.fiveResetMs - 5 * 36e5) / 1e3);
+        const winEndEp = Math.floor(liveCutoffMs / 1e3);
+        const readEndEp = Math.min(winEndEp, Math.floor(lastReading.atMs / 1e3));
+        let winCost = 0;
+        let winCostAtRead = 0;
+        for (const cm of msgArr) {
+          if (cm.ts > winEndEp) break;
+          if (cm.ts >= winStartEp) {
+            winCost += cm.c;
+            if (cm.ts <= readEndEp) {
+              winCostAtRead += cm.c;
+            }
+          }
+        }
+        if (winCost > 0) {
+          const trPct = roundToEven(100 * winCost / liveRr.l5c, 1);
+          lfh.window_tracked_pct = trPct;
+          if (lastReading.fiveUsed !== null && lastReading.fiveUsed >= 1) {
+            if (winCostAtRead > 0) {
+              const trAtReadPct = roundToEven(100 * winCostAtRead / liveRr.l5c, 1);
+              lfh.window_coverage_pct = roundToEven(100 * trAtReadPct / lastReading.fiveUsed, 1);
+            } else {
+              lfh.window_coverage_pct = 0;
+            }
+          }
+        }
+      }
+      latest.five_hour = lfh;
+    }
+    if (liveRr.lwc > 0) {
+      const lwk = {
+        est: roundLimitEstimate(liveRr.lwraw, 3),
+        est_nocache: roundLimitEstimate(liveRr.lwrawNc, 3),
+        est_cost: roundAwayFromZero(liveRr.lwc, 0)
+      };
+      if (liveRr.fiveInitial) lwk.initial = true;
+      if (lastReading.weekUsed !== null && lastReading.weekResetMs !== null && lastReading.weekResetMs > nowMs) {
+        lwk.used_pct = roundToEven(lastReading.weekUsed, 1);
+        lwk.resets_at = formatUtcIsoSeconds(lastReading.weekResetMs);
+      }
+      latest.seven_day = lwk;
+    }
+    if (liveRr.sessions) latest.sessions = liveRr.sessions;
+  }
+  return {
+    timeline: rowResults,
+    weekGroups,
+    latest,
+    basis: latestBasis,
+    stamp: ""
+  };
+}
+function getLimitsEstimateAtTime(timeline, weekGroups, refUtc) {
+  const res = { five_hour: null, weekly: null, sessions: null };
+  if (!timeline || timeline.length === 0) return res;
+  const refMs = refUtc.getTime();
+  const win14Ms = refMs - 14 * 864e5;
+  let rr = null;
+  for (const item of timeline) {
+    if (item.atMs > refMs) break;
+    if (item.atMs >= win14Ms) rr = item;
+  }
+  let matchWg = null;
+  if (weekGroups) {
+    if (rr && rr.weekResetMs !== null) {
+      for (const wg of weekGroups) {
+        if (wg.length === 0) continue;
+        const wr = wg[0].weekResetMs;
+        if (wr !== null && Math.abs((wr - rr.weekResetMs) / 1e3) <= 120) {
+          matchWg = wg;
+          break;
+        }
+      }
+    }
+    if (!matchWg) {
+      for (const wg of weekGroups) {
+        if (wg.length === 0) continue;
+        const wr = wg[0].weekResetMs;
+        if (wr !== null && refMs >= wr - 7 * 864e5 - 12e4 && refMs <= wr + 12e4) {
+          matchWg = wg;
+          break;
+        }
+      }
+    }
+  }
+  let first5 = null;
+  let firstW = null;
+  let firstS = null;
+  if (matchWg) {
+    for (const x of matchWg) {
+      if (first5 === null && x.l5c > 0) first5 = x;
+      if (firstW === null && x.lwc > 0) firstW = x;
+      if (firstS === null && x.sessions !== null) firstS = x;
+    }
+  }
+  if (rr && rr.l5c > 0) {
+    const fh = {
+      est: roundLimitEstimate(rr.l5raw, 3),
+      est_nocache: roundLimitEstimate(rr.l5rawNc, 3),
+      est_cost: roundAwayFromZero(rr.l5c, 0),
+      five_points: rr.fivePoints
+    };
+    if (rr.fiveInitial) fh.initial = true;
+    res.five_hour = fh;
+  } else if (first5) {
+    const fh = {
+      est: roundLimitEstimate(first5.l5raw, 3),
+      est_nocache: roundLimitEstimate(first5.l5rawNc, 3),
+      est_cost: roundAwayFromZero(first5.l5c, 0),
+      five_points: first5.fivePoints,
+      backfill: true,
+      estimated_at: first5.atIso
+    };
+    if (first5.fiveInitial) fh.initial = true;
+    res.five_hour = fh;
+  }
+  if (rr && rr.lwc > 0) {
+    const wk = {
+      est: roundLimitEstimate(rr.lwraw, 3),
+      est_nocache: roundLimitEstimate(rr.lwrawNc, 3),
+      est_cost: roundAwayFromZero(rr.lwc, 0)
+    };
+    if (rr.fiveInitial) wk.initial = true;
+    res.weekly = wk;
+    res.sessions = rr.sessions;
+  } else if (firstW) {
+    const wk = {
+      est: roundLimitEstimate(firstW.lwraw, 3),
+      est_nocache: roundLimitEstimate(firstW.lwrawNc, 3),
+      est_cost: roundAwayFromZero(firstW.lwc, 0),
+      backfill: true,
+      estimated_at: firstW.atIso
+    };
+    if (firstW.fiveInitial) wk.initial = true;
+    res.weekly = wk;
+    if (firstW.sessions) {
+      res.sessions = { ...firstW.sessions, backfill: true, estimated_at: firstW.atIso };
+    }
+  }
+  if (res.sessions === null) {
+    if (rr && rr.sessions) {
+      res.sessions = rr.sessions;
+    } else if (firstS && firstS.sessions) {
+      res.sessions = { ...firstS.sessions, backfill: true, estimated_at: firstS.atIso };
+    }
+  }
+  return res;
+}
+function toProviderLimits(latest, basis, isClaude) {
+  const sevenDayOrWeekly = isClaude ? latest.seven_day : latest.weekly;
+  const hasAny = Boolean(latest.five_hour) || Boolean(sevenDayOrWeekly) || Boolean(latest.sessions) || basis.five_points > 0 || basis.week_points > 0 || basis.sessions_five_points > 0;
+  if (!hasAny) return null;
+  const out = { basis };
+  if (latest.five_hour) out.five_hour = latest.five_hour;
+  if (isClaude) {
+    if (sevenDayOrWeekly) {
+      out.weekly = sevenDayOrWeekly;
+      out.seven_day = sevenDayOrWeekly;
+    }
+  } else if (sevenDayOrWeekly) {
+    out.weekly = sevenDayOrWeekly;
+  }
+  if (latest.sessions) out.sessions = latest.sessions;
+  return out;
+}
+function buildLimitsPayload(claudeRes, agyRes, updatedAtIso) {
+  const claudeProvider = claudeRes ? toProviderLimits(claudeRes.latest, claudeRes.basis, true) : null;
+  const agyProvider = agyRes ? toProviderLimits(agyRes.latest, agyRes.basis, false) : null;
+  const snapshot = {};
+  if (claudeRes && Object.keys(claudeRes.latest).length > 0) snapshot.claude = claudeRes.latest;
+  if (agyRes && Object.keys(agyRes.latest).length > 0) snapshot.gemini = agyRes.latest;
+  return {
+    limits: {
+      claude: claudeProvider,
+      agy: agyProvider,
+      gemini: agyProvider,
+      updated_at: updatedAtIso
+    },
+    snapshot
+  };
+}
+
+// server/src/compute/limits-task.ts
+function executeLimitsCompute(input2) {
+  const parsedNowMs = input2.nowIso ? parseAssumedUtcMs(input2.nowIso) : null;
+  const nowUtc = new Date(parsedNowMs ?? Date.now());
+  const updatedAtIso = formatUtcIsoSeconds(nowUtc.getTime());
+  const runtimeDir = input2.runtimeDir ?? "";
+  const dbPath = input2.dbPath ?? "";
+  const projectsDir = input2.claudeProjectsDir ?? "";
+  const v2CacheDir = input2.v2CacheDir ?? "";
+  const windowDays = input2.windowDays;
+  const activeModes = input2.client ? expandStatsClientModes(input2.client) : null;
+  const needsClaude = !activeModes || activeModes.has("claude_direct") || activeModes.has("claude_delegate") || activeModes.has("claude_chat");
+  const needsAgy = !activeModes || activeModes.has("agy_direct") || activeModes.has("claude_delegate") || activeModes.has("agy_delegate") || activeModes.has("agy_chat");
+  const skipAgy = !needsAgy;
+  const skipClaude = !needsClaude;
+  const claudeRes = skipClaude ? null : getClaudeLimitsEstimatesInternal(runtimeDir, projectsDir, nowUtc, {
+    v2CacheDir,
+    modelsConfigDir: input2.modelsConfigDir,
+    seedDbPath: dbPath,
+    ...windowDays !== void 0 ? { windowDays } : {}
+  });
+  const agyRes = skipAgy ? null : getAgyTaskEstimatesInternal(
+    dbPath,
+    runtimeDir,
+    nowUtc,
+    input2.agyBrainDirs ?? null,
+    {
+      v2CacheDir,
+      agyAppDir: input2.agyAppDir,
+      modelsConfigDir: input2.modelsConfigDir,
+      ...windowDays !== void 0 ? { windowDays } : {}
+    }
+  );
+  return buildLimitsPayload(claudeRes, agyRes, updatedAtIso);
+}
+
+// server/src/domain/usage-stats/summary.ts
+import fs11 from "node:fs";
+import path11 from "node:path";
+var ATOMIC_MODE_SET = new Set(STATS_ATOMIC_MODES);
 var SQLITE_IN_CHUNK_SIZE3 = 500;
 var RUNNING_TASK_ID_RE = /^[A-Za-z0-9_-]+$/;
 var LOCAL_NAIVE_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?$/;
 function normalizeStatsDays(raw) {
   const n = typeof raw === "number" ? raw : Number(String(raw ?? "").trim());
-  if (n === 7 || n === 30 || n === 90) return n;
+  if (n === 1 || n === 7 || n === 30 || n === 90) return n;
   return 7;
 }
 function normalizeStatsClient(raw) {
   const s = String(raw ?? "").trim().toLowerCase();
-  return ALLOWED_CLIENTS.has(s) ? s : "";
+  if (!s) return "";
+  if (s === "none" || s === "claude" || s === "agy") return s;
+  const seen = /* @__PURE__ */ new Set();
+  for (const part of s.split(",")) {
+    const p = part.trim();
+    if (ATOMIC_MODE_SET.has(p)) seen.add(p);
+  }
+  const ordered = STATS_ATOMIC_MODES.filter((m) => seen.has(m));
+  if (ordered.length === 0 || ordered.length === STATS_ATOMIC_MODES.length) return "";
+  return ordered.join(",");
 }
 function asString2(value) {
   if (value === null || value === void 0) return "";
@@ -27807,7 +27938,7 @@ function parseRunningModel(runDir, taskId) {
     const raw = stripBom2(fs11.readFileSync(claimPath, "utf8")).trim();
     if (!raw) return "";
     const parsed = JSON.parse(raw);
-    if (isPlainObject4(parsed) && typeof parsed.model === "string") {
+    if (isPlainObject5(parsed) && typeof parsed.model === "string") {
       return parsed.model.trim();
     }
   } catch {
@@ -27815,7 +27946,7 @@ function parseRunningModel(runDir, taskId) {
   return "";
 }
 function parseClaudeUsageSide(raw) {
-  if (!isPlainObject4(raw)) return null;
+  if (!isPlainObject5(raw)) return null;
   return {
     in: asInt(raw.in, 0),
     cache_write: asInt(raw.cache_write, 0),
@@ -27836,7 +27967,7 @@ function parseModelTokensColumn(raw) {
     const items = Array.isArray(parsed) ? parsed : [parsed];
     const out = [];
     for (const item of items) {
-      if (!isPlainObject4(item)) continue;
+      if (!isPlainObject5(item)) continue;
       const model = asString2(item.model);
       if (!model) continue;
       out.push({
@@ -27948,7 +28079,8 @@ function computeUsageStats(opts) {
   const normClient = normalizeStatsClient(opts.client);
   const evalNowMs = opts.nowMs ?? Date.now();
   const evalNow = new Date(evalNowMs);
-  const sinceMs = evalNowMs - days * 864e5;
+  const effectiveDays = days === 90 ? 91 : days;
+  const sinceMs = evalNowMs - effectiveDays * 864e5;
   const env = opts.env ?? process.env;
   const dbPath = opts.dbPath ?? "";
   const runtimeDir = opts.runtimeDir ?? "";
@@ -27989,11 +28121,13 @@ function computeUsageStats(opts) {
       }
       const allIds = Array.from(allIdsSet);
       if (allIds.length > 0 && tableExists(db, "tasks")) {
+        const hasQuestionCol = db.all("PRAGMA table_info(tasks)").some((c) => c.name === "question");
+        const questionCol = hasQuestionCol ? "question" : "'' AS question";
         for (let i = 0; i < allIds.length; i += SQLITE_IN_CHUNK_SIZE3) {
           const chunk = allIds.slice(i, i + SQLITE_IN_CHUNK_SIZE3);
           const marks = chunk.map(() => "?").join(",");
           const tRows = db.all(
-            `SELECT task_id, model, status, elapsed_sec, tried_models, input_tokens, output_tokens, total_tokens, timestamp, account, fallback_from FROM tasks WHERE task_id IN (${marks})`,
+            `SELECT task_id, model, status, elapsed_sec, tried_models, ${questionCol}, input_tokens, output_tokens, total_tokens, timestamp, account, fallback_from FROM tasks WHERE task_id IN (${marks})`,
             ...chunk
           );
           for (const t of tRows) {
@@ -28005,6 +28139,7 @@ function computeUsageStats(opts) {
               status: asString2(t.status),
               elapsed_sec: asString2(t.elapsed_sec),
               tried_models: asString2(t.tried_models),
+              question: asString2(t.question),
               input_tokens: t.input_tokens,
               output_tokens: t.output_tokens,
               total_tokens: t.total_tokens,
@@ -28039,7 +28174,7 @@ function computeUsageStats(opts) {
             if (!tid || !rawJson) continue;
             try {
               const parsed = JSON.parse(rawJson);
-              if (isPlainObject4(parsed)) {
+              if (isPlainObject5(parsed)) {
                 claudeUsageMap.set(tid, {
                   main: parseClaudeUsageSide(parsed.main),
                   sub: parseClaudeUsageSide(parsed.sub)
@@ -28112,11 +28247,9 @@ function computeUsageStats(opts) {
     const rawMode = asString2(r.mode).trim().toLowerCase();
     const rowMode = rawMode === "delegate" ? "delegate" : rawMode === "chat" ? "chat" : "direct";
     if (normClient) {
-      if (normClient === "claude" && isAgyCaller) continue;
-      if (normClient === "agy" && !isAgyCaller) continue;
-      if (normClient === "claude_direct" && (isAgyCaller || rowMode !== "direct")) continue;
-      if (normClient === "agy_direct" && (!isAgyCaller || rowMode !== "direct")) continue;
-      if (normClient === "agy_delegate" && rowMode !== "delegate") continue;
+      const allowedModes = expandStatsClientModes(normClient);
+      const rowAtomic = isAgyCaller ? rowMode === "delegate" ? "agy_delegate" : rowMode === "chat" ? "agy_chat" : "agy_direct" : rowMode === "delegate" ? "claude_delegate" : rowMode === "chat" ? "claude_chat" : "claude_direct";
+      if (!allowedModes.has(rowAtomic)) continue;
     }
     const endNorm = normalizeStatsIsoTimestamp(r.end_ts);
     const endTsOut = endNorm.iso || "";
@@ -28159,7 +28292,7 @@ function computeUsageStats(opts) {
     if (rowMode === "delegate") {
       let left = isAgyCaller ? srcLabel || "Antigravity" : claudeLabel || "?";
       if (agentLabel) {
-        left = `${left} \u203A \uC11C\uBE0C ${agentLabel}`;
+        left = `${left} \u203A ${agentLabel}`;
       }
       let comboRight;
       if (agyShort) {
@@ -28167,9 +28300,39 @@ function computeUsageStats(opts) {
       } else {
         const nTasks = rowTaskIds.length;
         if (nTasks >= 1 && taskOk === 0 && taskFail + taskCancel === nTasks) {
-          if (taskFail === 0) comboRight = "(\uCDE8\uC18C)";
-          else if (taskCancel === 0) comboRight = "(\uC2E4\uD328)";
-          else comboRight = "(\uC2E4\uD328 \xB7 \uCDE8\uC18C)";
+          const statusTag = taskFail === 0 ? "(\uCDE8\uC18C)" : taskCancel === 0 ? "(\uC2E4\uD328)" : "(\uC2E4\uD328 \xB7 \uCDE8\uC18C)";
+          const failModels = [];
+          const seenFailModels = /* @__PURE__ */ new Set();
+          for (const tid of rowTaskIds) {
+            const ti = taskInfo.get(tid);
+            if (!ti) continue;
+            let m = ti.model.trim();
+            let isQuestionModel = false;
+            if (!m && ti.tried_models) {
+              const chain = ti.tried_models.split("->").map((s) => s.trim()).filter(Boolean);
+              if (chain.length > 0) {
+                m = chain[chain.length - 1];
+              }
+            }
+            if (!m && ti.question) {
+              for (const line of ti.question.split(/\r?\n/)) {
+                const match = line.match(/^\s*@model:\s*(\S+)/);
+                if (match) {
+                  m = match[1];
+                  isQuestionModel = true;
+                  break;
+                }
+              }
+            }
+            if (m && !seenFailModels.has(m)) {
+              seenFailModels.add(m);
+              failModels.push({ value: m, isQuestionModel });
+            }
+          }
+          const failShort = failModels.map(
+            ({ value, isQuestionModel }) => !isQuestionModel || /^gemini-/i.test(value) ? convertToAgyUsageAgyShort(value) : value
+          ).filter(Boolean).join(", ");
+          comboRight = failShort ? `${failShort} ${statusTag}` : statusTag;
         } else {
           comboRight = "?";
         }
@@ -28789,7 +28952,10 @@ function computeUsageStats(opts) {
   };
   const comboGroups = /* @__PURE__ */ new Map();
   for (const it of items) {
-    const gKey = `${it.row.combo}\0${it.row.mode}\0${it.row.src_client ? "1" : "0"}`;
+    const realKey = Array.from(
+      new Set(it.row.real_models.map((rm) => rm.model).filter(Boolean))
+    ).sort(compareStringsOrdinal2).join(",");
+    const gKey = `${it.row.combo}\0${it.row.mode}\0${it.row.src_client ? "1" : "0"}\0${realKey}`;
     let grp = comboGroups.get(gKey);
     if (!grp) {
       grp = [];
@@ -28854,26 +29020,124 @@ function computeUsageStats(opts) {
   }
   const localNow = new Date(evalNowMs);
   const daily = [];
-  for (let i = days - 1; i >= 0; i -= 1) {
-    const d = new Date(
-      localNow.getFullYear(),
-      localNow.getMonth(),
-      localNow.getDate() - i,
-      0,
-      0,
-      0,
-      0
-    );
-    const key = formatLocalDateYyyyMmDd(d.getTime());
-    const bucket = perDay.get(key) ?? makeEmptyDay();
-    daily.push({
-      date: key,
-      direct: bucket.direct,
-      delegate: bucket.delegate,
-      chat: bucket.chat,
-      claude: { ...bucket.claude },
-      agy: { ...bucket.agy }
-    });
+  if (days === 1) {
+    const formatLocalHourKey = (ms) => {
+      const d = new Date(ms);
+      const hh = String(d.getHours()).padStart(2, "0");
+      return `${formatLocalDateYyyyMmDd(ms)} ${hh}:00`;
+    };
+    const perHour = /* @__PURE__ */ new Map();
+    for (const it of items) {
+      const tsMs = Date.parse(it.row.q_ts);
+      const key = formatLocalHourKey(Number.isFinite(tsMs) ? tsMs : evalNowMs);
+      let bucket = perHour.get(key);
+      if (!bucket) {
+        bucket = makeEmptyDay();
+        perHour.set(key, bucket);
+      }
+      bucket[it.row.mode] += 1;
+      const clientKey = it.row.src_client ? "agy" : "claude";
+      bucket[clientKey][it.row.mode] += 1;
+    }
+    for (let i = 23; i >= 0; i -= 1) {
+      const d = new Date(
+        localNow.getFullYear(),
+        localNow.getMonth(),
+        localNow.getDate(),
+        localNow.getHours() - i,
+        0,
+        0,
+        0
+      );
+      const key = formatLocalHourKey(d.getTime());
+      const bucket = perHour.get(key) ?? makeEmptyDay();
+      daily.push({
+        date: key,
+        direct: bucket.direct,
+        delegate: bucket.delegate,
+        chat: bucket.chat,
+        claude: { ...bucket.claude },
+        agy: { ...bucket.agy }
+      });
+    }
+  } else if (days === 90) {
+    for (let w = 12; w >= 0; w -= 1) {
+      const endOffset = w * 7;
+      const startOffset = endOffset + 6;
+      const startDate = new Date(
+        localNow.getFullYear(),
+        localNow.getMonth(),
+        localNow.getDate() - startOffset,
+        0,
+        0,
+        0,
+        0
+      );
+      const endDate = new Date(
+        localNow.getFullYear(),
+        localNow.getMonth(),
+        localNow.getDate() - endOffset,
+        0,
+        0,
+        0,
+        0
+      );
+      const startKey = formatLocalDateYyyyMmDd(startDate.getTime());
+      const endKey = formatLocalDateYyyyMmDd(endDate.getTime());
+      const bucket = makeEmptyDay();
+      for (let dOff = startOffset; dOff >= endOffset; dOff -= 1) {
+        const dayDate = new Date(
+          localNow.getFullYear(),
+          localNow.getMonth(),
+          localNow.getDate() - dOff,
+          0,
+          0,
+          0,
+          0
+        );
+        const dayAcc = perDay.get(formatLocalDateYyyyMmDd(dayDate.getTime()));
+        if (!dayAcc) continue;
+        bucket.direct += dayAcc.direct;
+        bucket.delegate += dayAcc.delegate;
+        bucket.chat += dayAcc.chat;
+        bucket.claude.direct += dayAcc.claude.direct;
+        bucket.claude.delegate += dayAcc.claude.delegate;
+        bucket.claude.chat += dayAcc.claude.chat;
+        bucket.agy.direct += dayAcc.agy.direct;
+        bucket.agy.delegate += dayAcc.agy.delegate;
+        bucket.agy.chat += dayAcc.agy.chat;
+      }
+      daily.push({
+        date: `${startKey}~${endKey.slice(5)}`,
+        direct: bucket.direct,
+        delegate: bucket.delegate,
+        chat: bucket.chat,
+        claude: { ...bucket.claude },
+        agy: { ...bucket.agy }
+      });
+    }
+  } else {
+    for (let i = days - 1; i >= 0; i -= 1) {
+      const d = new Date(
+        localNow.getFullYear(),
+        localNow.getMonth(),
+        localNow.getDate() - i,
+        0,
+        0,
+        0,
+        0
+      );
+      const key = formatLocalDateYyyyMmDd(d.getTime());
+      const bucket = perDay.get(key) ?? makeEmptyDay();
+      daily.push({
+        date: key,
+        direct: bucket.direct,
+        delegate: bucket.delegate,
+        chat: bucket.chat,
+        claude: { ...bucket.claude },
+        agy: { ...bucket.agy }
+      });
+    }
   }
   const clProvider = claudeInternal ? toProviderStatsLimits(claudeInternal.latest, claudeInternal.basis, true) : null;
   const agProvider = agyInternal ? toProviderStatsLimits(agyInternal.latest, agyInternal.basis, false) : null;

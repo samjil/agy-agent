@@ -20,9 +20,9 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFIL
 - **위임 대상 (기본값)**: 파일 생성·수정, 기능 구현, 리팩터링, 버그 수정, 단위 테스트 작성/수정, UI 작업, 여러 파일 일괄 편집·요약, **2개 이상 파일 읽기·분석·조사·요약·표 정리(읽기 전용 포함)** 등 명세를 적을 수 있는 작업.
 - **직접 처리 (예외)**: 1~2줄 단순 수정, 단일 파일 짧은 확인(1회 읽기), 순수 개념 대화/질답, 웹 검색, 브라우저 조작, 보안·인증·결제·마이그레이션 최종 판단, 위임 실패·취소 시, 또는 이미 위임받은 세션.
 - **모델 선택**: 세션 시작 시 기억한 `Sub1`/`Sub2` 가용 모델 중에서 작업 난이도에 맞게 고릅니다.
-  - 조회·요약·단순 변환: `gemini-4-hydrogen-low`
-  - 일반 구현·테스트·UI 수정: `gemini-4-hydrogen-medium`
-  - 다중 파일·복잡한 로직: `gemini-4-hydrogen-high` (기억한 목록에 Neon이 있으면 `gemini-4-neon-medium` / `high` 선택 가능)
+  - 조회·요약·단순 변환: `gemini-helium-low`
+  - 일반 구현·테스트·UI 수정: `gemini-helium-medium`
+  - 다중 파일·복잡한 로직: `gemini-helium-high` (기억한 목록에 Neon이 있으면 `gemini-4-neon-medium` / `high` 선택 가능)
 
 ## 3. 위임 실행 방법
 `submit-task.ps1`로 제출할 때 반드시 **`@account: sub-auto`**와 기억한 가용 **`@model:`**을 명시합니다(주 계정 한도로 폴백하지 않고 `Sub1`/`Sub2` 중 해당 모델 지원 + 여유 한도 우선으로 자동 분산됩니다).

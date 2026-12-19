@@ -619,6 +619,7 @@ if (-not $Full) {
     }
     Write-Host "  Skills : ~/.claude/skills/ (samjil-delegate-agy, samjil-git-commit)" -ForegroundColor Gray
     Write-Host "  Tools  : ~/.samjil/   Remove skills and tools: Uninstall.cmd" -ForegroundColor Gray
+    Write-Host "  Viewer : http://127.0.0.1:44080  (~/.samjil/viewer/serve-viewer.bat)" -ForegroundColor Gray
     if ($AlwaysOn) { Write-Host "  Mode   : always on (Claude delegates by default in every session). Switch to on-request: Install.cmd -AlwaysOff" -ForegroundColor Gray }
     else { Write-Host "  Mode   : on request (-AlwaysOff). Delegation happens when you ask. Switch back: Install.cmd" -ForegroundColor Gray }
     Write-Host "==========================================================" -ForegroundColor Cyan
@@ -632,7 +633,7 @@ Write-Host "  [스킬 (순수 SKILL.md)]" -ForegroundColor White
 Write-Host "    - Claude Code        : ~/.claude/skills/ -> ~/.agents/skills/ (단일 정션)" -ForegroundColor Gray
 Write-Host "    - Antigravity Skills : ~/.gemini/config/skills/ -> ~/.agents/skills/ (단일 정션, skills.json 연동)" -ForegroundColor Gray
 Write-Host "  [도구 및 웹 파일 (~/.samjil)]" -ForegroundColor White
-Write-Host "    - 통합 웹 뷰어 실행 : ~/.samjil/viewer/serve-viewer.bat (Node.js 24.15 이상 필요)" -ForegroundColor Cyan
+Write-Host "    - 통합 웹 뷰어 실행 : ~/.samjil/viewer/serve-viewer.bat (http://127.0.0.1:44080, Node.js 24.15 이상 필요)" -ForegroundColor Cyan
 Write-Host "      (브라우저에서 대시보드 · 에이전트 위임 · 실측 통계 열람)" -ForegroundColor Gray
 Write-Host "      (창·브라우저 탭 없이 백그라운드로 켜기: ~/.samjil/viewer/ensure-viewer-running.ps1 또는 더블클릭 start-viewer-hidden.vbs — 워처도 함께 켜짐, 끄기는 -Stop)" -ForegroundColor Gray
 Write-Host "    - 위임 워처 시작/재시작 : ~/.samjil/delegate-agy/scripts/start-agy.ps1" -ForegroundColor Gray

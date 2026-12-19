@@ -4,7 +4,7 @@
 # 주의: dot-source 시 부작용이 없도록 상수·함수 정의만 포함합니다.
 # TS 이식본: viewer-src/server/src/domain/failures.ts — 고치면 parity-failures 시험이 같이 확인
 
-$script:AgyFailureRuleVersion = 3
+$script:AgyFailureRuleVersion = 4
 
 function Ensure-AgyDbLoaded {
     if (-not (Get-Command Open-AgyDb -ErrorAction SilentlyContinue) -or -not (Get-Command Open-AgyDbReadOnly -ErrorAction SilentlyContinue)) {
@@ -247,7 +247,7 @@ function Get-AgyFailureCategory {
         $category = 'model_error'
     } elseif ($judgeText -match '(?i)empty conversation id|authentication failed or timed out|stream was interrupted|connection (?:reset|closed)') {
         $category = 'transient_backend'
-    } elseif ($judgeText -match '끝내지 못하고 사라졌습니다|작업자가 시작한 뒤 결과 없이|작업자 오류|작업자를 띄우지 못했|워처가 (?:꺼|멈)|agy 실행 중 오류') {
+    } elseif ($judgeText -match '(?i)끝내지 못하고 사라졌습니다|작업자가 시작한 뒤 결과 없이|작업자 오류|작업자를 띄우지 못했|워처가 (?:꺼|멈)|agy 실행 중 오류|Agy 응답을 JSON으로 해석할 수 없음|Agy 실행 오류') {
         $category = 'watcher_problem'
     } elseif ($judgeText -match '(?i)최대 대기 시간[^\r\n]*넘겨 중단|지나도 끝나지 않아 취소|timed out|시간 초과') {
         $category = 'timeout'

@@ -748,6 +748,7 @@ $script:AgyQuotaCostConfigCache = @{ Stamp = ""; Value = $null }
 
 function Get-AgyQuotaCostConfig {
     $defWeights = @{
+        "helium"            = 0.5
         "hydrogen"          = 0.5
         "neon"              = 1.0
         "carbon"            = (4.0 / 3.0)
@@ -850,6 +851,10 @@ function Get-AgyModelCostWeight([string]$ModelName, $CostCfg) {
         }
         if ($wMap.ContainsKey('orchestrator')) { return [double]$wMap['orchestrator'] }
         return 0.85
+    }
+    if ($m -match 'helium') {
+        if ($wMap.ContainsKey('helium')) { return [double]$wMap['helium'] }
+        return 0.5
     }
     if ($m -match 'hydrogen') {
         if ($wMap.ContainsKey('hydrogen')) { return [double]$wMap['hydrogen'] }

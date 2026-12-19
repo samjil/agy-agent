@@ -21,7 +21,7 @@ Hand bulky, simple, easy-to-verify work (log and document reading, translation, 
 **What the installer does and why** (so a careful reader or a scanner is not surprised):
 `powershell -ExecutionPolicy Bypass` because Windows blocks unsigned scripts by default and every script here is readable text (applies to these runs only, machine policy is unchanged) · `Unblock-File` clears the "downloaded from the internet" mark on copied files · a hidden background process is the watcher that runs Agy for you (stop it with `stop-agy.ps1` or `Uninstall.cmd`) · installing from the unzipped pack (`Install.cmd`) downloads nothing during install, and the only network call the tools make themselves is an at most hourly read of the public `VERSION` file on GitHub to tell you about new releases (sends nothing about you; turn it off with `-NoUpdateCheck` or env `SAMJIL_NO_UPDATE_CHECK=1`; Agy talks to Google with your own sign-in). Only the optional web one-liner (`irm ... | iex`, see "설치") downloads the repository from GitHub; skip it if you want a fully offline install.
 
-The optional dashboard (`~/.samjil/viewer`, `http://127.0.0.1:8787`, off until you start it; requires **Node.js 24.15+**, install with `winget install OpenJS.NodeJS.LTS`) shows delegated tasks and also reads the Claude Code session and usage records under `~/.claude/projects` on this PC. It listens on `127.0.0.1` only, reads only the cached update result (`~/.samjil/cache/update-check.json`), and sends nothing anywhere.
+The optional dashboard (`~/.samjil/viewer`, `http://127.0.0.1:44080`, off until you start it; requires **Node.js 24.15+**, install with `winget install OpenJS.NodeJS.LTS`) shows delegated tasks and also reads the Claude Code session and usage records under `~/.claude/projects` on this PC. It listens on `127.0.0.1` only, reads only the cached update result (`~/.samjil/cache/update-check.json`), and sends nothing anywhere.
 
 License: MIT (see [LICENSE](LICENSE)). Not affiliated with Anthropic or Google.
 
@@ -38,7 +38,7 @@ Skills installed together: `samjil-delegate-agy` (this is the English, short one
 | 부속 도구 | 위치(설치 후) | 하는 일 |
 |---|---|---|
 | 위임 워처 | `~/.samjil/delegate-agy/` | inbox 의 지시문을 Agy CLI 로 처리하고 결과를 돌려줍니다. 폴더는 `scripts`(도구) · `runtime`(대기 큐 · 실행 상태 · 로그) · `data`(위임 기록 DB `delegate.db` · 처리한 지시와 답 · 스크린샷 · 캐시 · 백업)로 나뉩니다. |
-| 웹 뷰어 | `~/.samjil/viewer/` | 위임 기록 · 실측 통계 · 계정별 한도와 워처 상태를 보는 대시보드(`http://127.0.0.1:8787`, 이 PC 에서만 접속). |
+| 웹 뷰어 | `~/.samjil/viewer/` | 위임 기록 · 실측 통계 · 계정별 한도와 워처 상태를 보는 대시보드(`http://127.0.0.1:44080`, 이 PC 에서만 접속). |
 
 ## 설치
 
@@ -153,7 +153,9 @@ EOF
 ~\.samjil\viewer\start-viewer-hidden.vbs     # 더블클릭·시작 프로그램용(깜빡임 없이 숨김 실행)
 ```
 
-`http://127.0.0.1:8787`(이 PC 전용)을 열고 10초마다 자동 갱신합니다(탭이 숨겨져 있으면 멈춤). 뷰어는 시작할 때 꺼져 있는 워처도 함께 켜고(`-NoAgent` 로 끔), 60초마다(`-WatcherCheckSeconds`, 0 이면 끔) 워처를 점검해 꺼져 있으면 창 없이 다시 켭니다. `stop-agy.ps1` 로 일부러 끈 상태(수동 정지)는 켜지 않고 화면에 "수동 정지"로 보이며, 사이드바 하단의 **켜기** 버튼으로는 켤 수 있습니다.
+`http://127.0.0.1:44080`(이 PC 전용)을 열고 10초마다 자동 갱신합니다(탭이 숨겨져 있으면 멈춤). 뷰어는 시작할 때 꺼져 있는 워처도 함께 켜고(`-NoAgent` 로 끔), 60초마다(`-WatcherCheckSeconds`, 0 이면 끔) 워처를 점검해 꺼져 있으면 창 없이 다시 켭니다. `stop-agy.ps1` 로 일부러 끈 상태(수동 정지)는 켜지 않고 화면에 "수동 정지"로 보이며, 사이드바 하단의 **켜기** 버튼으로는 켤 수 있습니다.
+
+> **포트 변경 안내:** 이전 버전은 `8787` 포트를 썼습니다. 새 주소(`http://127.0.0.1:44080`)로 즐겨찾기를 바꿔야 하며, 테마 등 브라우저에 저장된 화면 설정은 주소가 달라져 처음 값으로 돌아갑니다.
 
 **화면**
 - **대시보드**: Agy 의 현재 상태(작업 중·대기·워처 꺼짐), 계정별 남은 한도, 최근 위임 결과 띠, **확인 필요**(최근 24시간의 실패), 최근 활동, 누적 건수·성공률·평균 소요·모델 분포.

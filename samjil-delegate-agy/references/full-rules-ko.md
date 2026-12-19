@@ -75,20 +75,20 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 
 | 단계 | 쓰는 때 | 모델 | 대기 한도 |
 |---|---|---|---|
-| `quick` | 조회 · 요약 · 번역 · 형식 변환 · 짧은 질문 (가장 빠르고 한도 최소) | Hydrogen low | 3분 |
-| `build` | 보일러플레이트 · 단위 테스트 · 단순 UI · 명세가 분명한 반복 수정 (**코드 작업 기본**, Carbon 대비 한도 50%+ 절감) | Hydrogen medium | 8분 |
-| `build-high` | Hydrogen 상위 추론 구현 · 다중 파일 수정 | Hydrogen high | 10분 |
+| `quick` | 조회 · 요약 · 번역 · 형식 변환 · 짧은 질문 (가장 빠르고 한도 최소) | Helium low | 3분 |
+| `build` | 보일러플레이트 · 단위 테스트 · 단순 UI · 명세가 분명한 반복 수정 (**코드 작업 기본**, Carbon 대비 한도 50%+ 절감) | Helium medium | 8분 |
+| `build-high` | Helium 상위 추론 구현 · 다중 파일 수정 | Helium high | 10분 |
 | `build-hard` | 다중 파일 수정 · 리팩터링 · 디버깅 · 경계 조건이 많은 일반 실무 구현 · build 실패 재시도 (Carbon 대비 한도 ~30% 절감) | Neon medium | 12분 |
-| `feature` | 여러 파일 새 기능에서 작업 나누기 · 하위 계획까지 Agy 에 맡길 때 (Neon 계획/검토 + Hydrogen 실행) | Orchestrator (Neon) | 20분 |
-| `feature-carbon` | 아키텍처·초기 설계가 까다로운 다중 파일 기능 (Carbon 읽기 전용 설계 + Hydrogen 실행, 단독 Carbon 대비 한도 ~24% 절감·~19% 빠름) | Orchestrator (Carbon) | 20분 |
+| `feature` | 여러 파일 새 기능에서 작업 나누기 · 하위 계획까지 Agy 에 맡길 때 (Neon 계획/검토 + Helium 실행) | Orchestrator (Neon) | 20분 |
+| `feature-carbon` | 아키텍처·초기 설계가 까다로운 다중 파일 기능 (Carbon 읽기 전용 설계 + Helium 실행, 단독 Carbon 대비 한도 ~24% 절감·~19% 빠름) | Orchestrator (Carbon) | 20분 |
 | `think` | 파일 수정은 적고 깊은 추론: 설계 검토 · 난해한 버그 원인 분석 · 상의 (주력 Neon) | Neon high | 20분 |
 | `think-carbon` | 아키텍처·초기 설계, 원인 불명 다중 서비스 버그, 난해한 레거시, 대규모 변경 최종 검토 — Neon 으로 풀지 못한 일 (한도 소모 최대) | Carbon high | 20분 |
 | `deep` | 파일 수는 적어도 논리가 극도로 까다로운 구현: 알고리즘 · 동시성/경쟁 조건 · 파서/상태 기계 · 수치 정밀도 · 측정 목표가 있는 성능 개선 · think/think-carbon 이 원인을 짚은 버그의 수정 · build-hard 실패의 다시 보내기 | Neon Extra (xhigh) | 20분 |
 
 - **`deep` 은 Claude 가 스스로 고른다.** 사용자가 말하지 않아도 위 조건이면 쓴다. 명세가 분명하고 논리가 평범한 일에는 쓰지 않는다(느리고 토큰 소모가 크다). 계정에서 `xhigh` 가 effort/thinking-level 관련 HTTP 400 을 돌려주면 워처가 `neon-high` 로 폴백한다.
 - **`build` vs `build-hard` vs `feature`/`feature-carbon` 의 구분:** 보일러플레이트·단위 테스트·단순 UI·명세가 분명한 소규모 수정이면 `build`, 다중 파일 수정·리팩터링·디버깅·경계 조건이 많거나 재시도면 `build-hard`(Neon medium), 작업 나누기·하위 계획까지 맡길 때만 `feature`(Orchestrator Neon) 또는 `feature-carbon`(Orchestrator Carbon).
-- **기본은 Neon(80%+), Carbon(`think-carbon`/`feature-carbon`)은 예외적으로만:** 한도 소모가 가장 크므로 아키텍처·초기 설계, 원인 불명 다중 서비스 버그, 난해한 레거시, 대규모 변경 최종 검토, 또는 Neon 이 실패한 문제에만 쓰고, 명세가 분명한 반복 작업은 Hydrogen 을 쓴다.
-- `@model` 을 빼면 워처가 Gemini Decision 1(Gemini API 키 필요, 무료)에게 전체 단계 중 알맞은 단계를 묻고, 키가 없거나 실패하면 키워드 규칙으로 물러나 `quick` 또는 `build` 만 고른다. `@model` 을 쓰면 Decision 1 은 제2의견(`runtime/logs/tier-decisions.jsonl`)만 기록하고 지정한 단계는 바꾸지 않는다.
+- **기본은 Neon(80%+), Carbon(`think-carbon`/`feature-carbon`)은 예외적으로만:** 한도 소모가 가장 크므로 아키텍처·초기 설계, 원인 불명 다중 서비스 버그, 난해한 레거시, 대규모 변경 최종 검토, 또는 Neon 이 실패한 문제에만 쓰고, 명세가 분명한 반복 작업은 Helium 을 쓴다.
+- `@model` 을 빼면 워처가 **Gemini Decision 2**(`gemini-decision-2`, 원자적 4문항 단일 배치, 무료 등급)로 작업 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하며, 키가 없거나 실패하면 키워드 규칙으로 물러나 `quick` 또는 `build` 만 고른다. `@model: build` 처럼 단계 이름을 적었을 때도 Decision 2 가 난이도 보정에 실제 반영되며, 구체 모델 ID(`gemini-helium-medium` 등)를 직접 찍었을 때만 건너뛴다.
 - 폴백(한도 · 과부하 오류 또는 `-xhigh` 의 effort 관련 HTTP 400)과 모델 이름은 `references/models.md`, 설정 파일은 `~/.samjil/delegate-agy/config/models.json`(바꿀 값은 같은 폴더 `models.local.json`).
 
 ### 2-1. 실행 슬래시 명령어·모드 최적화 (`@cmd` / `@mode`)
@@ -126,7 +126,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 - 한도 안에 안 끝나면 그 대기가 작업을 취소하고(`===CANCELLED=== <ID>`, 종료 코드 4) Claude 가 직접 한다. 단계의 대기 한도가 지났을 때 작업이 여전히 진행 중(새 단계·도구 출력 등)이거나 대기열에서 차례를 기다리는 중이면 계속 기다리며, 최근 5분 동안 진행이 없거나 2시간 절대 한도를 넘기면 취소한다. 반복해서 확인하지 않는다(확인할 때마다 대화 전체를 다시 읽는다).
 - `-MaxWaitSec <초>` 는 `-WaitSeconds` 와 같은 뜻이고 주면 그것을 쓴다(안 주고 `-CancelOnTimeout` 도 없으면 기본 170초). 
 - 일찍 취소하려면 `submit-task.ps1 -Cancel <ID>`: 대기 중이면 inbox 의 지시 파일을 치우고, 실행 중이면 `running\<ID>.json` 의 작업자 프로세스 트리를 끝낸다. 워처가 취소 표시(`running\<ID>.cancel`)를 보고 그 작업을 실패가 아니라 **취소(CANCELLED)** 로 마무리하고(워처가 꺼져 있으면 submit-task 가 직접 마무리한다), 뷰어 카드는 "취소"로 보인다. 이미 끝난 작업은 `===DONE===`, 없는 작업은 `===NOTFOUND===` 이다.
-- **상태는 추측하지 않고 확인한다:** 사용자에게 위임이 "아직 도는 중" · "기다리는 중"이라고 말하기 전에 `submit-task.ps1 -Status <ID>`(즉시 끝나는 읽기 전용 확인. `===STATUS=== <ID> <상태> | ...`, 종료 코드 0 끝남 / 2 대기열 · 실행 중 / 4 작업자 사라짐)로 실제 상태를 보고 "몇 시에 끝남", "실행 중, 마지막 활동 N초 전", "작업자 사라짐"처럼 구체적으로 알린다. 대기를 맡긴 서브에이전트가 "백그라운드 작업을 기다리는 중"으로 오래 남아 있으면 그냥 기다리지 말고 `-Status` 와 그 서브에이전트가 띄운 프로세스를 직접 확인한다. 서브에이전트에게는 대기 · 시험마다 벽시계 상한(예: "15분을 넘기면 그때까지의 결과로 보고")을 준다.
+- **상태는 추측하지 않고 확인한다:** 사용자에게 위임이 "아직 도는 중" · "기다리는 중"이라고 말하기 전에 `submit-task.ps1 -Status <ID>`(즉시 끝나는 읽기 전용 확인. `===STATUS=== <ID> <상태> | ...`, 종료 코드 0 끝남 / 2 대기열 · 실행 중 / 4 작업자 사라짐)로 실제 상태를 보고 "몇 시에 끝남", "실행 중, 마지막 활동 N초 전", "작업자 사라짐"처럼 구체적으로 알린다. 대기를 맡긴 서브에이전트가 "백그라운드 작업을 기다리는 중"으로 오래 남아 있으면 그냥 기다리지 말고 `-Status` 와 그 서브에이전트가 띄운 프로세스를 직접 확인한다. 서브에이전트에게는 대기 · 시험마다 벽시계 상한(예: "15분을 넘기면 그때까지의 결과로 보고")을 준다. 상한이 지나도 보고가 없으면 본 세션이 `-Status <ID>` 로 직접 확인한다. 작업이 끝났으면(그 `-Poll` 도 끝났으면) 서브에이전트에게 메시지를 보내 깨워 보고를 받거나 결과를 직접 검토하고, 남은 프로세스가 그 서브에이전트가 띄운 시험 · 빌드 명령뿐이면 끈다(2026-12-14 `-Poll` 이 끝났는데 깨어나지 않아 약 9분 지연, 끝나지 않은 시험 명령 때문에 1시간 52분 멈춤).
 ### 5. 다시 보내기는 사다리대로 한 단계 · 한 번만
 
 - 시험에서 막히면 `build` → `build-hard`, `build-hard` → `deep` 으로 **한 단계만** 올려 한 번 다시 보낸다(같은 브리프 + 무엇이 실패했는지). 워처의 실패 메시지에도 `[단계 build. 한 단계 올려 다시 보낼 곳: build-hard]` 처럼 적힌다.
@@ -147,7 +147,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 세션 컨텍스트가 기준(기본 20만, 환경 변수 `AGY_CTX_SUBAGENT_THRESHOLD` 가 있으면 그 값)을 넘어도 **일은 그대로 Agy 가 한다.** 바뀌는 것은 위임 절차(Agy 제출 · 대기 · diff 검토 · 시험)를
 **빈 컨텍스트의 서브에이전트 하나**가 대신 맡는다는 점뿐이다. 본 세션은 브리프 작성과 보고 확인(`git diff --stat` 한 번)만 한다. 서브에이전트는 저렴한 모델로 쓰고 보고는 5줄 이내(통과 여부, 바뀐 파일, 걱정)로 받는다.
 서브에이전트가 일을 직접 하는 것은 Agy 로 못 하는 일(DB · VPN · 브라우저 · 메일)뿐이고, 대화 맥락이 필요한 판단은 본 세션이 한다. Claude 데스크톱 앱에서는 서브에이전트가 `mcp__ccd_session_mgmt__get_usage` 도구를 갖고 있으면 직접 `note-claude-limits.ps1` 까지 실행하고, 없으면 본 세션이 마지막 `git diff --stat` 호출 앞에 붙여 실행한다.
-서브에이전트에게 주는 지시에는 기다리는 방법을 꼭 넣는다: "백그라운드 `submit-task.ps1 -Poll <ID> -CancelOnTimeout` 하나로만 기다리고 차례를 끝낸다. 서브에이전트는 자기가 띄운 백그라운드 명령이 **모두** 끝나야 다시 깨어나므로, 출력 파일을 지켜보는 두 번째 백그라운드 명령(until/while + sleep 반복)을 띄우지 않는다. 조건이 끝내 안 맞으면 영원히 깨어나지 못한다(2026-11-23 · 24 실제로 15시간 · 8분 멈춤). 다른 것을 기다려야 하면 시간 제한을 둔 포그라운드 명령으로 기다린다."
+서브에이전트에게 주는 지시에는 기다리는 방법을 꼭 넣는다: "백그라운드 `submit-task.ps1 -Poll <ID> -CancelOnTimeout` 하나로만 기다리고 차례를 끝낸다. 서브에이전트는 자기가 띄운 백그라운드 명령이 **모두** 끝나야 다시 깨어나므로, 출력 파일을 지켜보는 두 번째 백그라운드 명령(until/while + sleep 반복)을 띄우지 않는다. 조건이 끝내 안 맞으면 영원히 깨어나지 못한다(2026-11-23 · 24 실제로 15시간 · 8분 멈춤). 다른 것을 기다려야 하면 시간 제한을 둔 포그라운드 명령으로 기다린다. 시험 · 빌드는 반드시 시간 제한을 둔 포그라운드에서 돌리고(`timeout 600 ...`) 백그라운드로 띄우지 않는다. Windows 에서 Gradle 은 `--no-daemon` 을 붙이고 출력은 파이프 대신 파일로 받은 뒤(`> log.txt 2>&1`) 그 파일의 끝을 읽는다. `| tail` 로 받으면 남은 Gradle 데몬이 파이프를 물고 있어 명령이 끝나지 않을 수 있다. 보고를 보내기 전에 자기가 띄운 백그라운드 명령을 모두 끝내거나 중지한다."
 
 - **질문 시점에 알린다:** 질문을 보낼 때마다 훅(UserPromptSubmit)이 Claude Code 가 넘기는 대화 기록 경로로 컨텍스트 크기를 읽어(`sub\claude-transcript.ps1` 의 `Get-ClaudeTranscriptLastUsage`),
   기준을 넘었으면 `[컨텍스트 <N>k] 기준 <M>k 를 넘었다: 이번 작업을 위임하면 samjil-delegate-agy 로 Agy 에 제출한다. 제출 · 대기 · diff 검토 · 시험은 서브에이전트 하나(저렴한 모델)가 대신 맡고 ...` 한 줄을 넣는다.
@@ -159,7 +159,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 ### 8. 닫는 줄은 없다, 사유만 남긴다
 
 - **답변 끝에 아무 줄도 붙이지 않는다.** 직접이든 위임이든 `[Agy 위임]` 줄, 예상 토큰 · 시간 줄, 수준 태그를 쓰지 않는다.
-- 처리 방식(직접 · 위임) · 모델 · 소요 시간 · 토큰은 대화 기록에서 자동으로 모아 뷰어의 **실측 통계**(`http://127.0.0.1:8787/#/stats`)에 보인다. 측정된 값만 보이고 예상치는 없다.
+- 처리 방식(직접 · 위임) · 모델 · 소요 시간 · 토큰은 대화 기록에서 자동으로 모아 뷰어의 **실측 통계**(`http://127.0.0.1:44080/#/stats`)에 보인다. 측정된 값만 보이고 예상치는 없다.
 - 사유 한 줄만 따로 남긴다. 막는 훅은 없고, 안 남기면 통계에 "기록 없음"으로 보인다.
   - **직접 처리:** 그 질문의 **첫 셸 명령 앞에 붙여** 한 번에 실행한다. **따로 부르지 않는다.** 셸 명령을 쓰지 않는 질문은 남기지 않는다.
     `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$USERPROFILE/.samjil/delegate-agy/scripts/note-choice.ps1" -Mode direct -Reason "두 줄 수정이라 브리프가 더 비쌈" ; <원래 명령>`
@@ -252,6 +252,26 @@ Agy 의 플래그 · 슬래시 명령 · 출력 필드 · 설정 · 파일 위�
   > "Antigravity 위임 워처 런타임(~/.samjil/delegate-agy/)이 감지되지 않았습니다. 저장소의 install.ps1을 실행하여 런타임을 구성해 주세요."
 - **위임 런타임 폴더는 `~/.samjil/delegate-agy/runtime` 이다.** `submit-task.ps1`(아래 "실행 방법")이 스스로 찾으므로 따로 탐색하지 않는다.
   스크립트가 없거나 폴더를 못 찾으면(낡은 설치) 설치본을 갱신해 달라고 사용자에게 알리고, 이번 작업은 위임 없이 직접 처리로 폴백한다.
+
+## 사용자가 위임을 껐을 때: 시도하지 않고 직접 한다
+
+사용자는 뷰어에서 위임을 끌 수 있다. 이 스위치는 이 문서의 모든 "위임이 먼저" 규칙보다 우선한다. 훅이 `Agy 위임이 꺼져 있다`고 알리며, 직접 확인하려면 다음을 쓴다.
+
+```bash
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$USERPROFILE/.samjil/delegate-agy/scripts/sub/agy-delegation-state.ps1"
+```
+
+| 출력 | 뜻 | 다음 |
+|---|---|---|
+| `ON` | 위임할 수 있다(주계정이 켜져 있거나 쓸 수 있는 부계정이 있다) | 평소 규칙대로 한다 |
+| `API_ONLY` | 주계정이 꺼져 있고 부계정도 없지만 Gemini API 로 가는 작은 위임은 된다 | `@cmd` · `@mode` · `@session` · `@account` 없는 `quick` · `build` 만 제출하고 나머지는 직접 한다 |
+| `OFF` | 위임이 꺼져 있다 | 제출하지 않고 직접 한다 |
+
+- `OFF` 이면 서브에이전트에게도 Agy 제출을 맡기지 않고, 사용자에게 다시 켜 달라고 묻지 않으며, Agy 가 일한다고 말하지 않는다.
+- `submit-task.ps1` 이 `위임하지 않습니다` 라고 답하면 그 작업이 끝날 때까지 `OFF` 로 보고 다시 제출하지 않는다.
+- 세션 도중에 끄거나 켜면 다음 질문에서 훅이 한 번 알린다.
+
+아래의 "워처가 꺼져 있을 때"는 다른 이야기다. 워처는 위임할 때 자동으로 켜지므로 그대로 제출한다.
 
 ## 워처가 꺼져 있을 때: 묻지 않고 그대로 위임한다
 
@@ -479,21 +499,22 @@ $S -Poll <ID1>,<ID2>
 
 | 단계 | 주 모델 → 폴백(한도 · 과부하, 또는 `-xhigh` effort 400 오류) | 대기 한도 |
 |---|---|---|
-| `quick` | hydrogen-low → hydrogen-medium → neon-low | 3분 |
-| `build` | hydrogen-medium → hydrogen-high → neon-low | 8분 |
-| `build-hard` | neon-medium → neon-high → hydrogen-xhigh → carbon-medium | 12분 |
-| `feature` | orchestrator-neon → neon-high → orchestrator-carbon → hydrogen-high | 20분 |
+| `quick` | helium-low → helium-medium → neon-low | 3분 |
+| `build` | helium-medium → helium-high → neon-low | 8분 |
+| `build-high` | helium-high → helium-medium → neon-medium | 10분 |
+| `build-hard` | neon-medium → neon-high → helium-xhigh → carbon-medium | 12분 |
+| `feature` | orchestrator-neon → neon-high → orchestrator-carbon → helium-high | 20분 |
 | `feature-carbon` | orchestrator-carbon → carbon-high → orchestrator-neon → neon-high | 20분 |
-| `think` | neon-high → neon-medium → carbon-high → hydrogen-high | 20분 |
+| `think` | neon-high → neon-medium → carbon-high → helium-high | 20분 |
 | `think-carbon` | carbon-high → carbon-medium → neon-high → neon-xhigh | 20분 |
-| `deep` | neon-xhigh(Extra) → neon-high → carbon-high → hydrogen-xhigh | 20분 |
+| `deep` | neon-xhigh(Extra) → neon-high → carbon-high → helium-xhigh | 20분 |
 
 - 필요 시 `@cmd: goal | swarm | run-workflow | boost | browser | plan` 과 `@mode: plan | accept-edits | auto` 를 지시어 줄에 함께 적을 수 있다(2-2절 및 `references/brief-and-commands.md` 참고).
 
-- 정식 모델 이름: `gemini-4-hydrogen-low|medium|high|xhigh`, `gemini-4-neon-low|medium|high|xhigh`, `gemini-4-carbon-low|medium|high`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`(Orchestrator Carbon).
+- 정식 모델 이름: `gemini-helium-low|medium|high|xhigh`, `gemini-4-neon-low|medium|high|xhigh`, `gemini-4-carbon-low|medium|high`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`(Orchestrator Carbon). (`gemini-4-hydrogen-*` 는 직접 지정 및 Managed Agent API 기본 모델 호환용으로 `allowed` 에 유지)
 - **모델 이름으로 지정하면** 그 모델 **하나**만 쓰고 폴백하지 않는다. 막히면 실패로 돌려준다(`... [@model 로 지정한 모델이라 다른 모델로 자동 전환하지 않았습니다]`). 다른 모델로 몰래 다시 보내지 말고 단계 이름으로 보내거나 직접 처리한다.
-- 옛 별칭도 받는다: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
-- **`@model:` 을 생략하면 Gemini Decision 1 로 전체 단계를 자동 판정하고, 키가 없거나 실패하면 키워드 규칙(`agy-autotier.ps1`)으로 물러나 `quick` · `build` 만 고른다.** `@model:` 을 적으면 Decision 1 은 제2의견(`runtime/logs/tier-decisions.jsonl`)만 기록하고 단계는 바꾸지 않는다.
+- 별칭도 받는다: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
+- **`@model:` 을 생략하면 Gemini Decision 2 원자적 4문항 배치로 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하고, 키가 없거나 실패하면 키워드 규칙(`agy-autotier.ps1`)으로 물러나 `quick` · `build` 만 고른다.** `@model: <단계>` 를 적었을 때도 Decision 2 가 난이도 단계 보정에 관여한다(`runtime/logs/tier-decisions.jsonl`). 구체 모델 ID 로 지정했을 때는 호출하지 않는다.
   판정 이유는 `watcher.log` 의 `모델 자동 선택:` 줄에 남는다. 자동 선택을 하지 않는 경우: `@model:` 로 직접 골랐을 때, `@session` 으로 대화를 이어갈 때(대화는 시작할 때의 모델을 유지한다), `AGY_AUTO_MODEL=off` 일 때(이때는 `build`).
 - 단계 · 모델 · 대기 한도는 설정 파일 `~/.samjil/delegate-agy/config/models.json`(저장소 `runtime/delegate-agy/config/models.json`)에 있다. 동기화 · 설치가 항상 덮어쓰므로 이 PC 에서만 바꿀 값은 같은 폴더의 `models.local.json` 에 그 단계 · 그 항목만 쓴다(예: `{ "tiers": { "build": { "wait_sec": 600 } } }`). 워처는 작업마다 설정을 다시 읽는다.
 - 워처는 켜질 때 `agy models` 를 한 번(20초 제한) 불러 설정의 모델이 실제로 있는지 본다. 없는 모델은 `watcher.log` 에 경고하고 그 단계의 다음 모델로 대신한다. 확인에 실패해도 워처는 뜬다.
@@ -511,20 +532,21 @@ $S -Poll <ID1>,<ID2>
 
 ## Agy 모델과 로그
 
-`watch-agy.ps1`이 `--model`을 직접 지정해 호출한다. 단계면 설정의 순서대로(한도 · 과부하 오류일 때만 다음 모델), 모델 이름이면 그 모델 하나만 쓴다. 결과는 `~/.samjil/delegate-agy/data/delegate.db`(SQLite, 작업별 사용량·질문·답·과정)에 자동 기록된다(모델 칸에는 실제로 쓴 모델, 시도한 모델 칸에는 시도한 순서가 들어간다). CSV 가 필요하면 `tools\export-usage-csv.ps1` 로 만든다. 이 위임 기록은 통합 대시보드(`~/.samjil/viewer/ensure-viewer-running.ps1` / http://127.0.0.1:8787)에서 브라우저 탭으로 실시간 확인할 수 있다.
+`watch-agy.ps1`이 `--model`을 직접 지정해 호출한다. 단계면 설정의 순서대로(한도 · 과부하 오류일 때만 다음 모델), 모델 이름이면 그 모델 하나만 쓴다. 결과는 `~/.samjil/delegate-agy/data/delegate.db`(SQLite, 작업별 사용량·질문·답·과정)에 자동 기록된다(모델 칸에는 실제로 쓴 모델, 시도한 모델 칸에는 시도한 순서가 들어간다). CSV 가 필요하면 `tools\export-usage-csv.ps1` 로 만든다. 이 위임 기록은 통합 대시보드(`~/.samjil/viewer/ensure-viewer-running.ps1` / http://127.0.0.1:44080)에서 브라우저 탭으로 실시간 확인할 수 있다.
 
 ## 멀티 계정 부계정 풀 (`sub_accounts`, 선택 사항)
 
 - `models.local.json` 에 `sub_accounts.enabled = true` 를 넣지 않으면(또는 `false` 이면) **기존 단일 계정 동작과 100% 동일**하게 본계정 하나만 사용한다.
 - **초기 구성 (관리자 PowerShell 최초 1회):** `setup-sub-accounts.ps1 -Slots sub1,sub2` 로 로컬 Windows 부계정(`agy-sub1`, `agy-sub2`), 비비밀 `settings.json`(`mcp_config.json` 은 복사하지 않음), 스킬 읽기 전용 정션(`.agents\skills` · `.gemini\config\rules`), `C:\ProgramData\samjil\sub-bridge` 브리지 및 `C:\ProgramData\samjil\delegate-agy` 공용 스크립트, `LogonType=Password` 스케줄 작업(`samjil-agy-sub-*` -> `sub-supervisor.ps1`)을 구성한다. 구성 뒤 각 슬롯에서 `switch-sub-agy.ps1 -Slot <slot>` 으로 최초 `agy` Google 로그인을 마친다.
-- **자동 라우팅 및 폴백:**
-  - 모델과 상관없이 켜짐 여부 · 한도 · 슬롯 순서(`running` 가장 적고 쿨다운이 없는 슬롯) · 경로 접근 · `primary_only_cmds` · 기존 세션 계정 규칙에 따라 부계정 슬롯으로 전달한다. `@cmd: browser` 및 MCP가 필요한 작업(`primary_only_cmds`)은 항상 본계정이 맡는다.
-  - 한도 초과(`quota_exceeded`) 또는 ACK 타임아웃이 나면 해당 슬롯을 `cooldown_sec`(기본 60초, `models.local.json` 으로 조정 가능) 동안 쿨다운하고 **남은 건강한 부계정 -> 모두 소진되면 본계정** 순으로 자동 폴백한다. 폴백이 일어나면 결과 stderr 에 `[계정 폴백 경고]` 를 출력한다.
+- **자동 라우팅(부계정 우선) 및 폴백:**
+  - 위임 작업은 본체 대화·MCP 전용으로 쓰이는 주계정을 보호하기 위해 **가용 부계정(`sub1`, `sub2`, ...)을 기본적으로 우선 배정**한다. 부계정 중에서는 리셋 임박 창(5시간 리셋 90분 이내 / 주간 리셋 24시간 이내)에 `+15%p` 우선 보너스를 주어 소멸 예정 한도를 먼저 소진하고, 이후 남은 한도(5% 구간) → 실행 중 작업 수 → 마지막 배정 시각 → 해시 순으로 분산한다.
+  - **주계정이 부계정보다 먼저 선택되는 예외:** ① 부계정이 고갈 위험 하한선(경량 Workhorse `< 8%`, 고등급 Neon/Carbon/Orchestrator `< 20%`) 미만으로 떨어지고 주계정에 `40%+` 여유(및 `+25%p` 이상 우위)가 있어 중도 429 실패를 막아야 할 때, ② 모든 정상 부계정에 이미 2건 이상 병렬 작업이 몰려 있고 주계정이 완전 유휴(`0건`, 잔여 `50%+`, 비-Antigravity 호출)라 대기열 정체를 해소해야 할 때, ③ 주계정 자체가 유휴·비-Antigravity 호출 상태에서 리셋 임박 잉여 한도(5시간 60분 이내 또는 주간 12시간 이내 리셋, 잔여 `40%+`)를 갖고 있어 안 쓰면 곧 증발할 때. 그 외 `@cmd: browser` 등 `primary_only_cmds`, 부계정 접근 불가 `@cwd`, 주계정 대화 이어가기 `@session`, `@account` 지정은 기존 제약대로 따른다.
+  - 한도 초과(`quota_exhausted`) · 과부하 · 미응답 시 해당 계정을 쿨다운(부계정 `cooldown_sec`)하고 **같은 남은 한도 순위의 다음 후보(주 ↔ 부계정 포함)**로 자동 폴백한다(`fallback_to_primary` 설정 존중). 전환 시 로그와 stderr 에 안내를 남긴다.
 - **한도 · 뷰어 격리:** 부계정 작업의 사후 `/usage` 는 `sub_quota` 와 `usage-history.jsonl` (`src = "agy-sub:<slot>"`) 에 별도로 쌓이며 본계정 Gemini 한도 추정과 `limits_at.gemini` 를 오염시키지 않는다.
 - **수명주기 및 계정 전환:**
   - `stop-agy.ps1` / `start-agy.ps1` 는 각 슬롯의 `pause.flag` 를 세우고 지워 관리자 권한 없이도 `sub-supervisor.ps1` 이 부계정 워처를 일시 정지·재개한다.
   - `sync-installed.ps1` 은 `sub_accounts.enabled = true` 일 때만 공용 스크립트 폴더(`shared_delegate_dir`)도 함께 동기화하고 `-RestartWatcher` 시 `restart.signal` 을 기록한다.
-  - 한도가 소진된 부계정을 다른 Google 계정으로 바꿀 때는 `switch-sub-agy.ps1 [-Slot sub1]` 로 다시 로그인한 뒤 확인 Enter 를 누른다(완료 시 `refresh.signal` 생성 및 쿨다운 즉시 해제).
+  - 한도가 소진된 부계정을 다른 Google 계정으로 바꿀 때는 `switch-sub-agy.ps1 [-Slot sub1]` 로 다시 로그인한 뒤 확인 Enter 를 누른다(완료 시 `refresh.signal` 생성 및 쿨다운 즉시 해제). 부계정 Windows 비밀번호는 처음 한 번만 묻고 Windows 자격 증명 관리자에 저장한다(`runas /savecred`). 저장하면 본계정으로 도는 프로그램이 비밀번호 없이 부계정으로 실행할 수 있으며, 지우려면 `switch-sub-agy.ps1 -ForgetPassword [-Slot sub1]` 을 쓴다.
 
 ## 구현 상세 (시행착오 기록 - 재발견 방지용)
 
