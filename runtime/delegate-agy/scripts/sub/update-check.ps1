@@ -84,23 +84,33 @@ function Write-SamjilUpdateCache([string]$InstallRoot = "", [System.Collections.
     } catch {}
 }
 
-# "<short hash> <YYYY-MM-DD>[ dev]" 형식의 버전 문자열을 해석한다. "$Format..." 등 잘못된 문자열은 $null.
+# "[<a.b.c> ]<short hash> <YYYY-MM-DD>[ dev]" 형식의 버전 문자열을 해석한다. "$Format..." 등 잘못된 문자열은 $null.
 function ConvertFrom-SamjilVersionText([string]$Text) {
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $t = $Text.TrimStart([char]0xFEFF).Trim()
-    if ($t -cnotmatch '^([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$') { return $null }
-    $hash = $matches[1]
-    $dateStr = $matches[2]
-    $isDev = [bool]($matches[3])
+    if ($t -cnotmatch '^(?:(\d+\.\d+\.\d+) )?([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$') { return $null }
+    $semver = if ($matches[1]) { $matches[1] } else { "" }
+    $major = $null; $minor = $null; $patch = $null
+    if ($semver) {
+        $parts = $semver.Split('.')
+        $major = [int]$parts[0]; $minor = [int]$parts[1]; $patch = [int]$parts[2]
+    }
+    $hash = $matches[2]
+    $dateStr = $matches[3]
+    $isDev = [bool]($matches[4])
     [datetime]$dt = [datetime]::MinValue
     if (-not [datetime]::TryParseExact($dateStr, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) {
         return $null
     }
     return @{
-        Hash = $hash
-        Date = $dt
-        Dev  = $isDev
-        Text = $t
+        Semver = $semver
+        Major  = $major
+        Minor  = $minor
+        Patch  = $patch
+        Hash   = $hash
+        Date   = $dt
+        Dev    = $isDev
+        Text   = $t
     }
 }
 
@@ -119,6 +129,11 @@ function Get-SamjilInstalledVersion {
 
 function Test-SamjilVersionNewer($Local, $Remote) {
     if ($null -eq $Local -or $null -eq $Remote) { return $false }
+    if ($null -ne $Local.Major -and $null -ne $Remote.Major) {
+        if ($Remote.Major -ne $Local.Major) { return ($Remote.Major -gt $Local.Major) }
+        if ($Remote.Minor -ne $Local.Minor) { return ($Remote.Minor -gt $Local.Minor) }
+        if ($Remote.Patch -ne $Local.Patch) { return ($Remote.Patch -gt $Local.Patch) }
+    }
     if ($Local.Dev) { return ($Remote.Date -gt $Local.Date) }
     if ($Remote.Date -gt $Local.Date) { return $true }
     if ($Remote.Date -eq $Local.Date -and $Remote.Hash -ne $Local.Hash) { return $true }

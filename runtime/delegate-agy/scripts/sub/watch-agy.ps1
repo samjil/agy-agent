@@ -4271,7 +4271,8 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
             }
             if ($apiElig.Eligible) {
                 $apiIsText = ($apiElig.Contains('Route') -and ([string]$apiElig.Route -eq "text"))
-                $apiDisplayModel = if ($apiElig.Contains('DisplayModel') -and $apiElig.DisplayModel) { [string]$apiElig.DisplayModel } elseif ($apiIsText) { "gemini-helium (Text) (API)" } else { "gemini-4-hydrogen (API)" }
+                $defaultAgentModel = if ($script:GeminiAgentDefaultModel) { [string]$script:GeminiAgentDefaultModel } else { "gemini-4-hydrogen" }
+                $apiDisplayModel = if ($apiElig.Contains('DisplayModel') -and $apiElig.DisplayModel) { [string]$apiElig.DisplayModel } elseif ($apiIsText) { "gemini-helium (Text) (API)" } else { "$defaultAgentModel (API)" }
                 $apiThinkingLevel = if ($apiElig.Contains('ThinkingLevel') -and $apiElig.ThinkingLevel) { [string]$apiElig.ThinkingLevel } else { "" }
                 $apiWaitSec = 480
                 try {
@@ -4289,6 +4290,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                             account    = "api"
                             attempt    = 1
                             tried      = $apiDisplayModel
+                            api_tried  = ""
                             started_at = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
                         }
                     } catch {}
@@ -4359,10 +4361,12 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                                 -DataDir $Layout.DataDir `
                                 -TaskId $baseName
                         } else {
+                            $apiAgentModel = if ($apiElig.Contains('AgentModel') -and $apiElig.AgentModel) { [string]$apiElig.AgentModel } else { "" }
                             $apiRes = Invoke-GeminiAgentTask `
                                 -Brief $promptForAgy `
                                 -Cwd $apiCwd `
                                 -Model $effectiveFirstModel `
+                                -AgentModel $apiAgentModel `
                                 -WaitSec $apiRunWaitSec `
                                 -CancelFile $apiCancelMarker `
                                 -DataDir $Layout.DataDir `
@@ -4522,6 +4526,9 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                             Write-RunningClaim $baseName @{
                                 account      = "primary"
                                 account_note = $apiFallbackNote
+                                api_tried    = $apiDisplayModel
+                                tried        = ""
+                                model        = $effectiveFirstModel
                             }
                         } catch {}
                     }
@@ -4686,7 +4693,7 @@ function Invoke-InboxTaskBody([System.IO.FileInfo]$file) {
                     try {
                         $histPri = @(Get-AgySessionHistory $AgyDbPath $sessionName 2)
                         if ($histPri.Count -gt 0) {
-                            $upPriModel = if ($modelChain.Count -gt 0) { [string]$modelChain[0] } elseif ($knownModel) { [string]$knownModel } else { "gemini-4-hydrogen-medium" }
+                            $upPriModel = if ($modelChain.Count -gt 0) { [string]$modelChain[0] } elseif ($knownModel) { [string]$knownModel } else { "gemini-helium-medium" }
                             $upgradedPri = New-AgyUpgradeContext $histPri $knownModel $upPriModel $promptForAgy
                             [System.IO.File]::WriteAllText($tempPromptFile, $upgradedPri, (New-Object System.Text.UTF8Encoding($false)))
                             $safePrompt = $upgradedPri -replace '"', '\"'
@@ -5665,12 +5672,15 @@ function Update-SubSlotStateModels([AllowNull()][string[]]$AvailModels) {
 # 설정의 모델이 실제로 있는지 워처를 켤 때마다 `agy models` 로 확인한다(창 없이 띄우므로 깜빡이지 않음, 20초 제한).
 # agy 계정을 바꾸면 쓸 수 있는 모델이 달라지므로 예전 결과를 다시 쓰지 않는다. 목록은 작업자들이 읽도록 파일에 적는다.
 # 실패하거나 시간 안에 끝나지 않으면 목록 파일을 지우고(= 거르지 않음) 그대로 시작한다. 없는 모델은 경고하고, 작업 때 그 단계의 다음 모델로 대신한다.
+$script:LastModelsRefreshTryUtc = [datetime]::UtcNow
+$script:LastModelsRefreshOkUtc = $null
 try {
     $agyExeForList = (Get-Command agy -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $avail = Update-AgyAvailableModelsFile $AvailableModelsFile $agyExeForList 20
     $cleanAvail = [string[]]@(if ($null -ne $avail) { $avail | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } } else { @() })
     if ($script:IsSubWatcher) { Update-SubSlotStateModels $cleanAvail }
     if ($cleanAvail.Count -gt 0) {
+        $script:LastModelsRefreshOkUtc = $script:LastModelsRefreshTryUtc
         $missing = Get-AgyMissingTierModels $startCfg $cleanAvail
         if ($missing.Count -eq 0) { Log "모델 확인: 설정의 모델이 모두 Agy 에 있습니다(agy models $($cleanAvail.Count)개)." }
         foreach ($tn in $missing.Keys) { Log "경고: 단계 '$tn' 의 모델 $(@($missing[$tn]) -join ', ') 이(가) agy models 에 없어 건너뜁니다(그 단계의 다음 모델로 대신)." }
@@ -5799,6 +5809,37 @@ try {
             }
         } elseif (-not $isSubPaused) {
             Invoke-InboxDispatchCycle $claims
+        }
+
+        if (-not $script:IsSubWatcher -and -not $script:Stopping -and (Get-Command Test-AgyModelsRefreshDue -ErrorAction SilentlyContinue)) {
+            $nowModelsUtc = [datetime]::UtcNow
+            $runCntForModels = @(Get-RunningClaims).Count
+            $inboxCntForModels = @(Get-ChildItem -Path $InboxDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in ".txt", ".md" }).Count
+            if (Test-AgyModelsRefreshDue $nowModelsUtc $script:LastModelsRefreshOkUtc $script:LastModelsRefreshTryUtc $runCntForModels $inboxCntForModels) {
+                $script:LastModelsRefreshTryUtc = $nowModelsUtc
+                $prevAvailModels = @(Read-AgyAvailableModelsFile $AvailableModelsFile)
+                $refAvailModels = $null
+                try {
+                    $agyExeForPeriodic = (Get-Command agy -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+                    $refAvailModels = Update-AgyAvailableModelsFile $AvailableModelsFile $agyExeForPeriodic 20 -KeepOnFailure
+                } catch {
+                    $refAvailModels = $null
+                }
+                $cleanRefModels = [string[]]@(if ($null -ne $refAvailModels) { $refAvailModels | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } } else { @() })
+                if ($cleanRefModels.Count -gt 0) {
+                    $script:LastModelsRefreshOkUtc = [datetime]::UtcNow
+                    $addedModels = @($cleanRefModels | Where-Object { $_ -and -not ($prevAvailModels -icontains $_) })
+                    $removedModels = @($prevAvailModels | Where-Object { $_ -and -not ($cleanRefModels -icontains $_) })
+                    if ($addedModels.Count -gt 0 -or $removedModels.Count -gt 0) {
+                        $diffParts = @()
+                        if ($addedModels.Count -gt 0) { $diffParts += ("추가: " + ($addedModels -join ", ")) }
+                        if ($removedModels.Count -gt 0) { $diffParts += ("제외: " + ($removedModels -join ", ")) }
+                        Log ("모델 목록 주기 갱신($($cleanRefModels.Count)개): " + ($diffParts -join " / "))
+                    }
+                } else {
+                    Log "모델 목록 주기 갱신 실패: agy models 를 읽지 못해 예전 목록을 그대로 씀."
+                }
+            }
         }
 
         # 부계정 유휴 종료 및 로그아웃 즉시 대기 종료:

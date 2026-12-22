@@ -85,6 +85,7 @@ function Get-GeminiApiConfig([string]$ConfigDir = "") {
     $translateThinkingLevel = "minimal"
     $decisionModel = "gemini-decision-2"
     $textModels = @("gemini-helium")
+    $agentModel = ""
     $watchModels = @()
     $agentRouting = $true
     $agentCliPathRaw = "%USERPROFILE%\.samjil\delegate-agy\bin\gemini-api.exe"
@@ -126,6 +127,9 @@ function Get-GeminiApiConfig([string]$ConfigDir = "") {
                     if ($tmList.Count -gt 0) {
                         $textModels = $tmList
                     }
+                }
+                if ($parsed.PSObject.Properties['agentModel']) {
+                    $agentModel = if ($null -eq $parsed.agentModel -or [string]::IsNullOrWhiteSpace([string]$parsed.agentModel)) { "" } else { ([string]$parsed.agentModel).Trim() }
                 }
                 if ($parsed.PSObject.Properties['watchModels'] -and $null -ne $parsed.watchModels) {
                     $watchModels = @($parsed.watchModels)
@@ -192,6 +196,7 @@ function Get-GeminiApiConfig([string]$ConfigDir = "") {
         TranslateThinkingLevel    = $translateThinkingLevel
         DecisionModel             = $decisionModel
         TextModels                = $textModels
+        AgentModel                = $agentModel
         WatchModels               = $watchModels
         AgentRouting              = $agentRouting
         AgentCliPath              = $expandedCliPath

@@ -472,12 +472,15 @@ function Remove-AgyFileSafe([string]$Path) {
 
 # 워처가 켜질 때 쓸 수 있는 모델 목록을 확인해 $File 에 적는다. 목록(배열)을 돌려주고, 확인하지 못하면 $null.
 # - 늘 `agy models` 를 새로 부른다. agy 계정을 바꾸면 쓸 수 있는 모델이 달라지므로 예전 결과(다른 계정 · 지난 실행)를 다시 쓰지 않는다.
-# - 먼저 예전 파일을 지운다. 확인에 실패하거나 시간 안에 끝나지 않으면 파일이 없는 채로 남아 작업자는 모델을 거르지 않는다.
+# - 기본(-KeepOnFailure 꺼짐)은 먼저 예전 파일을 지운다. 확인에 실패하거나 시간 안에 끝나지 않으면 파일이 없는 채로 남아 작업자는 모델을 거르지 않는다.
+# - -KeepOnFailure 를 켜면 시작할 때 예전 파일을 지우지 않고, 목록 조회나 파일 쓰기에 실패해도 예전 파일을 그대로 둔 채 $null 을 돌려준다.
 # - 파일에는 확인 시각과 모델 ID 만 적는다(계정 · 이메일은 적지 않는다).
 # - 임시 파일에 다 쓴 뒤 이름을 바꿔, 작업자가 쓰다 만 파일을 읽지 않게 한다.
 # $Lister: 시험용. 지정하면 `agy models` 대신 이 스크립트 블록의 결과를 목록으로 쓴다.
-function Update-AgyAvailableModelsFile([string]$File, [string]$AgyExe = "agy", [int]$TimeoutSec = 20, [scriptblock]$Lister = $null) {
-    [void](Remove-AgyFileSafe $File)
+function Update-AgyAvailableModelsFile([string]$File, [string]$AgyExe = "agy", [int]$TimeoutSec = 20, [scriptblock]$Lister = $null, [switch]$KeepOnFailure) {
+    if (-not $KeepOnFailure) {
+        [void](Remove-AgyFileSafe $File)
+    }
     $avail = $null
     try {
         if ($Lister) { $avail = & $Lister } else { $avail = Get-AgyAvailableModels $AgyExe $TimeoutSec }
@@ -495,10 +498,22 @@ function Update-AgyAvailableModelsFile([string]$File, [string]$AgyExe = "agy", [
         }
     } catch {
         [void](Remove-AgyFileSafe $tmp)
-        [void](Remove-AgyFileSafe $File)
+        if (-not $KeepOnFailure) {
+            [void](Remove-AgyFileSafe $File)
+        }
         return $null
     }
     return $ids
+}
+
+# 주계정 워처가 유휴 상태에서 모델 목록을 주기 갱신할 시점인지 판단한다(순수 함수).
+function Test-AgyModelsRefreshDue([datetime]$NowUtc, $LastOkUtc, $LastTryUtc, [int]$RunningCount, [int]$InboxCount, [double]$IntervalHours = 6, [double]$RetryMinutes = 30) {
+    if ($RunningCount -gt 0 -or $InboxCount -gt 0) { return $false }
+    if ($null -ne $LastTryUtc) {
+        if (($NowUtc - [datetime]$LastTryUtc).TotalMinutes -lt $RetryMinutes) { return $false }
+    }
+    if ($null -eq $LastOkUtc) { return $true }
+    return (($NowUtc - [datetime]$LastOkUtc).TotalHours -ge $IntervalHours)
 }
 
 # 이번 워처 기동 때 확인한 모델 목록을 읽는다. 파일이 없거나 못 읽으면 빈 배열(= 확인하지 않은 것으로 보고 거르지 않는다).
@@ -535,7 +550,7 @@ function Get-AgyModelShortName([string]$Model) {
     if ($m -match '^(?i)gemini-helium\s*\(Text\)(?:\s*\(API\))?$') { return "helium (Text) (API)" }
     if ($m -match '^(?i)gemini-helium\s*\(API\)$') { return "helium (API)" }
     if ($m -match '^(?i)gemini-4-hydrogen\s*\(Text\)(?:\s*\(API\))?$') { return "4-hydrogen (Text) (API)" }
-    if ($m -match '^(?i)(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-(?:latest|09-2026)(?:\s*\(API\))?)$') { return "4-hydrogen (API)" }
+    if ($m -match '^(?i)(?:gemini-4-hydrogen\s*\(API\)|(?:antigravity-preview-09-2026|antigravity-agent|antigravity-preview-latest)(?:\s*\(API\))?)$') { return "4-hydrogen (API)" }
     if ($m -match '^(?i)gemini-(decision-[12]|3\.5-flash-lite)$') { return ("{0} (API)" -f $Matches[1].ToLowerInvariant()) }
     if ($m -match '^(?i)gemini-helium(?:-tiered)?-xhigh$') { return "helium-extra" }
     if ($m -match '^(?i)gemini-helium(?:-tiered)?-(\w+)$') { return ("helium-{0}" -f $Matches[1].ToLowerInvariant()) }
@@ -543,6 +558,16 @@ function Get-AgyModelShortName([string]$Model) {
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-xhigh$') { return ("4-{0}-extra" -f $Matches[1].ToLowerInvariant()) }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(?:-tiered)?-(\w+)$') { return ("4-{0}-{1}" -f $Matches[1].ToLowerInvariant(), $Matches[2].ToLowerInvariant()) }
     if ($m -match '^(?i)gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$') { return ("4-{0}{1}" -f $Matches[1].ToLowerInvariant(), $(if ($Matches[2]) { " (API)" } else { "" })) }
+    if ($m -match '^(?i)orchestrator:(.+)$') {
+        $inner = $Matches[1].Trim()
+        $innerShort = if ($inner -match '^(?i)claude-') {
+            ($inner -replace '^(?i)claude-', '') -replace '-\d{8}$', ''
+        } else {
+            Get-AgyModelShortName $inner
+        }
+        if ($innerShort) { return ("orchestrator ({0})" -f $innerShort) }
+        return "orchestrator"
+    }
     if ($m -match '^(?i)gemini-pro-orchestrator-neon$') { return "orchestrator-neon" }
     if ($m -match '^(?i)gemini-pro-orchestrator$') { return "orchestrator-carbon" }
     if ($m -match '^(?i)gemini-pro-orchestrator-argon$') { return "orchestrator-argon" }
@@ -590,8 +615,15 @@ function Resolve-AgyCallerSameLevelSpec($Config, [string[]]$Available = @(), $Ca
     $customChain = @()
 
     if ($srcClient -ieq "antigravity" -and $normModel) {
+        $innerOrch = if ($normModel -match '^orchestrator:(.+)$') { $Matches[1].Trim() } else { "" }
         if (-not $reqTrim) {
             if ($CurrentTier -eq "quick") { return $null }
+            if ($innerOrch) {
+                if ($innerOrch -like 'gemini-4-carbon*') { $targetTier = "feature-carbon" }
+                elseif ($innerOrch -like 'gemini-4-neon*') { $targetTier = "feature" }
+                else { $normModel = $innerOrch }
+            }
+            if (-not $targetTier) {
             switch ($normModel) {
                 "gemini-helium-low"            { $targetTier = "quick" }
                 "gemini-helium-medium"         { $targetTier = "build" }
@@ -607,21 +639,23 @@ function Resolve-AgyCallerSameLevelSpec($Config, [string[]]$Available = @(), $Ca
                 "gemini-4-neon-xhigh"          { $targetTier = "deep" }
                 "gemini-pro-orchestrator-neon" { $targetTier = "feature" }
                 "gemini-pro-orchestrator"      { $targetTier = "feature-carbon" }
+                "orchestrator"                 { $targetTier = "feature" }
                 "gemini-4-carbon-low"          { $targetTier = "think-carbon"; $customChain = @($normModel, "gemini-4-carbon-high", "gemini-4-neon-high") }
                 "gemini-4-carbon-medium"       { $targetTier = "think-carbon"; $customChain = @($normModel, "gemini-4-carbon-high", "gemini-4-neon-high") }
                 "gemini-4-carbon-high"         { $targetTier = "think-carbon" }
             }
+            }
         } elseif ($CurrentTier -eq "build") {
-            if ($normModel -in @("gemini-helium-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh")) {
+            if ($normModel -in @("gemini-helium-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh") -or $innerOrch -eq "gemini-4-neon-xhigh") {
                 $targetTier = "build-high"
                 $customChain = @("gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium")
-            } elseif ($normModel -match '-(high|xhigh)$' -or $normModel -like 'gemini-pro-orchestrator*') {
+            } elseif ($normModel -match '-(high|xhigh)$' -or $normModel -like 'gemini-pro-orchestrator*' -or $normModel -like 'orchestrator*') {
                 $targetTier = "build-high"
             }
         } elseif ($CurrentTier -eq "build-hard") {
-            if ($normModel -eq "gemini-4-neon-xhigh") {
+            if ($normModel -eq "gemini-4-neon-xhigh" -or $innerOrch -eq "gemini-4-neon-xhigh") {
                 $targetTier = "deep"
-            } elseif ($normModel -in @("gemini-4-neon-high", "gemini-4-carbon-high") -or $normModel -like 'gemini-pro-orchestrator*') {
+            } elseif ($normModel -in @("gemini-4-neon-high", "gemini-4-carbon-high") -or $normModel -like 'gemini-pro-orchestrator*' -or $normModel -like 'orchestrator*') {
                 $targetTier = "think"
             }
         }
@@ -656,6 +690,8 @@ function Resolve-AgyCallerSameLevelSpec($Config, [string[]]$Available = @(), $Ca
 function Get-AgyQuotaGroup([string]$Model) {
     $m = ([string]$Model).Trim().ToLowerInvariant()
     if (-not $m) { return "" }
+    if ($m -match '^orchestrator:(.+)$') { return (Get-AgyQuotaGroup $Matches[1]) }
+    if ($m -eq "orchestrator") { return "gemini" }
     if ($m.StartsWith("gemini-") -or $m.StartsWith("gemini-pro-orchestrator")) { return "gemini" }
     return $m
 }

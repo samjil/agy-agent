@@ -58,6 +58,11 @@ namespace AgyUsage
         internal Dictionary<string, int> Models = new Dictionary<string, int>();
         internal Dictionary<string, int> Efforts = new Dictionary<string, int>();
         internal Dictionary<string, long[]> ModelTokens = new Dictionary<string, long[]>();
+        internal string FirstModel = "";
+        internal string OrchestratorPlanner = "";
+        internal bool IsOrchestrator;
+        internal bool HadModelSettingChange;
+        internal bool HadDirectEditWithoutPlanExit;
         internal DateTime Last;
         internal double Dur;
     }
@@ -81,7 +86,7 @@ namespace AgyUsage
     public class Scanner
     {
         const double MaxGapSec = 1800;
-        static readonly Regex Submitted = new Regex(@"(?m)^submitted:\s*(claude_\d+_\d+)\s*$");
+        static readonly Regex Submitted = new Regex(@"(?m)^submitted:\s*((?:claude|agy)_\d+_\d+)\s*$");
         static readonly Regex CrossSessionMsg = new Regex(@"<cross-session-message\b[^>]*>([\s\S]*?)</cross-session-message>", RegexOptions.Singleline);
         static readonly Regex Reminder = new Regex(@"<system-reminder>.*?</system-reminder>", RegexOptions.Singleline);
         static readonly Regex Pasted = new Regex(@"<pasted_content[^>]*>.*?</pasted_content[^>]*>", RegexOptions.Singleline);
@@ -92,7 +97,18 @@ namespace AgyUsage
         static readonly Regex Phone = new Regex(@"0\d{1,2}[\s.-]?\d{3,4}[\s.-]?\d{4}");
         static readonly Regex Rrn = new Regex(@"\d{6}[\s-]?[1-8]\d{6}");
         static readonly Regex Digit = new Regex(@"\d");
-        static readonly Regex AgSubmitted = new Regex(@"(?m)submitted:\s*(claude_\d{9,11}_\d+)");
+        static readonly Regex AgSubmitted = new Regex(@"(?m)^submitted:\s*((?:claude|agy)_\d{9,11}_\d+)\s*$");
+        static readonly Regex SubmitTaskFileRx = new Regex(@"(?i)(?:^|[\s""'\\/}])submit-task\.ps1(?=$|[\s""';|&)])");
+        static readonly Regex SubmitTaskDirectHeadRx = new Regex(@"(?i)^(?:[^\s""';|&]*[\\/])?submit-task\.ps1$");
+        static readonly Regex PsDirectHeadRx = new Regex(@"(?i)^(?:[^\s""';|&]*[\\/])?(?:powershell|pwsh)(?:\.exe)?$");
+        static readonly Regex PsVarValueRx = new Regex(@"(?i)^\s*[""']?(?:[^\s""';|&]*[\\/])?(?:powershell|pwsh)(?:\.exe)?(?=$|[\s""'])");
+        static readonly Regex PsAssignRx = new Regex(@"^\$(?:(?:script|local|global|private):)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([\s\S]+)$");
+        static readonly Regex BashAssignTokenRx = new Regex(@"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$");
+        static readonly Regex VarRefExactRx = new Regex(@"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$");
+        static readonly Regex VarRefAnyRx = new Regex(@"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))");
+        // 명령 앞에 붙는 말(함수 정의 이름(){ · do · then · timeout N · 괄호 · 결과를 받는 대입)은 떼고 실행 위치를 본다
+        static readonly Regex StmtPrefixRx = new Regex(@"(?i)^(?:(?:function\s+)?[A-Za-z_][\w-]*\s*\(\)\s*\{\s*|[A-Za-z_]\w*=[^\s"";|&()]*\s+(?=timeout\s)|(?:do|then|else|elif|if|while|time|nohup|exec|command|!)\s+|timeout\s+(?:-\S+\s+)*\d+[smhd]?\s+|[({]\s*|(?:\$[A-Za-z_]\w*\s*=|[A-Za-z_]\w*=)\s*\$?\(\s*|\$[A-Za-z_]\w*\s*=\s*(?=(?:[^\s""';|&]*[\\/])?(?:powershell|pwsh)(?:\.exe)?(?:\s|$)))");
+        static readonly Regex ReadFileHeaderRx = new Regex(@"(?m)^(?:Showing lines \d+-\d+ of \d+|Partial read \(lines \d+-\d+ of \d+\))");
         static readonly Regex AgUserReq = new Regex(@"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>");
         static readonly Regex AgStripMeta = new Regex(@"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|CONTEXT_SUMMARY)>");
         static readonly Regex AgUserInfo = new Regex(@"<user_information>([\s\S]*?)</user_information>");
@@ -100,6 +116,8 @@ namespace AgyUsage
         static readonly Regex AgActiveWs = new Regex(@"(?m)Active Workspaces:\s*(?:\r?\n)+\s*-\s*(.+)$");
         static readonly Regex AgWatcherGoal = new Regex(@"^\s*\[1\.\s*Goal\]");
         static readonly Regex AgWatcherPrompt = new Regex(@"delegate-agy[\\/]runtime[\\/]prompts[\\/]prompt_", RegexOptions.IgnoreCase);
+        static readonly Regex AgSettingsBlock = new Regex(@"<USER_SETTINGS_CHANGE>([\s\S]*?)</USER_SETTINGS_CHANGE>", RegexOptions.Singleline);
+        static readonly Regex AgModelSetting = new Regex(@"Model Selection`\s+from\b[^\r\n<]*?\bto\s+([^\r\n<]+?)(?:\.(?:\s|$)|$)", RegexOptions.IgnoreCase);
         static readonly string[] NotQuestionPrefix = new string[] {
             "<task-notification", "<local-command-", "<command-name", "<command-message", "<system-reminder",
             "<agent-message", "<teammate-message", "This session is being continued from a previous conversation" };
@@ -236,6 +254,22 @@ namespace AgyUsage
                 if (e.Value > best) { best = e.Value; q.Effort = e.Key; }
             }
             if (q.Usage.Count > 0) { q.Calls = q.Usage.Count; }
+            if (q.IsOrchestrator)
+            {
+                string op = (q.OrchestratorPlanner ?? "").Trim();
+                if (op.StartsWith("gemini-pro-orchestrator", StringComparison.OrdinalIgnoreCase) || op.StartsWith("orchestrator:", StringComparison.OrdinalIgnoreCase))
+                {
+                    q.Model = op;
+                }
+                else if (op.Length > 0)
+                {
+                    q.Model = "orchestrator:" + op;
+                }
+                else
+                {
+                    q.Model = "orchestrator";
+                }
+            }
             q.DurSec = (int)Math.Round(q.Dur);
             q.EndTs = Iso(q.Last);
             q.ModelTokensJson = SerializeModelTokens(q.ModelTokens);
@@ -352,7 +386,7 @@ namespace AgyUsage
                         {
                             string cmd = S(D(V(b, "input")), "command");
                             string tid = S(b, "id");
-                            if (cmd != null && tid != null && cmd.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0) { submitCalls.Add(tid); }
+                            if (cmd != null && tid != null && IsSubmitTaskCommand(cmd)) { submitCalls.Add(tid); }
                         }
                     }
                 }
@@ -483,7 +517,207 @@ namespace AgyUsage
             return false;
         }
 
+        static string UnwrapCommandLine(string raw, JavaScriptSerializer js)
+        {
+            if (string.IsNullOrEmpty(raw)) { return ""; }
+            if (raw.Length >= 2 && raw[0] == '"' && raw[raw.Length - 1] == '"' && js != null)
+            {
+                try
+                {
+                    string unwrapped = js.Deserialize<string>(raw);
+                    if (unwrapped != null) { return unwrapped; }
+                }
+                catch { }
+            }
+            return raw;
+        }
+
+        static List<string> SplitShellStatements(string s)
+        {
+            List<string> list = new List<string>();
+            int start = 0;
+            bool inSingle = false;
+            bool inDouble = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\' && inDouble && i + 1 < s.Length && (s[i + 1] == '"' || s[i + 1] == '\\'))
+                {
+                    i++;
+                    continue;
+                }
+                if (c == '\'' && !inDouble) { inSingle = !inSingle; continue; }
+                if (c == '"' && !inSingle) { inDouble = !inDouble; continue; }
+                if (!inSingle && !inDouble)
+                {
+                    bool isSep = (c == '\r' || c == '\n' || c == ';' || c == '|')
+                        || (c == '&' && (i == 0 || s[i - 1] != '>'));
+                    if (isSep)
+                    {
+                        if (i > start)
+                        {
+                            string part = s.Substring(start, i - start).Trim();
+                            if (part.Length > 0) { list.Add(part); }
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
+            if (start < s.Length)
+            {
+                string tail = s.Substring(start).Trim();
+                if (tail.Length > 0) { list.Add(tail); }
+            }
+            return list;
+        }
+
+        static bool ReadShellToken(string s, int pos, out string token, out int nextPos)
+        {
+            int len = s.Length;
+            while (pos < len && char.IsWhiteSpace(s[pos])) { pos++; }
+            if (pos >= len) { token = ""; nextPos = pos; return false; }
+            StringBuilder sb = new StringBuilder();
+            bool inSingle = false;
+            bool inDouble = false;
+            while (pos < len)
+            {
+                char c = s[pos];
+                if (!inSingle && !inDouble && char.IsWhiteSpace(c)) { break; }
+                if (c == '\\' && inDouble && pos + 1 < len && (s[pos + 1] == '"' || s[pos + 1] == '\\'))
+                {
+                    sb.Append(s[pos + 1]);
+                    pos += 2;
+                    continue;
+                }
+                if (c == '\'' && !inDouble) { inSingle = !inSingle; pos++; continue; }
+                if (c == '"' && !inSingle) { inDouble = !inDouble; pos++; continue; }
+                sb.Append(c);
+                pos++;
+            }
+            token = sb.ToString();
+            nextPos = pos;
+            return true;
+        }
+
+        static string ExtractExactVarName(string token)
+        {
+            Match m = VarRefExactRx.Match(token);
+            if (!m.Success) { return null; }
+            return m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+        }
+
+        public static bool IsSubmitTaskCommand(string cmdLine)
+        {
+            if (string.IsNullOrEmpty(cmdLine)) { return false; }
+            if (cmdLine.IndexOf("submit-task.ps1", StringComparison.OrdinalIgnoreCase) < 0) { return false; }
+
+            HashSet<string> submitVars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> psVars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> stmts = SplitShellStatements(cmdLine);
+
+            for (int si = 0; si < stmts.Count; si++)
+            {
+                string stmt = stmts[si];
+                for (Match pre = StmtPrefixRx.Match(stmt); pre.Success && pre.Length > 0; pre = StmtPrefixRx.Match(stmt))
+                {
+                    stmt = stmt.Substring(pre.Length);
+                }
+                // PowerShell 변수 대입: $s = "..."
+                Match pm = PsAssignRx.Match(stmt);
+                if (pm.Success)
+                {
+                    string vName = pm.Groups[1].Value;
+                    string vVal = pm.Groups[2].Value;
+                    if (SubmitTaskFileRx.IsMatch(vVal)) { submitVars.Add(vName); }
+                    if (PsVarValueRx.IsMatch(vVal)) { psVars.Add(vName); }
+                    continue;
+                }
+
+                int pos = 0;
+                string head;
+                int nextPos;
+                if (!ReadShellToken(stmt, pos, out head, out nextPos)) { continue; }
+
+                // PowerShell dot-source 연산자(.) 또는 bash export/local/readonly 접두 처리
+                if (head == "." || head == "export" || head == "local" || head == "readonly")
+                {
+                    if (!ReadShellToken(stmt, nextPos, out head, out nextPos)) { continue; }
+                }
+
+                // bash 변수 대입(이름=값) 처리: 단독 대입이면 기록 후 다음 문장으로, 뒤에 명령이 있으면 실행 위치로 이어서 확인
+                bool onlyAssign = false;
+                while (true)
+                {
+                    Match bm = BashAssignTokenRx.Match(head);
+                    if (!bm.Success) { break; }
+                    string bName = bm.Groups[1].Value;
+                    string bVal = bm.Groups[2].Value;
+                    if (SubmitTaskFileRx.IsMatch(bVal)) { submitVars.Add(bName); }
+                    if (PsVarValueRx.IsMatch(bVal)) { psVars.Add(bName); }
+                    if (!ReadShellToken(stmt, nextPos, out head, out nextPos))
+                    {
+                        onlyAssign = true;
+                        break;
+                    }
+                }
+                if (onlyAssign) { continue; }
+
+                // 1) 실행 위치가 submit-task.ps1 직접 호출
+                if (SubmitTaskDirectHeadRx.IsMatch(head)) { return true; }
+
+                // 2) 실행 위치가 submit-task.ps1 경로를 담은 변수($s, ${s})
+                string headVar = ExtractExactVarName(head);
+                if (headVar != null && submitVars.Contains(headVar)) { return true; }
+
+                // 3) 실행 위치가 powershell/pwsh 직접 호출 또는 powershell/pwsh 를 담은 변수($P, ${P})
+                bool isPsHead = PsDirectHeadRx.IsMatch(head) || (headVar != null && psVars.Contains(headVar));
+                if (isPsHead)
+                {
+                    string rest = nextPos < stmt.Length ? stmt.Substring(nextPos) : "";
+                    if (SubmitTaskFileRx.IsMatch(rest)) { return true; }
+                    if (submitVars.Count > 0)
+                    {
+                        MatchCollection vm = VarRefAnyRx.Matches(rest);
+                        for (int vi = 0; vi < vm.Count; vi++)
+                        {
+                            string vn = vm[vi].Groups[1].Success ? vm[vi].Groups[1].Value : vm[vi].Groups[2].Value;
+                            if (submitVars.Contains(vn)) { return true; }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        static bool IsReadFileOutput(string content)
+        {
+            if (string.IsNullOrEmpty(content)) { return false; }
+            string head = content.Length > 512 ? content.Substring(0, 512) : content;
+            return ReadFileHeaderRx.IsMatch(head);
+        }
+
+        static bool IsOrchestratorHintModel(string m)
+        {
+            return string.IsNullOrEmpty(m) || m.StartsWith("gemini-pro-orchestrator", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool AllModelsMatchPlanner(Question q, string planner)
+        {
+            if (q.Models.Count == 0 || string.IsNullOrEmpty(planner)) { return false; }
+            if (planner.StartsWith("gemini-pro-orchestrator", StringComparison.OrdinalIgnoreCase)) { return false; }
+            foreach (string mk in q.Models.Keys)
+            {
+                if (!string.Equals(mk, planner, StringComparison.OrdinalIgnoreCase)) { return false; }
+            }
+            return true;
+        }
+
         public static ScanResult ScanAgyFile(string path, long startOffset, string defaultProject)
+        {
+            return ScanAgyFile(path, startOffset, defaultProject, "");
+        }
+
+        public static ScanResult ScanAgyFile(string path, long startOffset, string defaultProject, string initOrchPlanner)
         {
             Scanner sc = new Scanner();
             JavaScriptSerializer js = new JavaScriptSerializer();
@@ -493,6 +727,9 @@ namespace AgyUsage
             bool checkFirst = (startOffset == 0);
             DateTime lastQTs = DateTime.MinValue;
             bool curHadSubmitCmd = false;
+            bool curHadBgSubmit = false;
+            bool curPlanModeOff = false;
+            string curLastModel = "";
 
             using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
@@ -551,10 +788,44 @@ namespace AgyUsage
                                             string proj = ParseAgyProject(rawContent, defaultProject);
                                             sc.Start(ts, lineStart, MakePreview(reqText, hasMedia), false, proj);
                                             curHadSubmitCmd = false;
+                                            curHadBgSubmit = false;
+                                            curPlanModeOff = false;
+                                            curLastModel = "";
+
+                                            string lastTarget = "";
+                                            foreach (Match sb in AgSettingsBlock.Matches(rawContent))
+                                            {
+                                                foreach (Match sm in AgModelSetting.Matches(sb.Groups[1].Value))
+                                                {
+                                                    string tgt = sm.Groups[1].Value.Trim();
+                                                    if (tgt.Length > 0)
+                                                    {
+                                                        sc.cur.HadModelSettingChange = true;
+                                                        lastTarget = tgt;
+                                                    }
+                                                }
+                                            }
+                                            if (lastTarget.StartsWith("Orchestrator", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                sc.cur.IsOrchestrator = true;
+                                                if (lastTarget.IndexOf("Neon", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                {
+                                                    sc.cur.OrchestratorPlanner = "gemini-pro-orchestrator-neon";
+                                                }
+                                                else if (lastTarget.IndexOf("Carbon", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                {
+                                                    sc.cur.OrchestratorPlanner = "gemini-pro-orchestrator";
+                                                }
+                                                else if (lastTarget.IndexOf("Argon", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                {
+                                                    sc.cur.OrchestratorPlanner = "gemini-pro-orchestrator-argon";
+                                                }
+                                            }
                                         }
                                         else if (t == "PLANNER_RESPONSE" && sc.cur != null)
                                         {
                                             sc.Touch(ts);
+                                            curHadSubmitCmd = false;
                                             string model = S(o, "model") ?? "";
                                             long inp = N(o, "input_tokens");
                                             long cr = N(o, "cache_read_tokens");
@@ -566,6 +837,12 @@ namespace AgyUsage
                                             AddModelTokens(sc.cur.ModelTokens, model, inp, cr, outp, 1);
                                             if (!string.IsNullOrEmpty(model))
                                             {
+                                                curLastModel = model;
+                                                if (string.IsNullOrEmpty(sc.cur.FirstModel)) { sc.cur.FirstModel = model; }
+                                                if (sc.cur.IsOrchestrator && !curPlanModeOff && IsOrchestratorHintModel(sc.cur.OrchestratorPlanner))
+                                                {
+                                                    sc.cur.OrchestratorPlanner = model;
+                                                }
                                                 int mc; sc.cur.Models.TryGetValue(model, out mc); sc.cur.Models[model] = mc + 1;
                                             }
                                             long ctxNow = inp + cr;
@@ -577,12 +854,30 @@ namespace AgyUsage
                                                 {
                                                     sc.cur.HasTool = true;
                                                     Dictionary<string, object> tc = D(tcObj);
-                                                    if (tc != null && S(tc, "name") == "run_command")
+                                                    if (tc != null)
                                                     {
-                                                        string cmdLine = S(D(V(tc, "args")), "CommandLine");
-                                                        if (cmdLine != null && cmdLine.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                        string tcName = S(tc, "name") ?? "";
+                                                        if (tcName == "exit_plan_mode")
                                                         {
-                                                            curHadSubmitCmd = true;
+                                                            sc.cur.IsOrchestrator = true;
+                                                            curPlanModeOff = true;
+                                                            if (!string.IsNullOrEmpty(model)) { sc.cur.OrchestratorPlanner = model; }
+                                                        }
+                                                        else if (tcName == "enter_plan_mode")
+                                                        {
+                                                            sc.cur.IsOrchestrator = true;
+                                                        }
+                                                        else if (tcName == "edit_file" && !curPlanModeOff && !sc.cur.IsOrchestrator)
+                                                        {
+                                                            sc.cur.HadDirectEditWithoutPlanExit = true;
+                                                        }
+                                                        else if (tcName == "run_command")
+                                                        {
+                                                            string cmdLine = S(D(V(tc, "args")), "CommandLine");
+                                                            if (cmdLine != null && IsSubmitTaskCommand(UnwrapCommandLine(cmdLine, js)))
+                                                            {
+                                                                curHadSubmitCmd = true;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -591,10 +886,43 @@ namespace AgyUsage
                                         else if ((t == "GENERIC" || t == "SYSTEM_MESSAGE") && sc.cur != null)
                                         {
                                             sc.Touch(ts);
-                                            if (curHadSubmitCmd)
+                                            string sysContent = S(o, "content") ?? "";
+                                            if (t == "SYSTEM_MESSAGE")
                                             {
-                                                string content = S(o, "content") ?? "";
-                                                foreach (Match sm in AgSubmitted.Matches(content.Replace("\r", "")))
+                                                if (sysContent.IndexOf("Plan mode is off: this turn runs on the execution model", StringComparison.Ordinal) >= 0)
+                                                {
+                                                    sc.cur.IsOrchestrator = true;
+                                                    curPlanModeOff = true;
+                                                    if (IsOrchestratorHintModel(sc.cur.OrchestratorPlanner))
+                                                    {
+                                                        string pm = !string.IsNullOrEmpty(sc.cur.FirstModel) ? sc.cur.FirstModel : curLastModel;
+                                                        if (!string.IsNullOrEmpty(pm)) { sc.cur.OrchestratorPlanner = pm; }
+                                                    }
+                                                }
+                                                else if (sysContent.IndexOf("[plan review] Plan mode is on: this turn runs on the planning model", StringComparison.Ordinal) >= 0)
+                                                {
+                                                    sc.cur.IsOrchestrator = true;
+                                                    curPlanModeOff = false;
+                                                }
+                                            }
+                                            if (t == "GENERIC" && curHadSubmitCmd)
+                                            {
+                                                if (sysContent.IndexOf("Tool is running as a background task", StringComparison.Ordinal) >= 0)
+                                                {
+                                                    curHadBgSubmit = true;
+                                                }
+                                                if (!IsReadFileOutput(sysContent))
+                                                {
+                                                    foreach (Match sm in AgSubmitted.Matches(sysContent.Replace("\r", "")))
+                                                    {
+                                                        string tid = sm.Groups[1].Value;
+                                                        if (!sc.cur.TaskIds.Contains(tid)) { sc.cur.TaskIds.Add(tid); }
+                                                    }
+                                                }
+                                            }
+                                            else if (t == "SYSTEM_MESSAGE" && curHadBgSubmit)
+                                            {
+                                                foreach (Match sm in AgSubmitted.Matches(sysContent.Replace("\r", "")))
                                                 {
                                                     string tid = sm.Groups[1].Value;
                                                     if (!sc.cur.TaskIds.Contains(tid)) { sc.cur.TaskIds.Add(tid); }
@@ -613,6 +941,65 @@ namespace AgyUsage
                     pos += n;
                 }
             }
+
+            // Forward pass: propagate active Orchestrator planner across pure-question/read-only turns
+            string activePlanner = (initOrchPlanner ?? "").Trim();
+            for (int i = 0; i < sc.result.Questions.Count; i++)
+            {
+                Question q = sc.result.Questions[i];
+                if (q.HadModelSettingChange && !q.IsOrchestrator)
+                {
+                    activePlanner = "";
+                }
+                if (q.IsOrchestrator)
+                {
+                    if (!IsOrchestratorHintModel(q.OrchestratorPlanner))
+                    {
+                        activePlanner = q.OrchestratorPlanner;
+                    }
+                    else if (!string.IsNullOrEmpty(activePlanner))
+                    {
+                        q.OrchestratorPlanner = activePlanner;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(activePlanner))
+                {
+                    if (!q.HadDirectEditWithoutPlanExit && AllModelsMatchPlanner(q, activePlanner))
+                    {
+                        q.IsOrchestrator = true;
+                        q.OrchestratorPlanner = activePlanner;
+                    }
+                    else
+                    {
+                        activePlanner = "";
+                    }
+                }
+            }
+
+            // Backward pass: propagate Orchestrator planner back within the same settings segment
+            string backPlanner = "";
+            for (int i = sc.result.Questions.Count - 1; i >= 0; i--)
+            {
+                Question q = sc.result.Questions[i];
+                if (q.IsOrchestrator)
+                {
+                    backPlanner = !IsOrchestratorHintModel(q.OrchestratorPlanner) ? q.OrchestratorPlanner : "";
+                    if (q.HadModelSettingChange) { backPlanner = ""; }
+                }
+                else if (!string.IsNullOrEmpty(backPlanner))
+                {
+                    if (!q.HadModelSettingChange && !q.HadDirectEditWithoutPlanExit && AllModelsMatchPlanner(q, backPlanner))
+                    {
+                        q.IsOrchestrator = true;
+                        q.OrchestratorPlanner = backPlanner;
+                    }
+                    else
+                    {
+                        backPlanner = "";
+                    }
+                }
+            }
+
             foreach (Question q in sc.result.Questions) { Finish(q); }
             int count = sc.result.Questions.Count;
             sc.result.NextOffset = count > 0 ? sc.result.Questions[count - 1].Offset : lineStart;
@@ -628,6 +1015,7 @@ namespace AgyUsage
             DateTime firstDt = DateTime.MaxValue;
             DateTime lastDt = DateTime.MinValue;
             bool curHadSubmitCmd = false;
+            bool curHadBgSubmit = false;
 
             Action<MemoryStream> processLine = (ln) =>
             {
@@ -637,7 +1025,8 @@ namespace AgyUsage
                 bool maybeInteresting =
                     text.IndexOf("PLANNER_RESPONSE", StringComparison.Ordinal) >= 0 ||
                     text.IndexOf("USER_INPUT", StringComparison.Ordinal) >= 0 ||
-                    (curHadSubmitCmd && (text.IndexOf("GENERIC", StringComparison.Ordinal) >= 0 || text.IndexOf("SYSTEM_MESSAGE", StringComparison.Ordinal) >= 0));
+                    (curHadSubmitCmd && text.IndexOf("GENERIC", StringComparison.Ordinal) >= 0) ||
+                    (curHadBgSubmit && text.IndexOf("SYSTEM_MESSAGE", StringComparison.Ordinal) >= 0);
                 if (!maybeInteresting) { return; }
 
                 Dictionary<string, object> o = null;
@@ -657,9 +1046,11 @@ namespace AgyUsage
                         if (ts > lastDt) { lastDt = ts; }
                     }
                     curHadSubmitCmd = false;
+                    curHadBgSubmit = false;
                 }
                 else if (otype == "PLANNER_RESPONSE")
                 {
+                    curHadSubmitCmd = false;
                     if (hasTs)
                     {
                         if (ts < firstDt) { firstDt = ts; }
@@ -686,7 +1077,7 @@ namespace AgyUsage
                             if (tc != null && S(tc, "name") == "run_command")
                             {
                                 string cmdLine = S(D(V(tc, "args")), "CommandLine");
-                                if (cmdLine != null && cmdLine.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0)
+                                if (cmdLine != null && IsSubmitTaskCommand(UnwrapCommandLine(cmdLine, js)))
                                 {
                                     curHadSubmitCmd = true;
                                 }
@@ -694,7 +1085,28 @@ namespace AgyUsage
                         }
                     }
                 }
-                else if ((otype == "GENERIC" || otype == "SYSTEM_MESSAGE") && curHadSubmitCmd)
+                else if (otype == "GENERIC" && curHadSubmitCmd)
+                {
+                    string content = S(o, "content") ?? "";
+                    if (content.IndexOf("Tool is running as a background task", StringComparison.Ordinal) >= 0)
+                    {
+                        curHadBgSubmit = true;
+                    }
+                    if (!IsReadFileOutput(content))
+                    {
+                        foreach (Match sm in AgSubmitted.Matches(content.Replace("\r", "")))
+                        {
+                            string tid = sm.Groups[1].Value;
+                            if (!res.TaskIds.Contains(tid)) { res.TaskIds.Add(tid); }
+                            if (hasTs)
+                            {
+                                if (ts < firstDt) { firstDt = ts; }
+                                if (ts > lastDt) { lastDt = ts; }
+                            }
+                        }
+                    }
+                }
+                else if (otype == "SYSTEM_MESSAGE" && curHadBgSubmit)
                 {
                     string content = S(o, "content") ?? "";
                     foreach (Match sm in AgSubmitted.Matches(content.Replace("\r", "")))
@@ -808,7 +1220,7 @@ namespace AgyUsage
                                 {
                                     string cmd = S(D(V(b, "input")), "command");
                                     string tid = S(b, "id");
-                                    if (cmd != null && tid != null && cmd.IndexOf("submit-task", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    if (cmd != null && tid != null && IsSubmitTaskCommand(cmd))
                                     {
                                         submitCalls.Add(tid);
                                         if (hasTs)
@@ -1359,8 +1771,21 @@ WHERE session LIKE 'agy:%'
                     $hasSubagents = ($childTps.Count -gt 0)
                     $offset = if (-not $hasSubagents -and $k -and $k.Offset -le $fi.Length) { [long]$k.Offset } else { [long]0 }
                     $defProj = if ($agProjectMap.ContainsKey($convId)) { [string]$agProjectMap[$convId] } else { "" }
+                    $session = "agy:" + $convId
+                    $initOrchPlanner = ""
+                    if ($offset -gt 0) {
+                        try {
+                            $prevRows = @($db.Query("SELECT claude_model FROM usage_questions WHERE session = ? ORDER BY q_ts DESC LIMIT 1", [object[]]@($session)))
+                            if ($prevRows.Count -gt 0) {
+                                $prevMod = [string]$prevRows[0]['claude_model']
+                                if ($prevMod -match '^(?i)orchestrator:(.+)$') {
+                                    $initOrchPlanner = $Matches[1].Trim()
+                                }
+                            }
+                        } catch {}
+                    }
                     $res = $null
-                    try { $res = [AgyUsage.Scanner]::ScanAgyFile($tp, $offset, $defProj) } catch { continue }
+                    try { $res = [AgyUsage.Scanner]::ScanAgyFile($tp, $offset, $defProj, $initOrchPlanner) } catch { continue }
 
                     if ($hasSubagents -and $res.Questions.Count -gt 0) {
                         foreach ($ctp in $childTps) {
@@ -1382,7 +1807,6 @@ WHERE session LIKE 'agy:%'
                         }
                     }
 
-                    $session = "agy:" + $convId
                     $firstPreview = if ($res.Questions.Count -gt 0) { [string]$res.Questions[0].Preview } else { "" }
                     $hasDelegateInRes = (@($res.Questions | Where-Object { $_.TaskIds.Count -gt 0 }).Count -gt 0)
                     if ($isCliBrain -and $res.Questions.Count -gt 0 -and -not $hasDelegateInRes -and (

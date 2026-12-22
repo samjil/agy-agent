@@ -24517,7 +24517,7 @@ function getAgyModelShortName(model) {
   if (/^gemini-helium\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "helium (Text) (API)";
   if (/^gemini-helium\s*\(API\)$/i.test(m)) return "helium (API)";
   if (/^gemini-4-hydrogen\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "4-hydrogen (Text) (API)";
-  if (/^(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-(?:latest|09-2026)(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
+  if (/^(?:gemini-4-hydrogen\s*\(API\)|(?:antigravity-preview-09-2026|antigravity-agent|antigravity-preview-latest)(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
   let match = m.match(/^gemini-(decision-[12]|3\.5-flash-lite)$/i);
   if (match) return `${match[1].toLowerCase()} (API)`;
   if (/^gemini-helium(?:-tiered)?-xhigh$/i.test(m)) return "helium-extra";
@@ -24531,6 +24531,12 @@ function getAgyModelShortName(model) {
   if (match) return `4-${match[1].toLowerCase()}-${match[2].toLowerCase()}`;
   match = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$/i);
   if (match) return `4-${match[1].toLowerCase()}${match[2] ? " (API)" : ""}`;
+  match = m.match(/^orchestrator:(.+)$/i);
+  if (match) {
+    const inner = match[1].trim();
+    const innerShort = /^claude-/i.test(inner) ? inner.replace(/^claude-/i, "").replace(/-\d{8}$/, "") : getAgyModelShortName(inner);
+    return innerShort ? `orchestrator (${innerShort})` : "orchestrator";
+  }
   if (/^gemini-pro-orchestrator-neon$/i.test(m)) return "orchestrator-neon";
   if (/^gemini-pro-orchestrator$/i.test(m)) return "orchestrator-carbon";
   if (/^gemini-pro-orchestrator-argon$/i.test(m)) return "orchestrator-argon";

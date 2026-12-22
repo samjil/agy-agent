@@ -235,6 +235,7 @@ function Resolve-GeminiAtomicTierDecision($Signals, [bool]$HasFolder, [string[]]
 
     $candidates = @()
     $branchConf = 0.0
+    $gateConf = 0.0
 
     if ($isRead) {
         if ($deep -ge 0.55 -or $depth -ge 2.0) {
@@ -251,17 +252,29 @@ function Resolve-GeminiAtomicTierDecision($Signals, [bool]$HasFolder, [string[]]
         } else {
             $branchConf = (0.35 * [double]$Signals.IsReadOnlyConf) + (0.30 * [double]$Signals.NeedsDeepConsultationConf) + (0.35 * [double]$Signals.ReasoningDepthConf)
         }
+        $gateConf = $branchConf
     } else {
         if ($plan -ge 0.60) {
+            $planConf = [double]$Signals.NeedsAutonomousPlanningConf
             if ($depth -ge 2.30 -or $deep -ge 0.65) {
                 $candidates = @("feature-carbon", "feature", "build-hard", "build-high", "build")
+                $carbonTriggerConf = if ($depth -ge 2.30 -and $deep -ge 0.65) {
+                    [Math]::Max([double]$Signals.ReasoningDepthConf, [double]$Signals.NeedsDeepConsultationConf)
+                } elseif ($depth -ge 2.30) {
+                    [double]$Signals.ReasoningDepthConf
+                } else {
+                    [double]$Signals.NeedsDeepConsultationConf
+                }
+                $gateConf = [Math]::Min($planConf, $carbonTriggerConf)
             } else {
                 $candidates = @("feature", "feature-carbon", "build-hard", "build-high", "build")
+                $gateConf = $planConf
             }
             $branchConf = (0.35 * [double]$Signals.IsReadOnlyConf) + (0.35 * [double]$Signals.NeedsAutonomousPlanningConf) + (0.30 * [double]$Signals.ReasoningDepthConf)
         } elseif ($deep -ge 0.70 -and $depth -ge 2.55) {
             $candidates = @("deep", "think-carbon", "build-hard", "build-high", "build")
             $branchConf = (0.30 * [double]$Signals.IsReadOnlyConf) + (0.35 * [double]$Signals.NeedsDeepConsultationConf) + (0.35 * [double]$Signals.ReasoningDepthConf)
+            $gateConf = [Math]::Min([double]$Signals.NeedsDeepConsultationConf, [double]$Signals.ReasoningDepthConf)
         } else {
             if ($depth -lt 1.35) {
                 $candidates = @("build", "build-high", "build-hard", "quick")
@@ -273,10 +286,12 @@ function Resolve-GeminiAtomicTierDecision($Signals, [bool]$HasFolder, [string[]]
                 $candidates = @("deep", "build-hard", "build-high", "build")
             }
             $branchConf = (0.30 * [double]$Signals.IsReadOnlyConf) + (0.20 * [double]$Signals.NeedsAutonomousPlanningConf) + (0.50 * [double]$Signals.ReasoningDepthConf)
+            $gateConf = [double]$Signals.ReasoningDepthConf
         }
     }
 
     $branchConf = [Math]::Round([Math]::Max(0.0, [Math]::Min(1.0, $branchConf)), 4)
+    $gateConf   = [Math]::Round([Math]::Max(0.0, [Math]::Min(1.0, $gateConf)), 4)
     $matchedTier = ""
     foreach ($cand in $candidates) {
         foreach ($at in @($AllowedTiers)) {
@@ -289,10 +304,11 @@ function Resolve-GeminiAtomicTierDecision($Signals, [bool]$HasFolder, [string[]]
     }
 
     return @{
-        Tier       = $matchedTier
-        IdealTier  = if ($candidates.Count -gt 0) { [string]$candidates[0] } else { "" }
-        Engine     = $engine
-        Confidence = $branchConf
+        Tier           = $matchedTier
+        IdealTier      = if ($candidates.Count -gt 0) { [string]$candidates[0] } else { "" }
+        Engine         = $engine
+        Confidence     = $branchConf
+        GateConfidence = $gateConf
     }
 }
 
@@ -321,11 +337,28 @@ function Resolve-GeminiRequestedTierRefinement {
     }
 
     $decTier = ([string]$DecisionResult.Tier).Trim().ToLowerInvariant()
-    $conf = if ($DecisionResult.Contains('Confidence')) { [double]$DecisionResult.Confidence } else { 0.0 }
+    $conf = if ($DecisionResult -is [System.Collections.IDictionary]) {
+        if ($DecisionResult.Contains('Confidence') -and $null -ne $DecisionResult['Confidence']) { [double]$DecisionResult['Confidence'] } else { 0.0 }
+    } elseif ($DecisionResult.PSObject.Properties['Confidence'] -and $null -ne $DecisionResult.Confidence) {
+        [double]$DecisionResult.Confidence
+    } else { 0.0 }
+    $gateConf = if ($DecisionResult -is [System.Collections.IDictionary]) {
+        if ($DecisionResult.Contains('GateConfidence') -and $null -ne $DecisionResult['GateConfidence']) { [double]$DecisionResult['GateConfidence'] } else { 0.0 }
+    } elseif ($DecisionResult.PSObject.Properties['GateConfidence'] -and $null -ne $DecisionResult.GateConfidence) {
+        [double]$DecisionResult.GateConfidence
+    } else { 0.0 }
 
     $finalTier = $req
     $specialistTiers = @("feature", "feature-carbon", "think", "think-carbon", "deep")
     $writeLadder = @("build", "build-high", "build-hard", "feature", "feature-carbon", "deep")
+    $writeRank = @{
+        "build"          = 0
+        "build-high"     = 1
+        "build-hard"     = 2
+        "feature"        = 3
+        "deep"           = 3
+        "feature-carbon" = 4
+    }
 
     if ($req -in $specialistTiers) {
         if ($req -eq "think" -and $decTier -eq "think-carbon" -and $conf -ge 0.70) {
@@ -339,8 +372,26 @@ function Resolve-GeminiRequestedTierRefinement {
         }
     } elseif ($req -in @("build", "build-high", "build-hard")) {
         if ($decTier -in $writeLadder) {
-            if ($req -eq "build-hard" -and $decTier -in @("build", "build-high") -and $conf -lt 0.70) {
-                $finalTier = $req
+            $reqRank = [int]$writeRank[$req]
+            $decRank = [int]$writeRank[$decTier]
+            if ($decRank -gt $reqRank) {
+                if ($conf -ge 0.70 -and $gateConf -ge 0.60) {
+                    if ($req -eq "build") {
+                        $finalTier = "build-high"
+                    } elseif ($req -eq "build-high") {
+                        $finalTier = "build-hard"
+                    } elseif ($req -eq "build-hard") {
+                        $finalTier = if ($decTier -eq "feature-carbon") { "feature" } else { $decTier }
+                    }
+                } else {
+                    $finalTier = $req
+                }
+            } elseif ($decRank -lt $reqRank) {
+                if ($req -eq "build-hard" -and $decTier -in @("build", "build-high") -and $conf -lt 0.70) {
+                    $finalTier = $req
+                } else {
+                    $finalTier = $decTier
+                }
             } else {
                 $finalTier = $decTier
             }
@@ -373,17 +424,18 @@ function Invoke-GeminiTierDecision {
     )
 
     $result = [ordered]@{
-        Ok            = $false
-        Model         = "gemini-decision-2"
-        Tier          = ""
-        Engine        = "helium"
-        Confidence    = 0.0
-        Probabilities = @{}
-        Signals       = @{}
-        Reason        = ""
-        HttpCode      = 0
-        Error         = ""
-        TotalTokens   = $null
+        Ok             = $false
+        Model          = "gemini-decision-2"
+        Tier           = ""
+        Engine         = "helium"
+        Confidence     = 0.0
+        GateConfidence = 0.0
+        Probabilities  = @{}
+        Signals        = @{}
+        Reason         = ""
+        HttpCode       = 0
+        Error          = ""
+        TotalTokens    = $null
     }
 
     $decisionModel = "gemini-decision-2"
@@ -536,6 +588,7 @@ function Invoke-GeminiTierDecision {
         $composed = Resolve-GeminiAtomicTierDecision $signals $HasFolder @($cleanTiers.ToArray())
         $result.Engine = [string]$composed.Engine
         $result.Confidence = [double]$composed.Confidence
+        $result.GateConfidence = [double]$composed.GateConfidence
 
         if (-not $composed.Tier) {
             $result.Reason = "invalid_tier"
@@ -591,6 +644,7 @@ function Write-GeminiTierDecisionRecord {
         $engine = ""
         $model = "gemini-decision-2"
         $conf = 0.0
+        $gateConf = 0.0
         $ok = $false
         $reason = ""
         $httpCode = 0
@@ -618,6 +672,8 @@ function Write-GeminiTierDecisionRecord {
             if ($null -ne $vMod -and -not [string]::IsNullOrWhiteSpace([string]$vMod)) { $model = [string]$vMod }
             $vConf = & $getField $Result 'Confidence'
             if ($null -ne $vConf) { $conf = [double]$vConf }
+            $vGateConf = & $getField $Result 'GateConfidence'
+            if ($null -ne $vGateConf) { $gateConf = [double]$vGateConf }
             $vOk = & $getField $Result 'Ok'
             if ($null -ne $vOk) { $ok = [bool]$vOk }
             $vReason = & $getField $Result 'Reason'
@@ -645,9 +701,10 @@ function Write-GeminiTierDecisionRecord {
             requested   = [string]$Requested
             decided     = $finalDecided
             raw_decided = $decided
-            engine      = $finalEngine
-            confidence  = $conf
-            ok          = $ok
+            engine          = $finalEngine
+            confidence      = $conf
+            gate_confidence = $gateConf
+            ok              = $ok
             reason      = $reason
             http_code   = $httpCode
             error       = $errText

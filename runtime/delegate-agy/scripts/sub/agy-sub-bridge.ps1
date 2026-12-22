@@ -1401,6 +1401,15 @@ function Select-AgySubSlotOrder($SubCfg, [string]$BridgeRoot, [string[]]$Cwds = 
     return $sorted
 }
 
+# 부계정 잔여 한도가 안전선 아래일 때 주계정이 대신 나설 수 있는지 판정한다.
+function Test-AgyPrimaryCanRescueSub([bool]$HasPrimary, [double]$PrimaryRemPct, [double]$SubRemPct, [bool]$IsAgyCaller) {
+    if (-not $HasPrimary) { return $false }
+    $gap = $PrimaryRemPct - $SubRemPct
+    if ($PrimaryRemPct -ge 40.0 -and $gap -ge 25.0) { return $true }
+    if ((-not $IsAgyCaller) -and $SubRemPct -lt 5.0 -and $PrimaryRemPct -ge 20.0 -and $gap -ge 10.0) { return $true }
+    return $false
+}
+
 function Get-AgyAccountRouteOrder {
     param(
         $SubCfg = $null,
@@ -1645,7 +1654,7 @@ function Get-AgyAccountRouteOrder {
             $sRem = [double]$sc.QuotaRemainingPct
             if ($sRem -gt $maxSubRem) { $maxSubRem = $sRem }
             if ([bool]$sc.ExpiringSoon) { $anySubExpiring = $true }
-            $canPriRescueThis = ($hasPri -and $priRemVal -ge 40.0 -and (($priRemVal - $sRem) -ge 25.0))
+            $canPriRescueThis = Test-AgyPrimaryCanRescueSub $hasPri $priRemVal $sRem $isAgyCaller
             $isHealthyHeadroom = ($sRem -ge $safeSubFloorPct) -or (-not $canPriRescueThis)
             if ($isHealthyHeadroom) {
                 $healthySubCount++
@@ -1680,7 +1689,7 @@ function Get-AgyAccountRouteOrder {
                 }
             } else {
                 $sRem = [double]$c.QuotaRemainingPct
-                $canPriRescue = ($hasPri -and $priRemVal -ge 40.0 -and (($priRemVal - $sRem) -ge 25.0))
+                $canPriRescue = Test-AgyPrimaryCanRescueSub $hasPri $priRemVal $sRem $isAgyCaller
                 $hasSafeHeadroom = ($sRem -ge $safeSubFloorPct) -or (-not $canPriRescue)
                 if (-not $hasSafeHeadroom) {
                     $prioGroup = 4

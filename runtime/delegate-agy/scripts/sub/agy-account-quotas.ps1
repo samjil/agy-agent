@@ -658,7 +658,7 @@ function Get-AgyAccountQuotasSnapshot {
             $lay = Get-AgySubSlotLayout $bridgeRoot $sid
 
             $shortLbl = if ($sid -match '^sub(\d+)$') { "A$($Matches[1])" } else { $sid }
-            $dispLbl = if ($sid -match '^sub(\d+)$') { "Agy 부$($Matches[1])" } else { ([string](Get-AgyAccountProp $slot "Label" $sid)).Trim() }
+            $dispLbl = if ($sid -match '^sub(\d+)$') { "Agy Sub$($Matches[1])" } else { ([string](Get-AgyAccountProp $slot "Label" $sid)).Trim() }
             if (-not $dispLbl) { $dispLbl = $sid }
 
             $sq = Read-AgyAccountQuotaJson $lay.QuotaFile

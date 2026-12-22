@@ -246,7 +246,9 @@ function Initialize-AgySqlite {
 #   31: tasks 에 실행기(runner) 열 추가 ("acp" | "print" | "acp->print"). 기존 행은 NULL 유지.
 #   32: Claude 서브에이전트 위임 연결 및 peer 턴 질문 수집을 반영하도록 usage_files 의 Claude 세션 행을 1회 비워 재수집한다.
 #   33: tasks 에 컨텍스트 창 크기(context_size, ACP usage_update size) 추가. usage_files 는 비우지 않는다.
-$script:AgyDbSchemaVersion = 33
+#   34: Antigravity Orchestrator(계획/실행 2단계 모델) 세션의 정확한 모델 표기(orchestrator:<planner>) 반영을 위해 usage_files 의 transcript.jsonl 행을 1회 비워 재수집한다.
+#   35: Antigravity 위임 ID 오탐 방지(submit-task 명령 판별 · 스텝별 초기화)를 반영하도록 usage_files 의 transcript.jsonl 행을 1회 비워 재수집한다.
+$script:AgyDbSchemaVersion = 35
 $script:AgyDbSchemaSql = @(
     "CREATE TABLE IF NOT EXISTS tasks (
         task_id TEXT PRIMARY KEY NOT NULL,
@@ -416,7 +418,7 @@ function Initialize-AgyDbSchema($Db, [string]$Path = "") {
         if ($clearUsageFiles) {
             [void]$Db.Execute("DELETE FROM usage_files", $null)
         } else {
-            if ($clearAgyUsageFiles) {
+            if ($clearAgyUsageFiles -or ($curVer -ge 29 -and $curVer -lt 35)) {
                 [void]$Db.Execute("DELETE FROM usage_files WHERE path LIKE '%transcript.jsonl'", $null)
             }
             if ($curVer -ge 28 -and $curVer -lt 32) {

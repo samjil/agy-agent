@@ -4269,7 +4269,7 @@ function getAgyModelShortName(model) {
   if (/^gemini-helium\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "helium (Text) (API)";
   if (/^gemini-helium\s*\(API\)$/i.test(m)) return "helium (API)";
   if (/^gemini-4-hydrogen\s*\(Text\)(?:\s*\(API\))?$/i.test(m)) return "4-hydrogen (Text) (API)";
-  if (/^(?:gemini-4-hydrogen\s*\(API\)|antigravity-preview-(?:latest|09-2026)(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
+  if (/^(?:gemini-4-hydrogen\s*\(API\)|(?:antigravity-preview-09-2026|antigravity-agent|antigravity-preview-latest)(?:\s*\(API\))?)$/i.test(m)) return "4-hydrogen (API)";
   let match2 = m.match(/^gemini-(decision-[12]|3\.5-flash-lite)$/i);
   if (match2) return `${match2[1].toLowerCase()} (API)`;
   if (/^gemini-helium(?:-tiered)?-xhigh$/i.test(m)) return "helium-extra";
@@ -4283,6 +4283,12 @@ function getAgyModelShortName(model) {
   if (match2) return `4-${match2[1].toLowerCase()}-${match2[2].toLowerCase()}`;
   match2 = m.match(/^gemini-4-(hydrogen|neon|carbon|argon)(\s*\(API\))?$/i);
   if (match2) return `4-${match2[1].toLowerCase()}${match2[2] ? " (API)" : ""}`;
+  match2 = m.match(/^orchestrator:(.+)$/i);
+  if (match2) {
+    const inner = match2[1].trim();
+    const innerShort = /^claude-/i.test(inner) ? inner.replace(/^claude-/i, "").replace(/-\d{8}$/, "") : getAgyModelShortName(inner);
+    return innerShort ? `orchestrator (${innerShort})` : "orchestrator";
+  }
   if (/^gemini-pro-orchestrator-neon$/i.test(m)) return "orchestrator-neon";
   if (/^gemini-pro-orchestrator$/i.test(m)) return "orchestrator-carbon";
   if (/^gemini-pro-orchestrator-argon$/i.test(m)) return "orchestrator-argon";
@@ -4321,65 +4327,82 @@ function resolveAgyCallerSameLevelSpec(config2, available = [], callerMeta = nul
   let targetTier = "";
   let customChain = [];
   if (srcClient.toLowerCase() === "antigravity" && normModel) {
+    const orchMatch = normModel.match(/^orchestrator:(.+)$/);
+    const innerOrch = orchMatch ? orchMatch[1].trim() : "";
+    let effectiveNorm = normModel;
     if (!reqTrim) {
       if (curTierLower === "quick") return null;
-      switch (normModel) {
-        case "gemini-helium-low":
-        case "gemini-4-hydrogen-low":
-          targetTier = "quick";
-          break;
-        case "gemini-helium-medium":
-        case "gemini-4-hydrogen-medium":
-          targetTier = "build";
-          break;
-        case "gemini-helium-high":
-        case "gemini-4-hydrogen-high":
-          targetTier = "build-high";
-          break;
-        case "gemini-helium-xhigh":
-        case "gemini-4-hydrogen-xhigh":
-          targetTier = "build-high";
-          customChain = ["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium"];
-          break;
-        case "gemini-4-neon-low":
-          targetTier = "build-hard";
-          customChain = ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-helium-high"];
-          break;
-        case "gemini-4-neon-medium":
-          targetTier = "build-hard";
-          break;
-        case "gemini-4-neon-high":
-          targetTier = "think";
-          break;
-        case "gemini-4-neon-xhigh":
-          targetTier = "deep";
-          break;
-        case "gemini-pro-orchestrator-neon":
-          targetTier = "feature";
-          break;
-        case "gemini-pro-orchestrator":
+      if (innerOrch) {
+        if (innerOrch.startsWith("gemini-4-carbon")) {
           targetTier = "feature-carbon";
-          break;
-        case "gemini-4-carbon-low":
-        case "gemini-4-carbon-medium":
-          targetTier = "think-carbon";
-          customChain = [normModel, "gemini-4-carbon-high", "gemini-4-neon-high"];
-          break;
-        case "gemini-4-carbon-high":
-          targetTier = "think-carbon";
-          break;
+        } else if (innerOrch.startsWith("gemini-4-neon")) {
+          targetTier = "feature";
+        } else {
+          effectiveNorm = innerOrch;
+        }
+      }
+      if (!targetTier) {
+        switch (effectiveNorm) {
+          case "gemini-helium-low":
+          case "gemini-4-hydrogen-low":
+            targetTier = "quick";
+            break;
+          case "gemini-helium-medium":
+          case "gemini-4-hydrogen-medium":
+            targetTier = "build";
+            break;
+          case "gemini-helium-high":
+          case "gemini-4-hydrogen-high":
+            targetTier = "build-high";
+            break;
+          case "gemini-helium-xhigh":
+          case "gemini-4-hydrogen-xhigh":
+            targetTier = "build-high";
+            customChain = ["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium"];
+            break;
+          case "gemini-4-neon-low":
+            targetTier = "build-hard";
+            customChain = ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-helium-high"];
+            break;
+          case "gemini-4-neon-medium":
+            targetTier = "build-hard";
+            break;
+          case "gemini-4-neon-high":
+            targetTier = "think";
+            break;
+          case "gemini-4-neon-xhigh":
+            targetTier = "deep";
+            break;
+          case "gemini-pro-orchestrator-neon":
+            targetTier = "feature";
+            break;
+          case "gemini-pro-orchestrator":
+            targetTier = "feature-carbon";
+            break;
+          case "orchestrator":
+            targetTier = "feature";
+            break;
+          case "gemini-4-carbon-low":
+          case "gemini-4-carbon-medium":
+            targetTier = "think-carbon";
+            customChain = [effectiveNorm, "gemini-4-carbon-high", "gemini-4-neon-high"];
+            break;
+          case "gemini-4-carbon-high":
+            targetTier = "think-carbon";
+            break;
+        }
       }
     } else if (curTierLower === "build") {
-      if (normModel === "gemini-helium-xhigh" || normModel === "gemini-4-hydrogen-xhigh" || normModel === "gemini-4-neon-xhigh") {
+      if (normModel === "gemini-helium-xhigh" || normModel === "gemini-4-hydrogen-xhigh" || normModel === "gemini-4-neon-xhigh" || innerOrch === "gemini-4-neon-xhigh") {
         targetTier = "build-high";
         customChain = ["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium"];
-      } else if (/-(high|xhigh)$/.test(normModel) || normModel.startsWith("gemini-pro-orchestrator")) {
+      } else if (/-(high|xhigh)$/.test(normModel) || normModel.startsWith("gemini-pro-orchestrator") || normModel.startsWith("orchestrator")) {
         targetTier = "build-high";
       }
     } else if (curTierLower === "build-hard") {
-      if (normModel === "gemini-4-neon-xhigh") {
+      if (normModel === "gemini-4-neon-xhigh" || innerOrch === "gemini-4-neon-xhigh") {
         targetTier = "deep";
-      } else if (normModel === "gemini-4-neon-high" || normModel === "gemini-4-carbon-high" || normModel.startsWith("gemini-pro-orchestrator")) {
+      } else if (normModel === "gemini-4-neon-high" || normModel === "gemini-4-carbon-high" || normModel.startsWith("gemini-pro-orchestrator") || normModel.startsWith("orchestrator")) {
         targetTier = "think";
       }
     }
@@ -4403,6 +4426,9 @@ function resolveAgyCallerSameLevelSpec(config2, available = [], callerMeta = nul
 function getAgyQuotaGroup(model) {
   const m = psString(model).trim().toLowerCase();
   if (!m) return "";
+  const orchMatch = m.match(/^orchestrator:(.+)$/);
+  if (orchMatch) return getAgyQuotaGroup(orchMatch[1]);
+  if (m === "orchestrator") return "gemini";
   if (m.startsWith("gemini-") || m.startsWith("gemini-pro-orchestrator")) return "gemini";
   return m;
 }
@@ -28978,7 +29004,7 @@ async function getAgyAccountQuotasSnapshot(opts) {
       const lay = getAgySubSlotLayout(bridgeRoot, sid, opts.computerName);
       const subMatch = /^sub(\d+)$/i.exec(sid);
       const shortLbl = subMatch ? `A${subMatch[1]}` : sid;
-      const dispLbl = subMatch ? `Agy \uBD80${subMatch[1]}` : slot.label.trim() || sid;
+      const dispLbl = subMatch ? `Agy Sub${subMatch[1]}` : slot.label.trim() || sid;
       let sq = readJsonFileRetry(lay.quotaFile);
       const sStObj = readJsonFileRetry(lay.stateFile);
       const isAuthReq = sq !== null && Boolean(getPropCI(sq, "auth_required", false)) || sStObj !== null && Boolean(getPropCI(sStObj, "auth_required", false));
@@ -33313,8 +33339,26 @@ async function getPendingDelegations(opts) {
           if (accountNote) item.account_note = accountNote;
           const apiWait = nonEmptyString(claim2.api_wait);
           if (apiWait) item.api_wait = apiWait;
+          const apiTried = nonEmptyString(claim2.api_tried);
           const tried = nonEmptyString(claim2.tried);
-          if (tried) item.tried_models = tried;
+          if (apiTried) {
+            const chain = [apiTried];
+            if (tried) {
+              for (const part of tried.split("->")) {
+                const trimmed = part.trim();
+                if (trimmed && trimmed !== apiTried) {
+                  chain.push(trimmed);
+                }
+              }
+            }
+            const curModel = nonEmptyString(item.model);
+            if (curModel && !chain.includes(curModel)) {
+              chain.push(curModel);
+            }
+            item.tried_models = chain.join(" -> ");
+          } else if (tried) {
+            item.tried_models = tried;
+          }
           const probeState = nonEmptyString(claim2.probe_state);
           if (probeState) item.probe_state = probeState;
           const probeSince = nonEmptyString(claim2.probe_since);
@@ -35572,7 +35616,7 @@ function formatAccountLabel(id, slotLabel) {
   if (id === "claude") return "Claude";
   if (id === "primary") return "Agy";
   const m = /^sub(\d+)$/i.exec(id);
-  if (m) return `Agy${m[1]}`;
+  if (m) return `Agy Sub${m[1]}`;
   return slotLabel?.trim() || id;
 }
 function round1(value) {
@@ -38113,6 +38157,7 @@ async function buildApiQuotaSummary(opts) {
   let translateModel = DEFAULT_TRANSLATE_MODEL2;
   let decisionModel = DEFAULT_DECISION_ID;
   let textModels = [DEFAULT_HELIUM_TEXT_MODEL];
+  let agentModel = "";
   let sawExplicitDecision = false;
   let sawExplicitTextModels = false;
   const configLimits = {};
@@ -38138,6 +38183,9 @@ async function buildApiQuotaSummary(opts) {
           textModels = cleaned;
           sawExplicitTextModels = true;
         }
+      }
+      if (Object.prototype.hasOwnProperty.call(parsed, "agentModel")) {
+        agentModel = typeof parsed.agentModel === "string" ? parsed.agentModel.trim() : "";
       }
       if (isPlainRecord(parsed.limits)) {
         for (const [mid, val] of Object.entries(parsed.limits)) {
@@ -38249,7 +38297,7 @@ async function buildApiQuotaSummary(opts) {
   };
   const agentItem = {
     id: DEFAULT_AGENT_ID,
-    label: formatGeminiModelName(DEFAULT_AGENT_MODEL),
+    label: formatGeminiModelName(agentModel || DEFAULT_AGENT_MODEL),
     used: (latestAgentUsage?.used ?? 0) + (legacyAgentUsage?.used ?? 0),
     limit: configLimits[DEFAULT_AGENT_ID] ?? configLimits[LEGACY_AGENT_ID] ?? DEFAULT_API_LIMITS[DEFAULT_AGENT_ID] ?? 100,
     tokens: (latestAgentUsage?.tokens ?? 0) + (legacyAgentUsage?.tokens ?? 0),
@@ -48826,19 +48874,27 @@ function resolveAgyExePath(configDir, env) {
   }
   return null;
 }
-function pickSubWarmupModel(stateObj) {
-  const rawModels = stateObj && Array.isArray(stateObj.models) ? stateObj.models : [];
+function pickWarmupModel(rawModels) {
   const models = rawModels.map((m) => typeof m === "string" ? m.trim() : "").filter((m) => m.length > 0);
   if (models.includes("gemini-helium-low")) return "gemini-helium-low";
-  if (models.includes("gemini-4-hydrogen-low")) return "gemini-4-hydrogen-low";
-  const lowModel = models.find((m) => m.endsWith("-low"));
+  const geminiModels = models.filter((m) => m.toLowerCase().startsWith("gemini-"));
+  const geminiLow = geminiModels.find((m) => m.toLowerCase().endsWith("-low"));
+  if (geminiLow) return geminiLow;
+  const lowModel = models.find((m) => m.toLowerCase().endsWith("-low"));
   if (lowModel) return lowModel;
-  return models[0] || "gemini-4-hydrogen-low";
+  return geminiModels[0] || models[0] || "gemini-helium-low";
+}
+function shortWarmupModelLabel(modelId) {
+  return modelId.replace(/^gemini-(?:[\d.]+-)?/i, "");
 }
 function defaultAccountLabel(slotId, label) {
   const m = /^sub(\d+)$/i.exec(slotId);
-  if (m) return `Sub${m[1]}`;
+  if (m) return `Agy Sub${m[1]}`;
   return label?.trim() || slotId;
+}
+function normalizeWarmupMessageLabel(message) {
+  if (!message) return message;
+  return message.replace(/Agy \(주\)/g, "Agy").replace(/\bAgy (\d+)(?!\.\d)\b/g, "Agy Sub$1").replace(/(?<!Agy )\bSub(\d+)\b/g, "Agy Sub$1");
 }
 function evaluateAccountDaySlots(params) {
   const sortedTimes = normalizeTimes(params.times);
@@ -48979,7 +49035,7 @@ function createSessionWarmupService(_config, paths, deps) {
     if (deps?.discoverAccounts) return deps.discoverAccounts();
     const list = [
       { id: "claude", label: "Claude", kind: "claude" },
-      { id: "primary", label: "Agy (\uC8FC)", kind: "primary" }
+      { id: "primary", label: "Agy", kind: "primary" }
     ];
     try {
       const cfg = getAgyModelConfig(configDir);
@@ -49191,10 +49247,13 @@ function createSessionWarmupService(_config, paths, deps) {
       if (!agyExe) {
         return { status: "error", message: "agy.exe \uB97C \uCC3E\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4." };
       }
+      const modelId = pickWarmupModel(
+        readAgyAvailableModelsFile(path43.win32.join(paths.runtimeDir, "agy-models-available.json"))
+      );
       try {
         await execFileAsync2(
           agyExe,
-          ["-p", "ok", "--model", "gemini-4-hydrogen-low", "--output-format", "json"],
+          ["-p", "ok", "--model", modelId, "--output-format", "json"],
           {
             cwd: os16.tmpdir(),
             timeout: CLI_TIMEOUT_MS,
@@ -49203,10 +49262,10 @@ function createSessionWarmupService(_config, paths, deps) {
             maxBuffer: 2 * 1024 * 1024
           }
         );
-        return { status: "ok", message: "Agy (\uC8FC) \uC138\uC158 \uC2DC\uC791 \uC644\uB8CC (hydrogen-low)" };
+        return { status: "ok", message: `Agy \uC138\uC158 \uC2DC\uC791 \uC644\uB8CC (${shortWarmupModelLabel(modelId)})` };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        return { status: "error", message: `Agy (\uC8FC) \uC2E4\uD589 \uC2E4\uD328: ${msg.slice(0, 160)}` };
+        return { status: "error", message: `Agy \uC2E4\uD589 \uC2E4\uD328: ${msg.slice(0, 160)}` };
       }
     }
     try {
@@ -49217,7 +49276,8 @@ function createSessionWarmupService(_config, paths, deps) {
         if (!fs43.existsSync(d)) fs43.mkdirSync(d, { recursive: true });
       }
       const stObj = readJsonSafe(layout.stateFile);
-      const modelId = pickSubWarmupModel(stObj);
+      const rawModels = stObj && Array.isArray(stObj.models) ? stObj.models.filter((m) => typeof m === "string") : [];
+      const modelId = pickWarmupModel(rawModels);
       const startedMs = getNow();
       const taskId = `warmup_${account.id}_${Math.floor(startedMs / 1e3)}_${crypto13.randomBytes(2).toString("hex")}`;
       const promptPath = path43.win32.join(layout.promptsDir, `prompt_${taskId}.txt`);
@@ -49291,8 +49351,7 @@ function createSessionWarmupService(_config, paths, deps) {
           endedMs: getNow(),
           resultObj
         });
-        const shortModel = modelId.replace(/^gemini-[\d.]+-/i, "");
-        return { status: "ok", message: `${account.label} \uC138\uC158 \uC2DC\uC791 \uC644\uB8CC (${shortModel})` };
+        return { status: "ok", message: `${account.label} \uC138\uC158 \uC2DC\uC791 \uC644\uB8CC (${shortWarmupModelLabel(modelId)})` };
       }
       const errMsg = String(resultObj.error_message || st || "\uC54C \uC218 \uC5C6\uB294 \uC624\uB958");
       if (/auth|login|logged\s*out/i.test(errMsg)) {
@@ -49421,6 +49480,10 @@ function createSessionWarmupService(_config, paths, deps) {
         }
       }
       const last = store.lastByAccount[desc.id];
+      const normalizedSlots = evalRes.slots.map((s) => ({
+        ...s,
+        message: normalizeWarmupMessageLabel(s.message)
+      }));
       return {
         id: desc.id,
         label: desc.label,
@@ -49428,10 +49491,10 @@ function createSessionWarmupService(_config, paths, deps) {
         enabled,
         running: isRunning,
         cumulativeDelayMinutes: Math.max(0, Math.round(evalRes.cumulativeDelayMs / 6e4)),
-        todaySlots: evalRes.slots,
+        todaySlots: normalizedSlots,
         lastRunAt: last?.at ?? null,
         lastStatus: isRunning ? "running" : last?.status ?? "idle",
-        lastMessage: isRunning ? "\uC138\uC158 \uC2DC\uC791 \uC2E4\uD589 \uC911\u2026" : last?.message ?? ""
+        lastMessage: isRunning ? "\uC138\uC158 \uC2DC\uC791 \uC2E4\uD589 \uC911\u2026" : normalizeWarmupMessageLabel(last?.message ?? "")
       };
     });
     return {
@@ -49916,7 +49979,7 @@ function tableExists2(db, name) {
 function normalizeApiSavingsModelId(raw2) {
   const cleaned = String(raw2 ?? "").replace(/\(API\)/gi, "").replace(/\s+/g, " ").trim().toLowerCase().replace(/^gemini-/, "");
   if (!cleaned) return "";
-  if (cleaned === "antigravity-preview-latest" || cleaned === "antigravity-preview-09-2026") {
+  if (cleaned === "antigravity-preview-latest" || cleaned === "antigravity-agent" || cleaned === "antigravity-preview-09-2026") {
     return "4-hydrogen";
   }
   if (cleaned === "helium (text)") {
@@ -49939,7 +50002,7 @@ function normalizeApiSavingsModelId(raw2) {
 function mapGeminiUsageModelKey(raw2) {
   const key = String(raw2 ?? "").trim().toLowerCase();
   if (!key) return "";
-  if (key === "antigravity-preview-latest" || key === "antigravity-preview-09-2026") {
+  if (key === "antigravity-preview-latest" || key === "antigravity-agent" || key === "antigravity-preview-09-2026") {
     return "4-hydrogen";
   }
   if (key === "gemini-helium") {
@@ -50118,7 +50181,21 @@ function estimateForModel(modelKey, apiOk, samples) {
         week.push(...s.week);
         five.push(...s.five);
       }
-      if (week.length === 0 && five.length === 0 && family === "helium") {
+      if (week.length === 0 && five.length === 0 && family === "4-hydrogen") {
+        const peerMed = samples.get("helium-medium");
+        if (hasSamples(peerMed)) {
+          basis = "helium-medium";
+          week = peerMed.week;
+          five = peerMed.five;
+        } else {
+          basis = "helium-*";
+          for (const [id, s] of samples) {
+            if (!id.startsWith("helium-")) continue;
+            week.push(...s.week);
+            five.push(...s.five);
+          }
+        }
+      } else if (week.length === 0 && five.length === 0 && family === "helium") {
         const peerMed = samples.get("4-hydrogen-medium");
         if (hasSamples(peerMed)) {
           basis = "4-hydrogen-medium";
@@ -50180,12 +50257,22 @@ function computeApiSavings(opts) {
   };
   let samples = /* @__PURE__ */ new Map();
   const mergeUsageCounts = () => {
+    const otherAgent = { api_ok: 0, api_failed: 0 };
+    for (const [modelId, c] of countsByModel) {
+      if (modelId === "4-hydrogen" || TEXT_SUFFIX_RE.test(modelId)) continue;
+      if (NON_SUBSCRIPTION_API_MODELS.has(modelId)) continue;
+      otherAgent.api_ok += c.api_ok;
+      otherAgent.api_failed += c.api_failed;
+    }
     for (const [modelId, u] of usageCounts) {
-      if (u.ok + u.failed <= 0) continue;
+      const isAgent = modelId === "4-hydrogen";
+      const ok = isAgent ? Math.max(0, u.ok - otherAgent.api_ok) : u.ok;
+      const failed = isAgent ? Math.max(0, u.failed - otherAgent.api_failed) : u.failed;
+      if (ok + failed <= 0) continue;
       const cur = countsByModel.get(modelId) ?? { api_ok: 0, api_failed: 0 };
       countsByModel.set(modelId, {
-        api_ok: Math.max(cur.api_ok, u.ok),
-        api_failed: Math.max(cur.api_failed, u.failed)
+        api_ok: Math.max(cur.api_ok, ok),
+        api_failed: Math.max(cur.api_failed, failed)
       });
     }
   };
@@ -50993,7 +51080,7 @@ function resolveProcessMemoryRoots(opts) {
         continue;
       }
       const subMatch = /^sub(\d+)$/i.exec(sid);
-      const label = subMatch ? `\uBD80${subMatch[1]}` : slot.label.trim() || sid;
+      const label = subMatch ? `Agy Sub${subMatch[1]}` : slot.label.trim() || sid;
       const rootPid = readPidFromLockFile(layout.lockFile) ?? readNewestLockPid(layout.statusDir, "sub-lock_", ".pid");
       roots.push({
         id: sid,
@@ -51144,7 +51231,7 @@ function createProcessMemoryCollector(opts) {
 import fs48 from "node:fs";
 import os19 from "node:os";
 import path47 from "node:path";
-var VERSION_TEXT_RE = /^([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$/;
+var VERSION_TEXT_RE = /^(?:(\d+\.\d+\.\d+) )?([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$/;
 var UPDATE_START_GUARD_MS = 1e4;
 var updateStartSpawning = /* @__PURE__ */ new Set();
 var updateStartRecentAtMs = /* @__PURE__ */ new Map();
@@ -51189,9 +51276,19 @@ function convertFromSamjilVersionText(text) {
   const t = stripBom10(text).trim();
   const m = VERSION_TEXT_RE.exec(t);
   if (!m) return null;
-  const hash2 = m[1];
-  const dateStr = m[2];
-  const dev = Boolean(m[3]);
+  const semver = m[1] ?? null;
+  let major = null;
+  let minor = null;
+  let patch = null;
+  if (semver !== null) {
+    const [ma, mi, pa] = semver.split(".").map(Number);
+    major = ma;
+    minor = mi;
+    patch = pa;
+  }
+  const hash2 = m[2];
+  const dateStr = m[3];
+  const dev = Boolean(m[4]);
   const [yStr, moStr, dStr] = dateStr.split("-");
   const year = Number(yStr);
   const month = Number(moStr);
@@ -51201,6 +51298,10 @@ function convertFromSamjilVersionText(text) {
     return null;
   }
   return {
+    semver,
+    major,
+    minor,
+    patch,
     hash: hash2,
     dateMs: dt.getTime(),
     dateStr,
@@ -51221,6 +51322,11 @@ function getSamjilInstalledVersion(installRoot = "", env = process.env) {
 }
 function testSamjilVersionNewer(local, remote) {
   if (!local || !remote) return false;
+  if (local.major !== null && remote.major !== null) {
+    if (remote.major !== local.major) return remote.major > local.major;
+    if (remote.minor !== local.minor) return remote.minor > local.minor;
+    if (remote.patch !== local.patch) return remote.patch > local.patch;
+  }
   if (local.dev) return remote.dateMs > local.dateMs;
   if (remote.dateMs > local.dateMs) return true;
   if (remote.dateMs === local.dateMs && remote.hash !== local.hash) return true;

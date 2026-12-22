@@ -15,6 +15,9 @@ if (-not (Get-Command Add-GeminiApiUsage -ErrorAction SilentlyContinue)) {
     }
 }
 
+# Google 문서상 antigravity-preview-latest 기본 모델(기본이 바뀌면 여기만 고침)
+$script:GeminiAgentDefaultModel = "gemini-4-hydrogen"
+
 function Protect-GeminiAgentSecret([string]$Text, [string[]]$Secrets) {
     $out = [string]$Text
     if (-not $out) { return "" }
@@ -341,6 +344,8 @@ function Test-GeminiApiAgentRoutingEligible {
     }
 
     $agentId = "antigravity-preview-latest"
+    $agentModelCfg = if ($cfg.Contains('AgentModel') -and -not [string]::IsNullOrWhiteSpace([string]$cfg.AgentModel)) { ([string]$cfg.AgentModel).Trim() } else { "" }
+    $agentDisplay = if ($agentModelCfg) { "$agentModelCfg (API)" } else { "$script:GeminiAgentDefaultModel (API)" }
     $wantEffort = if ($firstTrim -match '(?i)-medium$') { "medium" } else { "low" }
     $hasAgentCli = (-not [string]::IsNullOrWhiteSpace([string]$cfg.AgentCliPath) -and (Test-Path -LiteralPath ([string]$cfg.AgentCliPath) -PathType Leaf))
 
@@ -419,7 +424,8 @@ function Test-GeminiApiAgentRoutingEligible {
                     Route          = "agent"
                     RouteReason    = "text_rpd_fallback"
                     TargetModel    = $agentId
-                    DisplayModel   = "gemini-4-hydrogen (API)"
+                    DisplayModel   = $agentDisplay
+                    AgentModel     = $agentModelCfg
                     ThinkingLevel  = ""
                     CliPath        = [string]$cfg.AgentCliPath
                     MaxTotalTokens = [int]$cfg.MaxTotalTokens
@@ -447,7 +453,8 @@ function Test-GeminiApiAgentRoutingEligible {
         Route          = "agent"
         RouteReason    = [string]$routeInfo.Reason
         TargetModel    = $agentId
-        DisplayModel   = "gemini-4-hydrogen (API)"
+        DisplayModel   = $agentDisplay
+        AgentModel     = $agentModelCfg
         CliPath        = [string]$cfg.AgentCliPath
         MaxTotalTokens = [int]$cfg.MaxTotalTokens
         RpdLimit       = $agentRpdLimit
@@ -750,7 +757,8 @@ function Invoke-GeminiAgentTask {
         [Parameter(Mandatory = $true)]
         [string]$Brief,
         [string]$Cwd = "",
-        [string]$Model = "gemini-4-hydrogen-medium",
+        [string]$Model = "gemini-helium-medium",
+        [string]$AgentModel = "",
         [int]$WaitSec = 480,
         [string]$CancelFile = "",
         [string]$ProgressFile = "",
@@ -797,6 +805,13 @@ function Invoke-GeminiAgentTask {
     $effectiveApiKey = if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $ApiKey.Trim() } else { Get-GeminiApiKey -DataDir $resolvedDataDir }
     $effectiveCliPath = if (-not [string]::IsNullOrWhiteSpace($CliPath)) { [System.Environment]::ExpandEnvironmentVariables($CliPath.Trim()) } else { [string]$cfg.AgentCliPath }
     $effectiveMaxTokens = if ($MaxTotalTokens -gt 0) { $MaxTotalTokens } elseif ($cfg.MaxTotalTokens -gt 0) { [int]$cfg.MaxTotalTokens } else { 200000 }
+    $effectiveAgentModel = if (-not [string]::IsNullOrWhiteSpace($AgentModel)) {
+        $AgentModel.Trim()
+    } elseif ($cfg.Contains('AgentModel') -and -not [string]::IsNullOrWhiteSpace([string]$cfg.AgentModel)) {
+        ([string]$cfg.AgentModel).Trim()
+    } else {
+        ""
+    }
 
     if ([string]::IsNullOrWhiteSpace($effectiveApiKey)) {
         $result.Error = "Gemini API 키가 설정되어 있지 않습니다."
@@ -916,15 +931,18 @@ function Invoke-GeminiAgentTask {
         }
 
         # 3. Interaction 생성 (background=true)
+        $agentConfigObj = [ordered]@{
+            type             = "antigravity"
+            max_total_tokens = $effectiveMaxTokens
+        }
+        if ($effectiveAgentModel) {
+            $agentConfigObj['model'] = $effectiveAgentModel
+        }
         $interPayload = [ordered]@{
             agent        = $agentId
             input        = $Brief
             environment  = $envId
-            agent_config = [ordered]@{
-                type             = "antigravity"
-                model            = "gemini-4-hydrogen"
-                max_total_tokens = $effectiveMaxTokens
-            }
+            agent_config = $agentConfigObj
             background   = $true
         }
         $interBody = ConvertTo-Json -InputObject $interPayload -Compress -Depth 6
@@ -1292,7 +1310,7 @@ function Invoke-GeminiTextTask {
 
     $resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDir)) { $DataDir.Trim() } else { Get-GeminiDataDir }
     $effectiveApiKey = if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $ApiKey.Trim() } else { Get-GeminiApiKey -DataDir $resolvedDataDir }
-    $targetModel = if (-not [string]::IsNullOrWhiteSpace($Model)) { $Model.Trim() } else { "gemini-4-hydrogen" }
+    $targetModel = if (-not [string]::IsNullOrWhiteSpace($Model)) { $Model.Trim() } else { "gemini-helium" }
     $effectiveTimeoutSec = if ($HttpTimeoutSec -gt 0) { $HttpTimeoutSec } else { [Math]::Max(1, [Math]::Min([Math]::Max(1, $WaitSec), 300)) }
     $secrets = @($effectiveApiKey)
     $httpReceived = $false

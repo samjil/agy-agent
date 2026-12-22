@@ -88,7 +88,7 @@ Agy 가 할 수 있는 일을 Agent 도구로 넘기지 않는다. **Agent 도�
 - **`deep` 은 Claude 가 스스로 고른다.** 사용자가 말하지 않아도 위 조건이면 쓴다. 명세가 분명하고 논리가 평범한 일에는 쓰지 않는다(느리고 토큰 소모가 크다). 계정에서 `xhigh` 가 effort/thinking-level 관련 HTTP 400 을 돌려주면 워처가 `neon-high` 로 폴백한다.
 - **`build` vs `build-hard` vs `feature`/`feature-carbon` 의 구분:** 보일러플레이트·단위 테스트·단순 UI·명세가 분명한 소규모 수정이면 `build`, 다중 파일 수정·리팩터링·디버깅·경계 조건이 많거나 재시도면 `build-hard`(Neon medium), 작업 나누기·하위 계획까지 맡길 때만 `feature`(Orchestrator Neon) 또는 `feature-carbon`(Orchestrator Carbon).
 - **기본은 Neon(80%+), Carbon(`think-carbon`/`feature-carbon`)은 예외적으로만:** 한도 소모가 가장 크므로 아키텍처·초기 설계, 원인 불명 다중 서비스 버그, 난해한 레거시, 대규모 변경 최종 검토, 또는 Neon 이 실패한 문제에만 쓰고, 명세가 분명한 반복 작업은 Helium 을 쓴다.
-- `@model` 을 빼면 워처가 **Gemini Decision 2**(`gemini-decision-2`, 원자적 4문항 단일 배치, 무료 등급)로 작업 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하며, 키가 없거나 실패하면 키워드 규칙으로 물러나 `quick` 또는 `build` 만 고른다. `@model: build` 처럼 단계 이름을 적었을 때도 Decision 2 가 난이도 보정에 실제 반영되며, 구체 모델 ID(`gemini-helium-medium` 등)를 직접 찍었을 때만 건너뛴다.
+- `@model` 을 빼면 워처가 **Gemini Decision 2**(`gemini-decision-2`, 원자적 4문항 단일 배치, 무료 등급)로 작업 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하며, 키가 없거나 실패하면 키워드 규칙으로 물러나 `quick` 또는 `build` 만 고른다. `@model: build` 처럼 단계 이름을 적었을 때도 Decision 2 가 난이도 보정에 반영되며(상향은 전체 확신 0.70 · 분기 문항 확신 0.60 이상일 때 한 번에 한 단계만 허용), 구체 모델 ID(`gemini-helium-medium` 등)를 직접 찍었을 때만 건너뛴다.
 - 폴백(한도 · 과부하 오류 또는 `-xhigh` 의 effort 관련 HTTP 400)과 모델 이름은 `references/models.md`, 설정 파일은 `~/.samjil/delegate-agy/config/models.json`(바꿀 값은 같은 폴더 `models.local.json`).
 
 ### 2-1. 실행 슬래시 명령어·모드 최적화 (`@cmd` / `@mode`)
@@ -514,7 +514,7 @@ $S -Poll <ID1>,<ID2>
 - 정식 모델 이름: `gemini-helium-low|medium|high|xhigh`, `gemini-4-neon-low|medium|high|xhigh`, `gemini-4-carbon-low|medium|high`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`(Orchestrator Carbon). (`gemini-4-hydrogen-*` 는 직접 지정 및 Managed Agent API 기본 모델 호환용으로 `allowed` 에 유지)
 - **모델 이름으로 지정하면** 그 모델 **하나**만 쓰고 폴백하지 않는다. 막히면 실패로 돌려준다(`... [@model 로 지정한 모델이라 다른 모델로 자동 전환하지 않았습니다]`). 다른 모델로 몰래 다시 보내지 말고 단계 이름으로 보내거나 직접 처리한다.
 - 별칭도 받는다: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
-- **`@model:` 을 생략하면 Gemini Decision 2 원자적 4문항 배치로 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하고, 키가 없거나 실패하면 키워드 규칙(`agy-autotier.ps1`)으로 물러나 `quick` · `build` 만 고른다.** `@model: <단계>` 를 적었을 때도 Decision 2 가 난이도 단계 보정에 관여한다(`runtime/logs/tier-decisions.jsonl`). 구체 모델 ID 로 지정했을 때는 호출하지 않는다.
+- **`@model:` 을 생략하면 Gemini Decision 2 원자적 4문항 배치로 단계를 자동 판정(Workhorse 는 Helium 단일, `caller_level_match` 보다 우선)하고, 키가 없거나 실패하면 키워드 규칙(`agy-autotier.ps1`)으로 물러나 `quick` · `build` 만 고른다.** `@model: <단계>` 를 적었을 때도 Decision 2 가 난이도 단계 보정에 관여하며, 상향은 전체 확신 0.70 · 분기 문항 확신 0.60 이상일 때 한 번에 한 단계까지만 올린다(`runtime/logs/tier-decisions.jsonl`). 구체 모델 ID 로 지정했을 때는 호출하지 않는다.
   판정 이유는 `watcher.log` 의 `모델 자동 선택:` 줄에 남는다. 자동 선택을 하지 않는 경우: `@model:` 로 직접 골랐을 때, `@session` 으로 대화를 이어갈 때(대화는 시작할 때의 모델을 유지한다), `AGY_AUTO_MODEL=off` 일 때(이때는 `build`).
 - 단계 · 모델 · 대기 한도는 설정 파일 `~/.samjil/delegate-agy/config/models.json`(저장소 `runtime/delegate-agy/config/models.json`)에 있다. 동기화 · 설치가 항상 덮어쓰므로 이 PC 에서만 바꿀 값은 같은 폴더의 `models.local.json` 에 그 단계 · 그 항목만 쓴다(예: `{ "tiers": { "build": { "wait_sec": 600 } } }`). 워처는 작업마다 설정을 다시 읽는다.
 - 워처는 켜질 때 `agy models` 를 한 번(20초 제한) 불러 설정의 모델이 실제로 있는지 본다. 없는 모델은 `watcher.log` 에 경고하고 그 단계의 다음 모델로 대신한다. 확인에 실패해도 워처는 뜬다.

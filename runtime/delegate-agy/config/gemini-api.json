@@ -3,6 +3,7 @@
   "translateThinkingLevel": "minimal",
   "decisionModel": "gemini-decision-2",
   "textModels": ["gemini-helium"],
+  "agentModel": "gemini-helium",
   "agentRouting": true,
   "agentCliPath": "%USERPROFILE%\\.samjil\\delegate-agy\\bin\\gemini-api.exe",
   "maxTotalTokens": 120000,

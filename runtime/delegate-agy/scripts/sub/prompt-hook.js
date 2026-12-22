@@ -70,7 +70,10 @@ function writeJsonLine(obj) {
 
 // 위임 상태(ON · API_ONLY · OFF). 스위치가 켜져 있으면 파일 하나만 보고 끝난다(빠른 길).
 // 꺼져 있을 때만 agy-delegation-state.ps1 로 부계정 · API 까지 확인한다. 확인하지 못하면 사용자의 뜻대로 꺼진 것으로 본다.
-// 그 확인은 약 2초가 걸려 결과를 10분 동안 다시 쓴다(스위치를 다시 껐다 켜면 파일 시각이 바뀌어 새로 확인한다).
+// 그 확인은 약 2초가 걸려 결과를 캐시한다(성공 10분, 실패·시간 초과 가정 OFF 는 60초; 스위치를 다시 껐다 켜면 파일 시각이 바뀌어 새로 확인한다).
+const DELEGATION_CACHE_TTL_MS = 600000;
+const DELEGATION_FAIL_CACHE_TTL_MS = 60000;
+
 function delegationState() {
   const rt = process.env.AGY_DELEGATE_RUNTIME || path.join(os.homedir(), ".samjil", "delegate-agy", "runtime");
   if (process.env.AGY_SUB_SLOT) return "ON";
@@ -78,16 +81,17 @@ function delegationState() {
   try { flagTime = fs.statSync(path.join(rt, "primary-pause.flag")).mtimeMs; } catch (e) { return "ON"; }
   const cacheFile = path.join(delegationNoticeDir(), "state-cache.json");
   try {
-    const c = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    const c = JSON.parse(fs.readFileSync(cacheFile, "utf8").replace(/^\uFEFF/, ""));
     const age = Date.now() - c.at;
-    if (c.rt === rt && c.flagTime === flagTime && age >= 0 && age < 600000 && DELEGATION_MSG[c.state]) return c.state;
+    const ttl = c.failed ? DELEGATION_FAIL_CACHE_TTL_MS : DELEGATION_CACHE_TTL_MS;
+    if (c.rt === rt && Math.abs(Number(c.flagTime) - flagTime) < 1 && age >= 0 && age < ttl && DELEGATION_MSG[c.state]) return c.state;
   } catch (e) {}
-  const state = queryDelegationState(rt);
+  const res = queryDelegationState(rt);
   try {
     fs.mkdirSync(delegationNoticeDir(), { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify({ rt, flagTime, state, at: Date.now() }), "utf8");
+    fs.writeFileSync(cacheFile, JSON.stringify({ rt, flagTime, state: res.state, failed: res.failed, at: Date.now() }), "utf8");
   } catch (e) {}
-  return state;
+  return res.state;
 }
 
 function delegationNoticeDir() {
@@ -99,10 +103,14 @@ function queryDelegationState(rt) {
     const r = spawnSync("powershell.exe",
       ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.join(__dirname, "agy-delegation-state.ps1"), "-RuntimeDir", rt],
       { encoding: "utf8", timeout: 8000, windowsHide: true });
-    const word = String(r.stdout || "").trim();
-    if (word === "ON" || word === "API_ONLY") return word;
+    if (!r.error && !r.signal) {
+      const word = String(r.stdout || "").trim();
+      if (word === "ON" || word === "API_ONLY" || word === "OFF") {
+        return { state: word, failed: false };
+      }
+    }
   } catch (e) {}
-  return "OFF";
+  return { state: "OFF", failed: true };
 }
 
 // 세션마다 상태가 바뀔 때만 한 줄. 세션 도중에 사용자가 끄거나 켜도 다음 질문에서 알린다. 처음부터 켜져 있으면 조용하다.
@@ -192,13 +200,41 @@ function handlePreToolUse() {
 function parseVersion(text) {
   if (typeof text !== "string") return null;
   const t = text.replace(/^\uFEFF/, "").trim();
-  const m = /^([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$/.exec(t);
+  const m = /^(?:(\d+\.\d+\.\d+) )?([0-9a-f]{7,40}) (\d{4}-\d{2}-\d{2})( dev)?$/.exec(t);
   if (!m) return null;
-  return { hash: m[1], date: m[2], dev: Boolean(m[3]), text: t };
+  const semver = m[1] || null;
+  let major = null;
+  let minor = null;
+  let patch = null;
+  if (semver !== null) {
+    const parts = semver.split(".").map(Number);
+    major = parts[0];
+    minor = parts[1];
+    patch = parts[2];
+  }
+  const dateStr = m[3];
+  const [yStr, moStr, dStr] = dateStr.split("-");
+  const year = Number(yStr);
+  const month = Number(moStr);
+  const day = Number(dStr);
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() + 1 !== month ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { semver, major, minor, patch, hash: m[2], date: dateStr, dev: Boolean(m[4]), text: t };
 }
 
 function isVersionNewer(local, remote) {
   if (!local || !remote) return false;
+  if (local.major !== null && remote.major !== null) {
+    if (remote.major !== local.major) return remote.major > local.major;
+    if (remote.minor !== local.minor) return remote.minor > local.minor;
+    if (remote.patch !== local.patch) return remote.patch > local.patch;
+  }
   if (local.dev) return remote.date > local.date;
   if (remote.date > local.date) return true;
   if (remote.date === local.date && remote.hash !== local.hash) return true;

@@ -62,12 +62,62 @@ function Read-HookInput {
     } catch { return $null }
 }
 
-# 위임 상태(ON · API_ONLY · OFF). 스위치가 켜져 있으면 파일 하나만 보고 끝난다. 판단은 agy-delegation-state.ps1 이 한다.
+# 위임 상태 표시 파일 · 상태 캐시 폴더(prompt-hook.js 의 delegationNoticeDir 와 같은 경로).
+function Get-DelegationNoticeDir {
+    if ($env:AGY_DELEGATION_NOTICE_DIR) { return $env:AGY_DELEGATION_NOTICE_DIR }
+    return (Join-Path ([IO.Path]::GetTempPath()) "samjil-delegation-notice")
+}
+
+# 위임 상태(ON · API_ONLY · OFF). 스위치가 켜져 있으면 파일 하나만 보고 끝난다.
+# 꺼져 있을 때만 agy-delegation-state.ps1 로 확인하고 결과를 캐시한다(성공 10분, 실패·시간 초과 가정 OFF 는 60초).
 function Get-HookDelegationState([string]$Rt) {
     try {
-        if (-not $Rt -or -not (Test-Path -LiteralPath (Join-Path $Rt "primary-pause.flag") -PathType Leaf)) { return "ON" }
-        . (Join-Path $PSScriptRoot "agy-delegation-state.ps1")
-        return [string](@(Get-AgyDelegationState $Rt) | Select-Object -Last 1)
+        if (-not [string]::IsNullOrWhiteSpace($env:AGY_SUB_SLOT)) { return "ON" }
+        if (-not $Rt) { return "ON" }
+        $flagPath = Join-Path $Rt "primary-pause.flag"
+        if (-not (Test-Path -LiteralPath $flagPath -PathType Leaf)) { return "ON" }
+        $flagTime = [double]([DateTimeOffset]::new((Get-Item -LiteralPath $flagPath).LastWriteTimeUtc).ToUnixTimeMilliseconds())
+        $dir = Get-DelegationNoticeDir
+        $cacheFile = Join-Path $dir "state-cache.json"
+        $nowMs = [double]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        try {
+            if (Test-Path -LiteralPath $cacheFile -PathType Leaf) {
+                $c = [System.IO.File]::ReadAllText($cacheFile, [System.Text.Encoding]::UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+                if ($c -and $c.PSObject.Properties["at"] -and $c.PSObject.Properties["state"]) {
+                    $age = $nowMs - [double]$c.at
+                    $isFailed = ($c.PSObject.Properties["failed"] -and [bool]$c.failed)
+                    $ttl = if ($isFailed) { 60000.0 } else { 600000.0 }
+                    $cState = [string]$c.state
+                    if (([string]$c.rt -eq $Rt) -and ([math]::Abs([double]$c.flagTime - $flagTime) -lt 1.0) -and ($age -ge 0) -and ($age -lt $ttl) -and $script:DelegationMsg.ContainsKey($cState)) {
+                        return $cState
+                    }
+                }
+            }
+        } catch {}
+
+        $state = "OFF"
+        $failed = $true
+        try {
+            $stateScript = Join-Path $PSScriptRoot "agy-delegation-state.ps1"
+            if (Test-Path -LiteralPath $stateScript -PathType Leaf) {
+                . $stateScript
+                $word = [string](@(Get-AgyDelegationState $Rt) | Select-Object -Last 1)
+                if ($word) { $word = $word.Trim() }
+                if ($word -eq "ON" -or $word -eq "API_ONLY" -or $word -eq "OFF") {
+                    $state = $word
+                    $failed = $false
+                }
+            }
+        } catch {
+            $state = "OFF"
+            $failed = $true
+        }
+        try {
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            $payload = ([ordered]@{ rt = $Rt; flagTime = $flagTime; state = $state; failed = $failed; at = $nowMs } | ConvertTo-Json -Compress)
+            [System.IO.File]::WriteAllText($cacheFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+        } catch {}
+        return $state
     } catch { return "OFF" }
 }
 
@@ -78,23 +128,32 @@ $script:DelegationMsg = @{
     ON       = "[samjil-delegate-agy] Agy 위임이 다시 켜졌다. 앞서 알린 꺼짐은 끝났고, 평소 위임 규칙(samjil-delegate-agy 스킬)을 따른다."
 }
 
-# 세션마다 상태가 바뀔 때만 한 줄. 세션 도중에 사용자가 끄거나 켜도 다음 질문에서 알린다. 처음부터 켜져 있으면 조용하다.
-function Get-DelegationChangeLine([string]$State, [string]$SessionId) {
+# 세션별 위임 상태 표시 파일을 적는다(prompt-hook.js 의 delegationNotice 와 같은 폴더 · 이름 · 형식).
+function Write-DelegationNoticeMarker([string]$State, [string]$SessionId) {
     $sid = $SessionId -replace '[^A-Za-z0-9_-]', ''
-    if (-not $sid) { if ($State -ne "ON") { return $script:DelegationMsg[$State] } else { return "" } }
-    $dir = if ($env:AGY_DELEGATION_NOTICE_DIR) { $env:AGY_DELEGATION_NOTICE_DIR } else { Join-Path ([IO.Path]::GetTempPath()) "samjil-delegation-notice" }
-    $marker = Join-Path $dir $sid
-    $seen = "ON"
-    try { if (Test-Path -LiteralPath $marker -PathType Leaf) { $seen = [System.IO.File]::ReadAllText($marker).Trim() } } catch {}
-    if ($seen -eq $State) { return "" }
+    if (-not $sid) { return }
     try {
+        $dir = Get-DelegationNoticeDir
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
         $cutoff = (Get-Date).AddDays(-7)
         foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue)) {
             if ($f.LastWriteTime -lt $cutoff) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
         }
+        $marker = Join-Path $dir $sid
         [System.IO.File]::WriteAllText($marker, $State, (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
+}
+
+# 세션마다 상태가 바뀔 때만 한 줄. 세션 도중에 사용자가 끄거나 켜도 다음 질문에서 알린다. 처음부터 켜져 있으면 조용하다.
+function Get-DelegationChangeLine([string]$State, [string]$SessionId) {
+    $sid = $SessionId -replace '[^A-Za-z0-9_-]', ''
+    if (-not $sid) { if ($State -ne "ON") { return $script:DelegationMsg[$State] } else { return "" } }
+    $dir = Get-DelegationNoticeDir
+    $marker = Join-Path $dir $sid
+    $seen = "ON"
+    try { if (Test-Path -LiteralPath $marker -PathType Leaf) { $seen = [System.IO.File]::ReadAllText($marker).Trim() } } catch {}
+    if ($seen -eq $State) { return "" }
+    Write-DelegationNoticeMarker $State $SessionId
     return $script:DelegationMsg[$State]
 }
 
@@ -256,7 +315,22 @@ try {
     }
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+    $hookInput = Read-HookInput
+    $delegationSid = if ($hookInput -and $hookInput.PSObject.Properties["session_id"]) { [string]$hookInput.session_id } else { "" }
     $delegationState = Get-HookDelegationState $RuntimeDir
+    if ($delegationSid) {
+        if ($delegationState -ne "ON") {
+            Write-DelegationNoticeMarker $delegationState $delegationSid
+        } else {
+            $sidClean = $delegationSid -replace '[^A-Za-z0-9_-]', ''
+            if ($sidClean) {
+                $existingMarker = Join-Path (Get-DelegationNoticeDir) $sidClean
+                if (Test-Path -LiteralPath $existingMarker -PathType Leaf) {
+                    Write-DelegationNoticeMarker "ON" $delegationSid
+                }
+            }
+        }
+    }
     if ($delegationState -ne "ON") {
         # 위임할 수 없으니 위임 규칙과 워처 상태("켜져 있음")는 내지 않는다
         Write-Output $script:DelegationMsg[$delegationState]

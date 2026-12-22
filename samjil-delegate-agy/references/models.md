@@ -24,7 +24,7 @@ Full model IDs: `gemini-helium-low|medium|high|xhigh`, `gemini-4-neon-low|medium
   - **Orchestrators**: `gemini-pro-orchestrator-neon` (Neon plans/reviews + Helium executes) and `gemini-pro-orchestrator` (Carbon reads dependencies and designs read-only + Helium implements; ~24% less quota and ~19% faster than Carbon alone).
 - **Gemini Decision 2 (`gemini-decision-2`)**:
   - Without `@model`: runs a single 4-question atomic batch (`is_read_only`, `needs_deep_consultation`, `needs_autonomous_planning`, `reasoning_depth` 0..3 linear score) to pick the tier (always Helium for Workhorse tiers), taking precedence over `caller_level_match`. Falls back to `agy-autotier.ps1` (`quick` or `build`) when unavailable.
-  - With `@model: <tier>`: calibrates difficulty within the requested track.
+  - With `@model: <tier>`: calibrates difficulty within the requested track (write-track upgrades require `Confidence >= 0.70` and `GateConfidence >= 0.60` and cap at +1 step).
   - With an exact model ID (`@model: gemini-helium-medium`, `@model: gemini-4-neon-high`, etc.): bypasses Decision 2 and uses that exact model with no fallback.
 - Aliases: `low` = `quick`, `medium` = `build`, `high` = `build-hard`, `think-argon` = `think-carbon`, `feature-argon` = `feature-carbon`.
 - Escalate a failed task once, one step: `build` -> `build-hard` -> `deep`. A failed `deep` is fixed by Claude.

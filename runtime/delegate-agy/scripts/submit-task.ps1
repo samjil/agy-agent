@@ -933,27 +933,98 @@ function Read-AntigravityTranscriptLastModel([string]$TranscriptPath) {
             if ($fs) { $fs.Dispose() }
         }
         $lines = $rawText -split "[\r\n]+"
+        $turnStart = 0
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
             $ln = $lines[$i]
-            if (-not $ln -or $ln.IndexOf('"PLANNER_RESPONSE"', [System.StringComparison]::Ordinal) -lt 0) { continue }
-            if ($ln.IndexOf('"model"', [System.StringComparison]::Ordinal) -lt 0) { continue }
-            $t = $ln.TrimStart([char]0xFEFF).Trim()
-            try {
-                $parsed = ConvertFrom-Json -InputObject $t -ErrorAction Stop
-                if ($parsed -and [string]$parsed.type -eq 'PLANNER_RESPONSE' -and $parsed.PSObject.Properties['model'] -and $parsed.model) {
-                    return ([string]$parsed.model).Trim()
-                }
-                continue
-            } catch {}
-            $head = $t
-            foreach ($cutKey in @('"thinking":', '"content":', '"tool_calls":')) {
-                $idx = $head.IndexOf($cutKey, [System.StringComparison]::Ordinal)
-                if ($idx -gt 0) { $head = $head.Substring(0, $idx) }
-            }
-            if ($head -match '"type"\s*:\s*"PLANNER_RESPONSE"' -and $head -match '"model"\s*:\s*"([^"]+)"') {
-                return $Matches[1].Trim()
+            if ($ln -and $ln.IndexOf('"USER_INPUT"', [System.StringComparison]::Ordinal) -ge 0 -and $ln.IndexOf('"USER_EXPLICIT"', [System.StringComparison]::Ordinal) -ge 0) {
+                $turnStart = $i
+                break
             }
         }
+        $lastModel = ""
+        $firstModel = ""
+        $isOrch = $false
+        $orchPlanner = ""
+        $inPlan = $true
+        for ($i = $turnStart; $i -lt $lines.Count; $i++) {
+            $ln = $lines[$i]
+            if (-not $ln) { continue }
+            $isPr = ($ln.IndexOf('"PLANNER_RESPONSE"', [System.StringComparison]::Ordinal) -ge 0)
+            $isSys = ($ln.IndexOf('"SYSTEM_MESSAGE"', [System.StringComparison]::Ordinal) -ge 0)
+            if (-not $isPr -and -not $isSys) { continue }
+            $t = $ln.TrimStart([char]0xFEFF).Trim()
+            $parsed = $null
+            try { $parsed = ConvertFrom-Json -InputObject $t -ErrorAction Stop } catch { $parsed = $null }
+            if ($parsed) {
+                $pt = [string]$parsed.type
+                if ($pt -eq 'PLANNER_RESPONSE') {
+                    $m = if ($parsed.PSObject.Properties['model'] -and $parsed.model) { ([string]$parsed.model).Trim() } else { "" }
+                    if ($m) {
+                        if (-not $firstModel) { $firstModel = $m }
+                        $lastModel = $m
+                        if ($isOrch -and $inPlan -and -not $orchPlanner) { $orchPlanner = $m }
+                    }
+                    if ($parsed.PSObject.Properties['tool_calls'] -and $parsed.tool_calls) {
+                        foreach ($tc in @($parsed.tool_calls)) {
+                            $tcName = [string]$tc.name
+                            if ($tcName -eq 'exit_plan_mode') {
+                                $isOrch = $true
+                                $inPlan = $false
+                                if ($m) { $orchPlanner = $m }
+                            } elseif ($tcName -eq 'enter_plan_mode') {
+                                $isOrch = $true
+                            }
+                        }
+                    }
+                } elseif ($pt -eq 'SYSTEM_MESSAGE') {
+                    $sc = [string]$parsed.content
+                    if ($sc.IndexOf('Plan mode is off: this turn runs on the execution model', [System.StringComparison]::Ordinal) -ge 0) {
+                        $isOrch = $true
+                        $inPlan = $false
+                        if (-not $orchPlanner) { $orchPlanner = if ($firstModel) { $firstModel } else { $lastModel } }
+                    } elseif ($sc.IndexOf('[plan review] Plan mode is on: this turn runs on the planning model', [System.StringComparison]::Ordinal) -ge 0) {
+                        $isOrch = $true
+                        $inPlan = $true
+                    }
+                }
+                continue
+            }
+            if ($isPr) {
+                $head = $t
+                foreach ($cutKey in @('"thinking":', '"content":', '"tool_calls":')) {
+                    $idx = $head.IndexOf($cutKey, [System.StringComparison]::Ordinal)
+                    if ($idx -gt 0) { $head = $head.Substring(0, $idx) }
+                }
+                $mFallback = ""
+                if ($head -match '"type"\s*:\s*"PLANNER_RESPONSE"' -and $head -match '"model"\s*:\s*"([^"]+)"') {
+                    $mFallback = $Matches[1].Trim()
+                    if (-not $firstModel) { $firstModel = $mFallback }
+                    $lastModel = $mFallback
+                    if ($isOrch -and $inPlan -and -not $orchPlanner) { $orchPlanner = $mFallback }
+                }
+                if ($t.IndexOf('"exit_plan_mode"', [System.StringComparison]::Ordinal) -ge 0) {
+                    $isOrch = $true
+                    $inPlan = $false
+                    if ($mFallback) { $orchPlanner = $mFallback }
+                } elseif ($t.IndexOf('"enter_plan_mode"', [System.StringComparison]::Ordinal) -ge 0) {
+                    $isOrch = $true
+                }
+            } elseif ($isSys) {
+                if ($t.IndexOf('Plan mode is off: this turn runs on the execution model', [System.StringComparison]::Ordinal) -ge 0) {
+                    $isOrch = $true
+                    $inPlan = $false
+                    if (-not $orchPlanner) { $orchPlanner = if ($firstModel) { $firstModel } else { $lastModel } }
+                } elseif ($t.IndexOf('[plan review] Plan mode is on: this turn runs on the planning model', [System.StringComparison]::Ordinal) -ge 0) {
+                    $isOrch = $true
+                    $inPlan = $true
+                }
+            }
+        }
+        if ($isOrch) {
+            if ($orchPlanner) { return ("orchestrator:{0}" -f $orchPlanner) }
+            return "orchestrator"
+        }
+        if ($lastModel) { return $lastModel }
     }
     return ""
 }

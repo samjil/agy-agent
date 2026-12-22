@@ -526,7 +526,8 @@ if (Test-Path -LiteralPath $versionSrc) {
                 $ErrorActionPreference = $prevEap
             }
             if ($hashOk -and $dateOk -and $gitHash -match '^[0-9a-f]{7,40}$' -and $gitDate -match '^\d{4}-\d{2}-\d{2}$') {
-                [System.IO.File]::WriteAllText((Join-Path $SamjilRoot "VERSION"), "$gitHash $gitDate dev`r`n", $utf8NoBom)
+                $semverPrefix = if ($vText -match '^(\d+\.\d+\.\d+)\s+') { $matches[1] + " " } else { "" }
+                [System.IO.File]::WriteAllText((Join-Path $SamjilRoot "VERSION"), "${semverPrefix}${gitHash} ${gitDate} dev`r`n", $utf8NoBom)
             }
         } catch {}
     }
